@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <title>Modal Dashboard</title>
+  <rect width="256" height="256" rx="56" fill="#10120F"/>
+  <rect x="3" y="3" width="250" height="250" rx="53" fill="none" stroke="#262825" stroke-width="6"/>
+  <g fill="#3A3D38">
+    <circle cx="48" cy="48" r="17"/>
+    <circle cx="128" cy="48" r="17"/>
+    <circle cx="168" cy="48" r="17"/>
+    <circle cx="208" cy="48" r="17"/>
+    <circle cx="48" cy="88" r="17"/>
+    <circle cx="168" cy="88" r="17"/>
+    <circle cx="208" cy="88" r="17"/>
+    <circle cx="48" cy="128" r="17"/>
+    <circle cx="208" cy="128" r="17"/>
+    <circle cx="48" cy="168" r="17"/>
+    <circle cx="168" cy="168" r="17"/>
+    <circle cx="208" cy="168" r="17"/>
+    <circle cx="48" cy="208" r="17"/>
+    <circle cx="128" cy="208" r="17"/>
+    <circle cx="168" cy="208" r="17"/>
+    <circle cx="208" cy="208" r="17"/>
+  </g>
+  <g fill="#7FEE64">
+    <circle cx="88" cy="48" r="17"/>
+    <circle cx="88" cy="88" r="17"/>
+    <circle cx="128" cy="88" r="17"/>
+    <circle cx="88" cy="128" r="17"/>
+    <circle cx="128" cy="128" r="17"/>
+    <circle cx="168" cy="128" r="17"/>
+    <circle cx="88" cy="168" r="17"/>
+    <circle cx="128" cy="168" r="17"/>
+    <circle cx="88" cy="208" r="17"/>
+  </g>
+</svg>

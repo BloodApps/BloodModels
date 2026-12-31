@@ -1,0 +1,168 @@
+// Colours, spacing and the small widgets every page uses, after modal.com: near-black green ground,
+// hairlines, pill buttons and one bright green. Text keeps at least 4.5:1 on its ground. The sans
+// and mono are the system's (Noto here). The pages use regular and medium weights; formatted answers
+// add semibold, bold and italic (`view_markdown.blood`).
+namespace dashboard
+
+fn rgb(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
+fn ground() -> ui.Color { rgb(0x10120F) }
+fn surface() -> ui.Color { rgb(0x1A1C19) }
+fn raised() -> ui.Color { rgb(0x262825) }   // hover and active fills, and the hairlines
+// Opaque on purpose: the renderer mixes alpha in linear light, where 5 % white comes out mid grey.
+fn pill() -> ui.Color { rgb(0x222421) }      // fill of a secondary button
+fn pill_rim() -> ui.Color { rgb(0x30322F) }  // frame of a disabled one
+fn pill_hover() -> ui.Color { rgb(0x30322F) }
+fn outline() -> ui.Color { rgb(0x6C6E6A) }  // borders of inputs (3:1), never text
+fn ink() -> ui.Color { rgb(0xE3E5E1) }
+fn faint() -> ui.Color { rgb(0xA8ABA6) }
+fn accent() -> ui.Color { rgb(0x7FEE64) }
+fn danger() -> ui.Color { rgb(0xFF805F) }
+fn danger_ink() -> ui.Color { danger() }
+fn danger_ground() -> ui.Color { rgb(0x2A1C17) }
+fn amber() -> ui.Color { rgb(0xEDB966) }
+fn user_ink() -> ui.Color { rgb(0x56D8FF) } // the user's lines and variable names
+
+pub const CARD_RADIUS: f32 = 10.0
+pub const FIELD_RADIUS: f32 = 7.0
+// Half the height of a button: a pill.
+pub const PILL_RADIUS: f32 = 18.0
+
+fn pad(x: f32, y: f32) -> ui.Insets {
+    ui.Insets { left: x, top: y, right: x, bottom: y, specified: true }
+}
+
+// A card or panel: the surface with a hairline around it.
+fn panel(inner: ui.Insets, mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(surface()), border: .Some(raised()), border_w: 1.0, pad: inner, radius: CARD_RADIUS })
+}
+
+// A box for errors and for what has to be confirmed.
+fn alarm(inner: ui.Insets, mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(danger_ground()), border: .Some(danger()), border_w: 1.0, pad: inner, radius: CARD_RADIUS })
+}
+
+// A block of code or a clear key.
+fn code_style(inner: ui.Insets, mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(ground()), border: .Some(raised()), border_w: 1.0, color: .Some(ink()), pad: inner, radius: FIELD_RADIUS, font: ui.Font.sized(12.0, ui.FACE_MONO) })
+}
+
+// A text field; `fill` differs from the ground it sits on. Focus turns the border green.
+fn field_style(fill: ui.Color, mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(fill), color: .Some(ink()), border: .Some(outline()), pressed_border: .Some(accent()), border_w: 2.0, radius: FIELD_RADIUS, pad: pad(10.0, 8.0) })
+}
+
+// What stands where a button cannot be used: its frame and label, not focusable. The frame needs a
+// box of its own, as a text paints none.
+fn off_box(key: str, label: str, mut v: ui.View<Msg>) {
+    let frame = v.style(ui.Style { border: .Some(pill_rim()), border_w: 2.0, radius: PILL_RADIUS, pad: pad(12.0, 6.0) })
+    v.row(key, ui.Box { h: .Fixed { pt: 36.0 }, align: .Center, style: frame }) { mut v =>
+        let text = v.style(ui.Style { color: .Some(faint()), font: ui.Font.aligned(13.0, ui.FACE_MEDIUM, .Center) })
+        v.text_box("label", label, .Fill, .Hug, text)
+    }
+}
+
+@derive(Copy)
+enum Look {
+    Primary
+    Destructive
+    Secondary
+    Nav
+    NavActive
+}
+
+// The colours of one look. Keyboard focus draws a green rim and, on the filled looks, also turns
+// the fill dark: green alone would hardly show on a light pill.
+struct Paint {
+    fill: ui.Color
+    ink: ui.Color
+    rim: ui.Color
+    hover: ui.Color
+    hover_ink: ui.Color
+    focus: ui.Color
+    focus_ink: ui.Color
+}
+
+fn paint(look: Look) -> Paint {
+    let none = ui.Color.clear()
+    match look {
+        .Primary => Paint { fill: ink(), ink: ground(), rim: ink(), hover: rgb(0xC4C7C1), hover_ink: ground(), focus: raised(), focus_ink: ink() }
+        .Destructive => Paint { fill: danger(), ink: ground(), rim: danger(), hover: ui.Color.over_srgb(danger(), rgb(0xFFFFFF), 0.2), hover_ink: ground(), focus: danger_ground(), focus_ink: danger() }
+        .Secondary => Paint { fill: pill(), ink: ink(), rim: outline(), hover: pill_hover(), hover_ink: ink(), focus: pill_hover(), focus_ink: ink() }
+        .Nav => Paint { fill: none, ink: faint(), rim: none, hover: pill(), hover_ink: ink(), focus: pill(), focus_ink: ink() }
+        .NavActive => Paint { fill: raised(), ink: accent(), rim: raised(), hover: raised(), hover_ink: accent(), focus: raised(), focus_ink: accent() }
+    }
+}
+
+fn button(key: str, label: str, look: Look, w: ui.Sizing, move msg: Msg, mut v: ui.View<Msg>) {
+    sized_button(key, label, look, w, 36.0, 13.0, move msg, mut v)
+}
+
+fn sized_button(key: str, label: str, look: Look, w: ui.Sizing, h: f32, size: f32, move msg: Msg, mut v: ui.View<Msg>) {
+    let p = paint(look)
+    let align: ui.TextAlign = if look is .Nav | .NavActive { .Left } else { .Center }
+    let st = v.style(ui.Style {
+        bg: .Some(p.fill)
+        color: .Some(p.ink)
+        hover_bg: .Some(p.hover)
+        pressed_bg: .Some(p.focus)
+        hover_color: .Some(p.hover_ink)
+        pressed_color: .Some(p.focus_ink)
+        border_w: 2.0
+        border: .Some(p.rim)
+        pressed_border: .Some(accent())
+        radius: PILL_RADIUS
+        pad: pad(12.0, if h < 30.0 { 0.0 } else { 6.0 })
+        font: ui.Font.aligned(size, ui.FACE_MEDIUM, align)
+    })
+    v.button_box(key, label, w, .Fixed { pt: h }, st, move msg)
+}
+
+fn line(key: str, text: str, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { color: .Some(ink()) })
+    v.text_box(key, text, .Fill, .Hug, st)
+}
+
+fn colored(key: str, text: str, color: ui.Color, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { color: .Some(color) })
+    v.text_box(key, text, .Fill, .Hug, st)
+}
+
+// Small text in a colour of its own, for errors in the chat.
+fn small(key: str, text: str, color: ui.Color, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { color: .Some(color), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
+    v.text_box(key, text, .Fill, .Hug, st)
+}
+
+fn caption(key: str, text: str, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { color: .Some(faint()), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
+    v.text_box(key, text, .Fill, .Hug, st)
+}
+
+fn heading(key: str, text: str, size: f32, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { color: .Some(ink()), font: ui.Font.sized(size, ui.FACE_MEDIUM) })
+    v.text_box(key, text, .Fill, .Hug, st)
+    v.describe_heading()
+}
+
+fn card(key: str, mut v: ui.View<Msg>, body: |mut ui.View<Msg>| -> ()) {
+    let st = panel(ui.Insets.all(16.0), mut v)
+    v.col(key, ui.Box { gap: 8.0, style: st }, body)
+}
+
+fn fact_rows(facts: Vec<Fact>, mut v: ui.View<Msg>) {
+    for i in 0..facts.len() {
+        if facts.get_view(i) is .Some(f) {
+            // A hairline between the rows, as in a price table.
+            if i > 0 {
+                let thin = v.style(ui.Style { bg: .Some(raised()) })
+                v.rect("rule-$i", ui.Box { h: .Fixed { pt: 1.0 }, style: thin })
+            }
+            v.row_ix(i, ui.Box { gap: 12.0 }) { mut v =>
+                let name = v.style(ui.Style { color: .Some(faint()) })
+                v.text_box("label", f.label, .Fill, .Hug, name)
+                let value = v.style(ui.Style { color: .Some(ink()), font: ui.Font.sized(13.0, ui.FACE_TABULAR_MONO) })
+                v.text("value", f.value, value)
+            }
+        }
+    }
+}

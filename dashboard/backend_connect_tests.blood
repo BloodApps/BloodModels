@@ -1,0 +1,1082 @@
+// Connecting and testing with fake programs in a temporary home. PATH holds only the fakes and a
+// few harmless tools, so neither a real `opencode`, `claude` or `curl` nor the real keyring can run.
+// `pgrep` is a fake too, so the desktop script can only ever signal processes that a test started.
+
+const CONNECT_KEY: str = "sk-geheim-\"quote\\0123"
+
+/// Folders for one test: `home`, `bin` (all of PATH besides ~/.local/bin), `tmp`.
+priv fn connect_world(dir: str) needs { std.sys.Fs, std.sys.Env.TestControl } {
+    for name in ["home", "bin", "tmp"] { let _ = try std.sys.Fs.make_dir_all("$dir/$name") }
+    for tool in ["sh", "cat", "sed", "sleep", "env", "ls", "grep", "tr", "id"] { let _ = try std.sys.Fs.symlink("/usr/bin/$tool", "$dir/bin/$tool") }
+    std.sys.Env.Test.set("HOME", "$dir/home")
+    std.sys.Env.Test.set("PATH", "$dir/bin:$dir/home/.local/bin")
+    std.sys.Env.Test.set("TMPDIR", "$dir/tmp")
+    // Without this one a script finds no keyring at all.
+    connect_program(dir, "secret-tool", "[ \"$$*\" = 'lookup service modal-dashboard slot active' ] && [ -e '$dir/ring' ] && cat '$dir/ring'")
+    // Says what the files `service`, `app` and `cli` list; without the file nothing runs.
+    connect_program(dir, "pgrep", "echo \"$$*\" >>'$dir/pgrep-log'\nif [ \"$$3\" = -i ]; then if [ \"$$4\" = -f ]; then f=lines; else f=names; fi; else case $$4 in *opencode-cli*) f=service ;; *) f=app ;; esac; fi\n[ -f '$dir/'$$f ] || exit 1\ncat '$dir/'$$f")
+    connect_program(dir, "notify-send", "printf '%s\\n' \"$$@\" >>'$dir/notified'")
+}
+
+priv fn connect_program(dir: str, name: str, script: str) needs { std.sys.Fs } { assert write_new("$dir/bin/$name", "#!/bin/sh\n$script\n", 0o755) }
+
+/// Fakes that write down what they get, and answer.
+priv fn connect_fakes(dir: str) needs { std.sys.Fs } {
+    let log = "{ for a; do echo \"arg:$$a\"; done; env; ls -A; } >'$dir/log'"
+    connect_program(dir, "opencode", "$log\necho 'zu viel' >&2\necho OK")
+    connect_program(dir, "claude", "$log\necho OK")
+    connect_program(dir, "curl", "$log\ncat >'$dir/curl'\nprintf '%s' '{\"choices\":[{\"message\":{\"content\":\"OK\"}}]}'")
+}
+
+priv fn connect_ready() -> ConnectFacts {
+    ConnectFacts {
+        model: ConnectModel { id: "qwen4-35b", url: "http://127.0.0.1:9", context: 65536 },
+        status: .Ready,
+        key: .Keyring,
+        secret: CONNECT_KEY.clone(),
+    }
+}
+
+priv fn connect_put(path: str, text: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")
+    let _ = try std.sys.write_text(path, text)
+}
+
+priv fn connect_read(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) ?? "(nichts)" }
+
+priv fn connect_has(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.lstat(path)).is_ok() }
+
+/// The names of everything below `path`.
+priv fn connect_files(path: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let dirs: Vec<str> = [path.clone()]
+    let i: u64 = 0
+    while i < dirs.len() {
+        let dir = dirs[i].clone()
+        for e in std.sys.Fs.list(dir) ?? [] {
+            let is_dir = if (try std.sys.Fs.lstat("$dir/${e.name}")).ok() is .Some(st) { st.kind is .Dir } else { false }
+            if is_dir { dirs.push("$dir/${e.name}") } else { out.push("$dir/${e.name}") }
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn connect_mode(path: str) -> u16 needs { std.sys.Fs } { if (try std.sys.Fs.lstat(path)).ok() is .Some(st) { st.mode & 0o777 } else { 0 } }
+
+priv fn connect_now(mut c: Connect, mut jobs: ConnectJobs, facts: ConnectFacts, tool: ConnectTool) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let _ = connect_step(mut c, mut jobs, facts, .PreviewConnect { tool })
+    let _ = connect_step(mut c, mut jobs, facts, .Confirm)
+}
+
+priv fn connect_wait(mut c: Connect, mut jobs: ConnectJobs, facts: ConnectFacts) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    for _ in 0..2000 {
+        let _ = connect_step(mut c, mut jobs, facts, .Tick)
+        if !is_testing(c) { return }
+        wait_really()
+    }
+}
+
+priv fn link_of(c: Connect, tool: ConnectTool) -> LinkState { if connect_card(c, tool) is .Some(card) { card.link } else { .Foreign } }
+
+const SOME_CONFIG: str = "{\n  // mine\n  \"model\": \"a/b\",\n  \"providers\": {\n    \"x\": {}\n  }\n}\n"
+
+test "connect: a preview writes nothing, confirm writes with a backup, disconnect restores" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("dash")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path().clone()
+        connect_world(dir)
+        connect_fakes(dir)
+        let config = "$dir/home/.config/opencode/opencode.json"
+        connect_put(config, "")
+        assert (try std.sys.Fs.remove(config)).is_ok() && write_new(config, SOME_CONFIG, 0o640)
+        let jobs = connect_jobs()
+        let c = Connect {}
+        let facts = connect_ready()
+        let _ = connect_step(mut c, mut jobs, facts, .Tick)
+        assert c.cards.len() == 3
+        assert link_of(c, .OpenCode) == .NotConnected
+        let before = connect_files(dir)
+        let _ = connect_step(mut c, mut jobs, facts, .PreviewConnect { tool: .OpenCode })
+        let plan = c.plan.clone() ?? ConnectPlan { tool: .OpenAi, disconnect: false, changes: [] }
+        assert plan.changes.len() == 2
+        assert plan.changes[0].path == config && plan.changes[0].kind == .Change
+        assert plan.changes[0].added.contains("modal-dashboard") && !plan.changes[0].added.contains("mine")
+        assert plan.changes[1].path == "$dir/home/.local/bin/opencode-modal" && plan.changes[1].kind == .Create
+        assert connect_files(dir) == before
+        assert connect_read(config) == SOME_CONFIG
+        let _ = connect_step(mut c, mut jobs, facts, .Back)
+        assert c.plan.is_none()
+        let _ = connect_step(mut c, mut jobs, facts, .Confirm)
+        assert connect_files(dir) == before
+
+        connect_now(mut c, mut jobs, facts, .OpenCode)
+        assert c.error.is_empty() && c.plan.is_none() && c.notice.starts_with("Verbunden.")
+        assert link_of(c, .OpenCode) == .Connected
+        assert connect_read(config).contains("// mine") && connect_read(config).contains("\"modal-dashboard\"")
+        assert connect_mode(config) == 0o640
+        assert connect_mode(plan.changes[1].path) == 0o755
+        let backup = plan.changes[0].backup
+        assert backup.starts_with("$config.modal-backup-")
+        assert connect_read(backup) == SOME_CONFIG && connect_mode(backup) == 0o600
+        // A second time there is nothing to do.
+        let _ = connect_step(mut c, mut jobs, facts, .PreviewConnect { tool: .OpenCode })
+        assert c.plan.is_none() && c.error.is_empty() && !c.notice.is_empty()
+
+        // In the same second: the older backup stays.
+        let _ = connect_step(mut c, mut jobs, facts, .PreviewDisconnect { tool: .OpenCode })
+        assert c.plan.is_some()
+        let _ = connect_step(mut c, mut jobs, facts, .Confirm)
+        assert c.error.is_empty()
+        assert connect_read(config) == SOME_CONFIG
+        assert connect_read(backup) == SOME_CONFIG
+        assert connect_files("$dir/home/.config").len() == 3
+        assert connect_files("$dir/home/.local").is_empty()
+        assert link_of(c, .OpenCode) == .NotConnected
+        for file in connect_files(dir) { assert !connect_read(file).contains("sk-geheim") }
+        connect_shutdown(move jobs)
+    }
+}
+
+test "connect: an entry from before is updated by connecting and removed by disconnecting" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("dash")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path().clone()
+        connect_world(dir)
+        connect_fakes(dir)
+        let config = "$dir/home/.config/opencode/opencode.json"
+        let old = r#"{"a": 1, "providers": {"modal-dashboard": {"name":"Modal (dashboard)","env":["VLLM_API_KEY"],"package":"@opencode/ai/providers/openai-compatible","settings":{"baseURL":"http://127.0.0.1:9/v1"},"models":{"qwen4-35b":{"name":"qwen4-35b","capabilities":{"tools":true,"input":["text"],"output":["text"]},"limit":{"context":65536,"output":16384},"compatibility":{"reasoningField":"reasoning_content"}}}}}}"#
+        let jobs = connect_jobs()
+        let c = Connect {}
+        let facts = connect_ready()
+        connect_now(mut c, mut jobs, facts, .OpenCode)
+        connect_put(config, old)
+        // A fresh state looks at the files at once; the running one only every few seconds.
+        let fresh_jobs = connect_jobs()
+        let fresh = Connect {}
+        let _ = connect_step(mut fresh, mut fresh_jobs, facts, .Tick)
+        assert link_of(fresh, .OpenCode) == .Outdated
+        connect_shutdown(move fresh_jobs)
+        connect_now(mut c, mut jobs, facts, .OpenCode)
+        assert c.error.is_empty() && connect_read(config).contains("\"variants\"")
+        assert link_of(c, .OpenCode) == .Connected
+        connect_put(config, old)
+        let _ = connect_step(mut c, mut jobs, facts, .PreviewDisconnect { tool: .OpenCode })
+        let _ = connect_step(mut c, mut jobs, facts, .Confirm)
+        assert c.error.is_empty() && connect_read(config) == "{\"a\": 1}"
+        connect_shutdown(move jobs)
+    }
+}
+
+test "connect: a new configuration is private and goes again, .jsonc wins, a link stays a link" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("dash")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path().clone()
+        connect_world(dir)
+        connect_fakes(dir)
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "$dir/xdg")
+        let folder = "$dir/xdg/opencode"
+        let jobs = connect_jobs()
+        let c = Connect {}
+        let facts = connect_ready()
+        connect_now(mut c, mut jobs, facts, .OpenCode)
+        assert c.error.is_empty()
+        assert connect_mode("$folder/opencode.json") == 0o600
+        let _ = connect_step(mut c, mut jobs, facts, .PreviewDisconnect { tool: .OpenCode })
+        let _ = connect_step(mut c, mut jobs, facts, .Confirm)
+        assert !connect_has("$folder/opencode.json")
+
+        connect_put("$folder/opencode.json", "{}")
+        connect_put("$dir/dot/real.jsonc", SOME_CONFIG)
+        assert (try std.sys.Fs.symlink("../../dot/real.jsonc", "$folder/opencode.jsonc")).is_ok()
+        connect_now(mut c, mut jobs, facts, .OpenCode)
+        assert c.error.is_empty()
+        assert (std.sys.Fs.read_link("$folder/opencode.jsonc") ?? "") == "../../dot/real.jsonc"
+        assert connect_read("$dir/dot/real.jsonc").contains("modal-dashboard")
+        assert connect_read("$folder/opencode.json") == "{}"
+        assert connect_files("$dir/dot").len() == 1
+        let _ = connect_step(mut c, mut jobs, facts, .PreviewDisconnect { tool: .OpenCode })
+        let _ = connect_step(mut c, mut jobs, facts, .Confirm)
+        assert connect_read("$dir/dot/real.jsonc") == SOME_CONFIG
+        assert (std.sys.Fs.read_link("$folder/opencode.jsonc") ?? "") == "../../dot/real.jsonc"
+
+        assert (try std.sys.Fs.remove("$dir/dot/real.jsonc")).is_ok()
+        connect_now(mut c, mut jobs, facts, .OpenCode)
+        assert c.error.contains("Verknüpfung")
+        connect_shutdown(move jobs)
+    }
+}
+
+test "connect: a change between preview and confirm writes nothing and gives a new preview" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("dash")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path().clone()
+        connect_world(dir)
+        connect_fakes(dir)
+        let config = "$dir/home/.config/opencode/opencode.json"
+        connect_put(config, "{\"a\": 1}")
+        let jobs = connect_jobs()
+        let c = Connect {}
+        let facts = connect_ready()
+        let _ = connect_step(mut c, mut jobs, facts, .PreviewConnect { tool: .OpenCode })
+        connect_put(config, "{\"a\": 2}")
+        let _ = connect_step(mut c, mut jobs, facts, .Confirm)
+        assert connect_read(config) == "{\"a\": 2}"
+        assert c.plan.is_some() && c.notice.contains("neue Vorschau")
+        assert connect_files("$dir/home").len() == 1
+        // The model counts as well.
+        facts.model.context = 4096
+        let _ = connect_step(mut c, mut jobs, facts, .Confirm)
+        assert connect_read(config) == "{\"a\": 2}"
+        let _ = connect_step(mut c, mut jobs, facts, .Confirm)
+        assert connect_read(config).contains("\"a\": 2") && connect_read(config).contains("4096")
+        // Broken by now: no plan is left, and the reason is there.
+        let _ = connect_step(mut c, mut jobs, facts, .PreviewDisconnect { tool: .OpenCode })
+        connect_put(config, "{ modal-dashboard")
+        let _ = connect_step(mut c, mut jobs, facts, .Confirm)
+        assert c.plan.is_none() && c.error.contains("kein gültiges JSON")
+        assert connect_read(config) == "{ modal-dashboard"
+        assert connect_files("$dir/home/.local").len() == 1
+        connect_shutdown(move jobs)
+    }
+}
+
+test "connect: scripts and entries of others stay" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("dash")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path().clone()
+        connect_world(dir)
+        connect_fakes(dir)
+        let jobs = connect_jobs()
+        let c = Connect {}
+        let facts = connect_ready()
+        let script = "$dir/home/.local/bin/claude-modal"
+        connect_put(script, "#!/bin/sh\necho mine\n")
+        connect_now(mut c, mut jobs, facts, .ClaudeCode)
+        assert c.error.contains("nicht von diesem Dashboard")
+        assert link_of(c, .ClaudeCode) == .Foreign
+        let _ = connect_step(mut c, mut jobs, facts, .PreviewDisconnect { tool: .ClaudeCode })
+        assert c.plan.is_none() && !c.error.is_empty()
+        assert connect_read(script) == "#!/bin/sh\necho mine\n"
+
+        // Our script with somebody else's entry: only the script can go.
+        let config = "$dir/home/.config/opencode/opencode.json"
+        connect_now(mut c, mut jobs, facts, .OpenCode)
+        let foreign = "{\"providers\": {\"modal-dashboard\": {\"name\": \"Mine\"}}}"
+        connect_put(config, foreign)
+        connect_now(mut c, mut jobs, facts, .OpenCode)
+        assert !c.error.is_empty() && link_of(c, .OpenCode) == .Foreign
+        let _ = connect_step(mut c, mut jobs, facts, .PreviewDisconnect { tool: .OpenCode })
+        assert c.plan is .Some(p) && p.changes.len() == 1 && p.warnings.len() == 1
+        let _ = connect_step(mut c, mut jobs, facts, .Confirm)
+        assert connect_read(config) == foreign
+        assert connect_files("$dir/home/.local") == [script]
+        connect_shutdown(move jobs)
+    }
+}
+
+test "connect: a broken configuration is not written, and the card says why" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("dash")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path().clone()
+        connect_world(dir)
+        connect_fakes(dir)
+        let config = "$dir/home/.config/opencode/opencode.jsonc"
+        connect_put(config, "{\"a\": }")
+        let jobs = connect_jobs()
+        let c = Connect {}
+        let facts = connect_ready()
+        connect_now(mut c, mut jobs, facts, .OpenCode)
+        assert c.error.contains(config) && c.error.contains("kein gültiges JSON")
+        assert connect_card(c, .OpenCode) is .Some(card) && card.detail.contains(config) && !card.connect_refusal.is_empty()
+        assert connect_files("$dir/home") == [config.clone()]
+        // Write-protected on purpose.
+        connect_put(config, "{}")
+        assert (try std.sys.Fs.remove(config)).is_ok()
+        assert write_new(config, "{}", 0o444)
+        connect_now(mut c, mut jobs, facts, .OpenCode)
+        assert c.error.contains("schreibgeschützt")
+        assert connect_read(config) == "{}"
+        connect_shutdown(move jobs)
+    }
+}
+
+test "connect: the cards follow the model, the programs and PATH" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("dash")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path().clone()
+        connect_world(dir)
+        connect_program(dir, "opencode", "echo OK")
+        let jobs = connect_jobs()
+        let c = Connect {}
+        let facts = connect_ready()
+        connect_now(mut c, mut jobs, facts, .OpenCode)
+        assert link_of(c, .OpenCode) == .Connected
+        assert connect_card(c, .ClaudeCode) is .Some(card) && !card.installed && card.connect_refusal.contains("paru -S claude-code") && !card.test_refusal.is_empty()
+        facts.model.id = "anderes"
+        let _ = connect_step(mut c, mut jobs, facts, .Tick)
+        assert connect_card(c, .OpenCode) is .Some(other) && other.link == .Outdated && other.model == "qwen4-35b" && !other.test_refusal.is_empty() && other.connect_refusal.is_empty()
+        connect_now(mut c, mut jobs, facts, .OpenCode)
+        assert connect_card(c, .OpenCode) is .Some(now) && now.link == .Connected && now.model == "anderes"
+        // An address that is not known just now makes nothing outdated.
+        facts.model.url = ""
+        let _ = connect_step(mut c, mut jobs, facts, .Refresh)
+        assert connect_card(c, .OpenCode) is .Some(dark) && dark.link == .Connected && !dark.test_refusal.is_empty()
+        facts = connect_ready()
+        // A program that is gone can still be disconnected.
+        assert (try std.sys.Fs.remove("$dir/bin/opencode")).is_ok()
+        std.sys.Env.Test.set("PATH", "$dir/bin")
+        let _ = connect_step(mut c, mut jobs, facts, .Refresh)
+        assert connect_card(c, .OpenCode) is .Some(gone) && !gone.installed && gone.disconnect_refusal.is_empty() && !gone.connect_refusal.is_empty() && !gone.path_warning.is_empty() && gone.command.starts_with("/")
+        std.sys.Env.Test.unset("HOME")
+        let _ = connect_step(mut c, mut jobs, facts, .Refresh)
+        assert connect_card(c, .OpenCode) is .Some(lost) && !lost.connect_refusal.is_empty() && !lost.disconnect_refusal.is_empty()
+        connect_shutdown(move jobs)
+    }
+}
+
+test "connect: the scripts run, with the key only in the environment or a pipe" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("dash")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path().clone()
+        connect_world(dir)
+        connect_fakes(dir)
+        std.sys.Env.Test.set("ANTHROPIC_API_KEY", "echt")
+        connect_put("$dir/ring", CONNECT_KEY)
+        let jobs = connect_jobs()
+        let c = Connect {}
+        let facts = connect_ready()
+        for tool in [ConnectTool.OpenCode, ConnectTool.ClaudeCode, ConnectTool.OpenAi] {
+            connect_now(mut c, mut jobs, facts, tool)
+            assert !connect_read("$dir/home/.local/bin/${script_name(tool)}").contains("sk-geheim")
+            assert !connect_step(mut c, mut jobs, facts, .Test { tool })
+            assert is_testing(c)
+            connect_wait(mut c, mut jobs, facts)
+            assert c.trial.text == "OK"
+            assert c.trial.phase == .Passed && c.trial.tool == tool
+            let log = connect_read("$dir/log")
+            for line in log.lines() {
+                if line.starts_with("arg:") { assert !line.contains("sk-geheim") }
+            }
+            match tool {
+                .OpenCode => {
+                    assert log.starts_with("arg:run\narg:--standalone\narg:-m\narg:modal-dashboard/qwen4-35b\narg:Antworte nur mit OK\n")
+                    assert log.contains("\nVLLM_API_KEY=$CONNECT_KEY\n")
+                }
+                .ClaudeCode => {
+                    assert log.starts_with("arg:-p\narg:Antworte nur mit OK\n")
+                    assert log.contains("\nANTHROPIC_AUTH_TOKEN=$CONNECT_KEY\n") && log.contains("\nANTHROPIC_BASE_URL=http://127.0.0.1:9\n")
+                    assert log.contains("\nCLAUDE_CONFIG_DIR=$dir/home/.config/modal-dashboard/claude\n")
+                    assert !log.contains("ANTHROPIC_API_KEY")
+                }
+                .OpenAi => {
+                    assert log.starts_with("arg:--disable\narg:--config\narg:-\n")
+                    let sent = connect_read("$dir/curl")
+                    assert sent.contains("url = \"http://127.0.0.1:9/v1/chat/completions\"\n")
+                    assert sent.contains("header = \"Authorization: Bearer ${curl_quote(CONNECT_KEY)}\"\n")
+                    assert sent.contains("data-binary = \"${curl_quote("{\"model\":\"qwen4-35b\",\"messages\":[{\"role\":\"user\",\"content\":\"Antworte nur mit OK\"}]}")}\"\n")
+                    assert sent.contains("\nfail-with-body\n")
+                }
+            }
+            // It ran in an empty folder of its own, which is gone.
+            assert log.contains("\nPWD=$dir/tmp/modal-dashboard-test-")
+            assert connect_files("$dir/tmp").is_empty() && (std.sys.Fs.list("$dir/tmp") ?? []).is_empty()
+        }
+        assert connect_read("$dir/home/.config/opencode/opencode.json").contains("modal-dashboard")
+        connect_shutdown(move jobs)
+    }
+}
+
+test "connect: the key comes from the variable, the keyring or the file, in this order" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("dash")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path().clone()
+        connect_world(dir)
+        connect_fakes(dir)
+        let jobs = connect_jobs()
+        let c = Connect {}
+        let facts = connect_ready()
+        connect_now(mut c, mut jobs, facts, .OpenCode)
+        let _ = connect_step(mut c, mut jobs, facts, .Test { tool: .OpenCode })
+        connect_wait(mut c, mut jobs, facts)
+        assert c.trial.phase == .Failed && c.trial.text.contains("Code 1") && c.trial.text.contains("Kein API-Schlüssel")
+        connect_put("$dir/home/.config/modal-dashboard/key", "aus-der-datei\n")
+        std.sys.Env.Test.set("VLLM_API_KEY", "aus-der-variable")
+        // The test finds what the script will find later: not the variable of this window.
+        for step in [("aus-der-datei", KeySource.File), ("aus-dem-bund", KeySource.Keyring), ("aus-der-variable", KeySource.Environment)] {
+            if step.1 is .Keyring { connect_put("$dir/ring", step.0) }
+            facts.key = step.1
+            let _ = connect_step(mut c, mut jobs, facts, .Test { tool: .OpenCode })
+            connect_wait(mut c, mut jobs, facts)
+            assert c.trial.phase == .Passed
+            assert connect_read("$dir/log").contains("\nVLLM_API_KEY=${step.0}\n")
+        }
+        assert connect_card(c, .OpenCode) is .Some(card) && card.key_note.contains("VLLM_API_KEY")
+        connect_shutdown(move jobs)
+    }
+}
+
+test "connect: a failed test shows its code and last lines, but never the key" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("dash")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path().clone()
+        connect_world(dir)
+        connect_put("$dir/ring", CONNECT_KEY)
+        connect_program(dir, "opencode", ". '$dir/act'")
+        connect_program(dir, "curl", "cat >/dev/null; echo '{\"error\":\"nein\"}'; echo 'curl: (22) 401' >&2; exit 22")
+        let jobs = connect_jobs()
+        let c = Connect {}
+        let facts = connect_ready()
+        connect_now(mut c, mut jobs, facts, .OpenCode)
+        connect_now(mut c, mut jobs, facts, .OpenAi)
+        for act in [("echo weg; echo 'kein Netz' >&2; exit 7", "Code 7.\nkein Netz\nweg"), ("exit 0", "keine Antwort"), ("kill -9 $$$$", "unerwartet"), ("echo \"$$VLLM_API_KEY\"; exit 1", KEY_OUTPUT_HIDDEN)] {
+            connect_put("$dir/act", act.0)
+            let _ = connect_step(mut c, mut jobs, facts, .Test { tool: .OpenCode })
+            connect_wait(mut c, mut jobs, facts)
+            assert c.trial.phase == .Failed
+            assert c.trial.text.contains(act.1) && !c.trial.text.contains("geheim")
+        }
+        let _ = connect_step(mut c, mut jobs, facts, .Test { tool: .OpenAi })
+        connect_wait(mut c, mut jobs, facts)
+        assert c.trial.phase == .Failed
+        assert c.trial.text.contains("Code 22") && c.trial.text.contains("401") && c.trial.text.contains("nein")
+        // A lot of output neither blocks the program nor piles up here.
+        connect_put("$dir/act", "i=0; while [ $$i -lt 20000 ]; do echo \"zeile $$i\"; echo \"laut $$i\" >&2; i=$$((i+1)); done")
+        let _ = connect_step(mut c, mut jobs, facts, .Test { tool: .OpenCode })
+        connect_wait(mut c, mut jobs, facts)
+        assert c.trial.phase == .Passed && c.trial.text.ends_with("zeile 19999") && c.trial.text.lines().len() == 12
+        connect_shutdown(move jobs)
+    }
+}
+
+priv fn helper_runs(pid_file: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists("/proc/${connect_read(pid_file).trim()}") ?? false }
+
+/// Waits until the fake program has written its helper's process id.
+priv fn connect_helper(path: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    for _ in 0..1000 {
+        if connect_read(path).ends_with("\n") { return true }
+        wait_really()
+    }
+    false
+}
+
+priv fn helper_ended(pid_file: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    for _ in 0..400 {
+        if !helper_runs(pid_file) { return true }
+        wait_really()
+    }
+    false
+}
+
+test "connect: cancel, stop, time limit, exit and shutdown end the program with its helpers" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("dash")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path().clone()
+        connect_world(dir)
+        connect_put("$dir/ring", CONNECT_KEY)
+        connect_program(dir, "opencode", ". '$dir/act'")
+        let jobs = connect_jobs()
+        let c = Connect {}
+        let facts = connect_ready()
+        connect_now(mut c, mut jobs, facts, .OpenCode)
+        for how in ["cancel", "stop", "late", "exit", "shutdown"] {
+            let pid = "$dir/pid-$how"
+            connect_put("$dir/act", "sleep 60 & echo $$! >'$pid'; ${if how == "exit" { "echo OK; exit" } else { "wait" }}")
+            let _ = connect_step(mut c, mut jobs, facts, .Test { tool: .OpenCode })
+            assert connect_helper(pid)
+            if how != "exit" {
+                let _ = connect_step(mut c, mut jobs, facts, .Tick)
+                assert c.trial.phase == .Running
+                assert helper_runs(pid)
+            }
+            if how == "cancel" {
+                let _ = connect_step(mut c, mut jobs, facts, .CancelTest)
+                assert c.trial.phase == .Cancelled
+            } else if how == "stop" {
+                facts.stopping = true
+                let _ = connect_step(mut c, mut jobs, facts, .Tick)
+                facts.stopping = false
+                assert c.trial.phase == .Failed && c.trial.text.contains("gestoppt")
+            } else if how == "late" {
+                std.sys.Clock.Test.advance(std.time.seconds(599))
+                let _ = connect_step(mut c, mut jobs, facts, .Tick)
+                assert c.trial.phase == .Running && c.trial.seconds == 599
+                std.sys.Clock.Test.advance(std.time.seconds(1))
+                let _ = connect_step(mut c, mut jobs, facts, .Tick)
+                assert c.trial.phase == .Failed && c.trial.text.contains("10 Minuten")
+            } else if how == "exit" {
+                // The helper still has the pipes: the result must not wait for it.
+                connect_wait(mut c, mut jobs, facts)
+                assert c.trial.phase == .Passed
+            } else {
+                break
+            }
+            assert helper_ended(pid)
+            assert connect_has("$dir/tmp") && (std.sys.Fs.list("$dir/tmp") ?? []).is_empty()
+        }
+        connect_shutdown(move jobs)
+        assert helper_ended("$dir/pid-shutdown")
+        assert connect_has("$dir/tmp") && (std.sys.Fs.list("$dir/tmp") ?? []).is_empty()
+    }
+}
+
+test "connect: a test starts the server first and waits for it" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("dash")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path().clone()
+        connect_world(dir)
+        connect_fakes(dir)
+        connect_put("$dir/ring", CONNECT_KEY)
+        let jobs = connect_jobs()
+        let c = Connect {}
+        let facts = connect_ready()
+        facts.status = .Off
+        connect_now(mut c, mut jobs, facts, .OpenCode)
+        let test_it = ConnectAsk.Test { tool: .OpenCode }
+        // An error from before must not count once the start is under way.
+        facts.wake_error = "alt"
+        assert connect_step(mut c, mut jobs, facts, test_it)
+        assert c.trial.phase == .Waiting
+        assert !connect_step(mut c, mut jobs, facts, test_it)
+        facts.wake_error = ""
+        facts.starting = true
+        std.sys.Clock.Test.advance(std.time.seconds(300))
+        assert !connect_step(mut c, mut jobs, facts, .Tick)
+        assert c.trial.phase == .Waiting && c.trial.seconds == 300
+        assert !connect_has("$dir/log")
+        facts.starting = false
+        facts.status = .Ready
+        connect_wait(mut c, mut jobs, facts)
+        assert c.trial.phase == .Passed
+
+        // The start fails.
+        facts.status = .Off
+        assert connect_step(mut c, mut jobs, facts, test_it)
+        facts.starting = true
+        let _ = connect_step(mut c, mut jobs, facts, .Tick)
+        facts.starting = false
+        facts.wake_error = "Kein Server."
+        let _ = connect_step(mut c, mut jobs, facts, .Tick)
+        assert c.trial.phase == .Failed && c.trial.text == "Kein Server."
+
+        // It is never seen to begin.
+        facts.wake_error = ""
+        assert connect_step(mut c, mut jobs, facts, test_it)
+        let _ = connect_step(mut c, mut jobs, facts, .Tick)
+        assert c.trial.phase == .Waiting
+        std.sys.Clock.Test.advance(std.time.seconds(10))
+        let _ = connect_step(mut c, mut jobs, facts, .Tick)
+        assert c.trial.phase == .Failed
+
+        // One that already runs is not started again; another model ends the wait.
+        facts.starting = true
+        assert !connect_step(mut c, mut jobs, facts, test_it)
+        assert c.trial.phase == .Waiting
+        facts.model.id = "anderes"
+        let _ = connect_step(mut c, mut jobs, facts, .Tick)
+        assert c.trial.phase == .Failed && c.trial.text.contains("gewechselt")
+        connect_shutdown(move jobs)
+    }
+}
+
+test "connect: a test that cannot work is refused and starts nothing" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("dash")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path().clone()
+        connect_world(dir)
+        connect_fakes(dir)
+        let jobs = connect_jobs()
+        let c = Connect {}
+        let facts = connect_ready()
+        facts.status = .Off
+        assert !connect_step(mut c, mut jobs, facts, .Test { tool: .OpenAi })
+        assert c.trial.phase == .Failed && c.trial.text == "Zuerst verbinden."
+        connect_now(mut c, mut jobs, facts, .OpenAi)
+        for key in [KeySource.Loading, KeySource.Missing, KeySource.Memory] {
+            facts.key = key
+            assert !connect_step(mut c, mut jobs, facts, .Test { tool: .OpenAi })
+            assert c.trial.phase == .Failed && !c.trial.text.is_empty()
+        }
+        facts.key = .File
+        facts.status = .NotDeployed
+        assert !connect_step(mut c, mut jobs, facts, .Test { tool: .OpenAi })
+        facts.status = .Off
+        facts.model.context = 1024
+        assert !connect_step(mut c, mut jobs, facts, .Test { tool: .OpenAi })
+        assert c.trial.text.contains("nochmals verbinden")
+        assert !connect_has("$dir/log")
+        connect_shutdown(move jobs)
+    }
+}
+
+// ---- OpenCode Desktop ----
+
+const MENU_ENTRY: str = "[Desktop Entry]\r\nName=OpenCode\r\nExec=/home/U/Applications/opencode-desktop.AppImage\r\nType=Application"
+
+priv fn said_of(c: Connect) -> str { c.plan.clone().map { move p => std.text.join(p.warnings, "\n") } ?? c.notice.clone() }
+
+priv fn disconnect_now(mut c: Connect, mut jobs: ConnectJobs, facts: ConnectFacts) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let _ = connect_step(mut c, mut jobs, facts, .PreviewDisconnect { tool: .OpenCode })
+    let _ = connect_step(mut c, mut jobs, facts, .Confirm)
+}
+
+priv fn note_of(c: Connect) -> str { if connect_card(c, .OpenCode) is .Some(card) { card.desktop_note.clone() } else { "" } }
+
+test "desktop: connect wraps the menu entry after a backup, disconnect restores it byte for byte" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("dash")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path().clone()
+        connect_world(dir)
+        connect_fakes(dir)
+        std.sys.Env.Test.set("XDG_DATA_HOME", "$dir/share")
+        let apps = "$dir/share/applications"
+        let first = "$apps/opencode-desktop.desktop"
+        let second = "$apps/ai.opencode.desktop.desktop"
+        connect_put(first, MENU_ENTRY)
+        connect_put(second, "[Desktop Entry]\nExec=opencode-desktop %U\n")
+        let wrapper = "$dir/home/.local/bin/opencode-desktop-modal"
+        let jobs = connect_jobs()
+        let c = Connect {}
+        let facts = connect_ready()
+        let _ = connect_step(mut c, mut jobs, facts, .PreviewConnect { tool: .OpenCode })
+        let plan = c.plan.clone() ?? ConnectPlan { tool: .OpenAi, disconnect: false, changes: [] }
+        assert plan.changes.len() == 5
+        assert plan.changes[2].path == wrapper && plan.changes[2].kind == .Create
+        assert plan.changes[3].path == first && plan.changes[3].added.contains("Exec=$wrapper /home/U/")
+        assert plan.changes[4].path == second
+        assert said_of(c).contains("vollständig beenden")
+        assert connect_read(first) == MENU_ENTRY && !connect_has(wrapper)
+        let _ = connect_step(mut c, mut jobs, facts, .Refresh)
+        assert note_of(c).contains("noch nicht")
+
+        let _ = connect_step(mut c, mut jobs, facts, .Confirm)
+        assert c.error.is_empty() && c.notice.starts_with("Verbunden.") && c.notice.contains("vollständig beenden")
+        assert connect_read(first) == "[Desktop Entry]\r\nName=OpenCode\r\n# modal-dashboard, vorher: Exec=/home/U/Applications/opencode-desktop.AppImage\r\nExec=$wrapper /home/U/Applications/opencode-desktop.AppImage\r\nType=Application"
+        assert connect_mode(wrapper) == 0o755
+        assert connect_read(plan.changes[3].backup) == MENU_ENTRY
+        assert note_of(c).contains("beim Start aus dem Anwendungsmenü") && note_of(c).contains("vollständig beenden")
+        // A second time there is nothing to do.
+        let _ = connect_step(mut c, mut jobs, facts, .PreviewConnect { tool: .OpenCode })
+        assert c.plan.is_none() && c.error.is_empty()
+
+        // What the user changes elsewhere stays.
+        connect_put(first, connect_read(first).replace("Name=OpenCode", "Name=Meins"))
+        disconnect_now(mut c, mut jobs, facts)
+        assert c.error.is_empty() && c.notice.contains("vollständig beenden")
+        assert connect_read(first) == MENU_ENTRY.replace("Name=OpenCode", "Name=Meins")
+        assert connect_read(second) == "[Desktop Entry]\nExec=opencode-desktop %U\n"
+        assert !connect_has(wrapper)
+        for file in connect_files(dir) { assert !connect_read(file).contains("sk-geheim") }
+        connect_shutdown(move jobs)
+    }
+}
+
+test "desktop: without a menu entry the step is left out, and the window says so" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("dash")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path().clone()
+        connect_world(dir)
+        connect_fakes(dir)
+        let jobs = connect_jobs()
+        let c = Connect {}
+        let facts = connect_ready()
+        connect_now(mut c, mut jobs, facts, .OpenCode)
+        assert c.error.is_empty() && c.notice.contains("Kein Menüeintrag")
+        assert note_of(c).contains("Kein Menüeintrag")
+        assert !connect_has("$dir/home/.local/bin/opencode-desktop-modal")
+        connect_shutdown(move jobs)
+    }
+}
+
+test "desktop: a link, a foreign script and a changed Exec line are left alone" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("dash")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path().clone()
+        connect_world(dir)
+        connect_fakes(dir)
+        let entry = "$dir/home/.local/share/applications/opencode-desktop.desktop"
+        let wrapper = "$dir/home/.local/bin/opencode-desktop-modal"
+        let script = "$dir/home/.local/bin/opencode-modal"
+        let jobs = connect_jobs()
+        let c = Connect {}
+        let facts = connect_ready()
+
+        connect_put("$dir/real.desktop", MENU_ENTRY)
+        let _ = try std.sys.Fs.make_dir_all(std.path.parent(entry) ?? "/")
+        assert (try std.sys.Fs.symlink("$dir/real.desktop", entry)).is_ok()
+        connect_now(mut c, mut jobs, facts, .OpenCode)
+        assert c.error.is_empty() && c.notice.contains("Verknüpfung") && connect_has(script)
+        assert connect_read("$dir/real.desktop") == MENU_ENTRY && !connect_has(wrapper)
+        disconnect_now(mut c, mut jobs, facts)
+        assert (try std.sys.Fs.remove(entry)).is_ok()
+
+        connect_put(entry, MENU_ENTRY)
+        connect_put(wrapper, "#!/bin/sh\necho mine\n")
+        connect_now(mut c, mut jobs, facts, .OpenCode)
+        assert c.notice.contains("nicht von diesem Dashboard") && connect_has(script)
+        disconnect_now(mut c, mut jobs, facts)
+        assert connect_read(entry) == MENU_ENTRY && connect_read(wrapper) == "#!/bin/sh\necho mine\n"
+        assert (try std.sys.Fs.remove(wrapper)).is_ok()
+
+        connect_now(mut c, mut jobs, facts, .OpenCode)
+        let edited = connect_read(entry).replace(".AppImage\r\nType", ".AppImage --x\r\nType")
+        connect_put(entry, edited)
+        connect_now(mut c, mut jobs, facts, .OpenCode)
+        assert c.notice.contains("von Hand geändert") && connect_read(entry) == edited
+        assert note_of(c).contains("von Hand geändert")
+        disconnect_now(mut c, mut jobs, facts)
+        assert c.notice.contains("von Hand geändert") && c.notice.contains("bleibt")
+        assert connect_read(entry) == edited && connect_has(wrapper) && !connect_has(script)
+        // The rest is gone already; there is still something to undo, and it says why nothing happens.
+        assert connect_card(c, .OpenCode) is .Some(card) && card.disconnect_refusal.is_empty()
+        disconnect_now(mut c, mut jobs, facts)
+        assert c.plan.is_none() && c.notice.starts_with("Es gibt nichts zu ändern.") && c.notice.contains("bleibt")
+        connect_shutdown(move jobs)
+    }
+}
+
+/// A connected world with the desktop script, and a program that writes down what it gets.
+priv fn desktop_world(dir: str) -> str needs { std.sys.Fs, std.sys.Env.TestControl } {
+    connect_world(dir)
+    connect_program(dir, "app", "{ for a; do echo \"arg:$$a\"; done; env; } >'$dir/app-log'")
+    let wrapper = "$dir/home/.local/bin/opencode-desktop-modal"
+    connect_put(wrapper, "")
+    assert (try std.sys.Fs.remove(wrapper)).is_ok()
+    assert write_new(wrapper, desktop_wrapper_text("$dir/home/.config/modal-dashboard/key"), 0o755)
+    wrapper
+}
+
+priv fn run_with(dir: str, move argv: Vec<str>, move env: Vec<str>) -> str needs { std.sys.Process } {
+    env.push("HOME=$dir/home")
+    env.push("PATH=$dir/bin")
+    let cmd = std.sys.argv_command(argv)
+    cmd.env = .Some(env)
+    cmd.stdout = .Capture
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => return "(IoError)"
+        std.sys.Nonzero { .. } => return "(Nonzero)"
+    }
+    "${out.stdout}${out.stderr}"
+}
+
+/// Starts the app through the script, as the menu does, and returns what the script printed.
+priv fn menu_start(dir: str, wrapper: str, move env: Vec<str>) -> str needs { std.sys.Process, std.sys.Fs } {
+    let _ = (try std.sys.Fs.remove("$dir/app-log")).ok()
+    run_with(dir, [wrapper.clone(), "$dir/bin/app", "a b", "%U"], move env)
+}
+
+/// A process of the test itself that stays for a while, not a child that somebody would have to wait
+/// for. Its number is in `file`. With `fuse` it holds /dev/fuse, like the helper of an AppImage.
+priv fn start_sleeper(dir: str, file: str, move env: Vec<str>, fuse: bool) needs { std.sys.Process, std.sys.Fs } { start_named(dir, file, "sleep", move env, fuse) }
+
+/// The same with `name` as its command line, which is how the script sees what a process is.
+priv fn start_named(dir: str, file: str, name: str, move env: Vec<str>, fuse: bool) needs { std.sys.Process, std.sys.Fs } {
+    let hold = if fuse { "exec 9<>/dev/fuse; " } else { "" }
+    let said = run_with(dir, ["/usr/bin/bash", "-c", "${hold}(exec -a '$name' /usr/bin/sleep 30) </dev/null >/dev/null 2>&1 & echo $$! >'$dir/$file'"], move env)
+    assert said.is_empty()
+    // Until then it still shows the command line of the shell.
+    for _ in 0..1000 {
+        if connect_read("/proc/${connect_read("$dir/$file").trim()}/cmdline").starts_with(name) { return }
+        wait_really()
+    }
+    assert name == "did not start"
+}
+
+const SERVICE_LINE: str = "/x/opencode-cli serve --service"
+
+/// Waits until a message that was sent on the side has arrived.
+priv fn was_notified(dir: str, part: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    for _ in 0..1000 {
+        if connect_read("$dir/notified").contains(part) { return true }
+        wait_really()
+    }
+    false
+}
+
+priv fn end_sleeper(dir: str, file: str) needs { std.sys.Process, std.sys.Fs } {
+    let _ = run_with(dir, ["/bin/sh", "-c", "kill ${connect_read("$dir/$file").trim()} 2>/dev/null; exit 0"], [])
+}
+
+test "desktop: the script gives the app the key, and starts it without one too" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("dash")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path().clone()
+        let wrapper = desktop_world(dir)
+
+        let said = menu_start(dir, wrapper, [])
+        let log = connect_read("$dir/app-log")
+        assert log.starts_with("arg:a b\narg:%U\n") && !log.contains("VLLM_API_KEY")
+        assert said.contains("Kein API-Schlüssel") && was_notified(dir, "Kein API-Schlüssel")
+        assert !connect_has("$dir/pgrep-log")
+
+        connect_put("$dir/home/.config/modal-dashboard/key", "aus-der-datei\n")
+        for step in [("", "aus-der-datei"), ("aus-dem-bund", "aus-dem-bund")] {
+            if !step.0.is_empty() { connect_put("$dir/ring", step.0) }
+            assert menu_start(dir, wrapper, []).is_empty()
+            assert connect_read("$dir/app-log").contains("\nVLLM_API_KEY=${step.1}\n")
+        }
+        assert (try std.sys.Fs.remove("$dir/notified")).is_ok()
+        assert menu_start(dir, wrapper, ["VLLM_API_KEY=aus-der-variable"]).is_empty()
+        assert connect_read("$dir/app-log").contains("\nVLLM_API_KEY=aus-der-variable\n")
+        // An exported `key` or `lines` of the user gets nothing of ours.
+        assert menu_start(dir, wrapper, ["key=meins", "lines=meins"]).is_empty()
+        let after = connect_read("$dir/app-log")
+        assert after.contains("\nVLLM_API_KEY=aus-dem-bund\n") && !after.contains("\nkey=aus-dem-bund")
+        assert !connect_has("$dir/notified")
+    }
+}
+
+test "desktop: only a background service without the key is ended, and only if nothing else runs" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("dash")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path().clone()
+        let wrapper = desktop_world(dir)
+        connect_put("$dir/ring", CONNECT_KEY)
+        // Each tool that the script calls writes down its arguments.
+        for tool in ["sed", "tr", "id", "sleep", "cat"] {
+            assert (try std.sys.Fs.remove("$dir/bin/$tool")).is_ok()
+            connect_program(dir, tool, "echo \"$tool $$*\" >>'$dir/argv-log'\nexec /usr/bin/$tool \"$$@\"")
+        }
+        let right = "VLLM_API_KEY=$CONNECT_KEY"
+
+        // It has the key already.
+        start_named(dir, "pid", SERVICE_LINE, [right.clone()], false)
+        connect_put("$dir/service", connect_read("$dir/pid"))
+        assert menu_start(dir, wrapper, []).is_empty()
+        assert helper_runs("$dir/pid")
+        assert connect_read("$dir/app-log").contains("\n$right\n")
+        end_sleeper(dir, "pid")
+
+        // Another key, and none at all.
+        for old in ["VLLM_API_KEY=alt", "OTHER=1"] {
+            start_named(dir, "pid", SERVICE_LINE, [old.clone()], false)
+            connect_put("$dir/service", connect_read("$dir/pid"))
+            assert menu_start(dir, wrapper, []).is_empty()
+            assert helper_ended("$dir/pid")
+            assert connect_has("$dir/app-log")
+        }
+
+        // The app or OpenCode in a terminal is open: nothing is ended.
+        start_sleeper(dir, "other", [], false)
+        for open in ["app", "names", "lines"] {
+            start_named(dir, "pid", SERVICE_LINE, ["VLLM_API_KEY=alt"], false)
+            connect_put("$dir/service", connect_read("$dir/pid"))
+            connect_put("$dir/$open", connect_read("$dir/other"))
+            assert menu_start(dir, wrapper, []).contains("vollständig beenden")
+            assert was_notified(dir, "vollständig beenden")
+            assert helper_runs("$dir/pid") && helper_runs("$dir/other")
+            assert connect_has("$dir/app-log")
+            assert (try std.sys.Fs.remove("$dir/$open")).is_ok()
+            end_sleeper(dir, "pid")
+        }
+        end_sleeper(dir, "other")
+
+        // What the helper of a closed AppImage leaves behind is not the app.
+        start_sleeper(dir, "mount", [], true)
+        start_named(dir, "pid", SERVICE_LINE, ["VLLM_API_KEY=alt"], false)
+        connect_put("$dir/service", connect_read("$dir/pid"))
+        connect_put("$dir/app", connect_read("$dir/mount"))
+        assert menu_start(dir, wrapper, []).is_empty()
+        assert helper_ended("$dir/pid") && helper_runs("$dir/mount")
+        end_sleeper(dir, "mount")
+
+        for log in ["argv-log", "pgrep-log", "notified"] { assert !connect_read("$dir/$log").contains("sk-geheim") }
+
+        // The patterns find the service and the app, never the script itself.
+        let patterns: Vec<str> = []
+        for line in connect_read("$dir/pgrep-log").lines() {
+            if line.contains(" -f ") && !line.contains(" -i ") { patterns.push(line[line.find(" -f ")? + 4..].clone()) }
+        }
+        let service = "/home/u/.local/share/x/cli/2.6.7/opencode-cli serve --service"
+        let own = "/bin/sh $wrapper $dir/bin/app a b %U"
+        connect_put("$dir/lines", "$service\n$own\n$dir/bin/app a b\n")
+        let seen: Vec<str> = []
+        for p in patterns {
+            connect_put("$dir/pattern", "$p\n")
+            seen.push(run_with(dir, ["/usr/bin/grep", "-E", "-f", "$dir/pattern", "$dir/lines"], []))
+        }
+        assert seen.contains("$service\n") && seen.contains("$dir/bin/app a b\n")
+        for found in seen { assert !found.contains(own) }
+    }
+}
+
+test "desktop: whatever else looks like OpenCode keeps the service, the script's own processes do not" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("dash")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path().clone()
+        let wrapper = desktop_world(dir)
+        connect_put("$dir/ring", CONNECT_KEY)
+        let old = "VLLM_API_KEY=alt"
+
+        // Found by name or command line only: another path, a launcher, a terminal, `env -u`.
+        start_sleeper(dir, "other", [], false)
+        let starts: Vec<Vec<str>> = []
+        starts.push([wrapper.clone(), "$dir/bin/app"])
+        starts.push([wrapper.clone(), "/usr/bin/env", "-u", "FOO", "$dir/bin/app"])
+        starts.push([wrapper.clone(), "/usr/bin/env", "-v", "$dir/bin/app"])
+        for argv in starts {
+            start_named(dir, "pid", SERVICE_LINE, [old.clone()], false)
+            connect_put("$dir/service", connect_read("$dir/pid"))
+            let unsure = argv.contains("-v")
+            if unsure { let _ = (try std.sys.Fs.remove("$dir/lines")).ok() } else { connect_put("$dir/lines", "${connect_read("$dir/pid")}${connect_read("$dir/other")}") }
+            assert run_with(dir, argv.clone(), []).contains("vollständig beenden")
+            assert helper_runs("$dir/pid") && helper_runs("$dir/other")
+            end_sleeper(dir, "pid")
+        }
+        end_sleeper(dir, "other")
+        let asked = connect_read("$dir/pgrep-log")
+        assert asked.contains(" -i opencode\n") && asked.contains(" -i -f opencode\n")
+        // The argument of `-u` is not the program.
+        assert asked.contains("bin/app( |$$)") && !asked.contains("^([^ ]*/)?FOO")
+
+        // The script itself, its parents that only name it, the service and AppImage helpers.
+        start_sleeper(dir, "mount", [], true)
+        start_named(dir, "pid", SERVICE_LINE, [old.clone()], false)
+        connect_put("$dir/service", connect_read("$dir/pid"))
+        assert (try std.sys.Fs.remove("$dir/bin/pgrep")).is_ok()
+        connect_program(dir, "pgrep", "if [ \"$$3\" = -i ]; then echo $$PPID; cat '$dir/family' '$dir/service' '$dir/mount'; exit 0; fi\ncase $$4 in *opencode-cli*) cat '$dir/service'; exit 0 ;; esac\nexit 1")
+        let launcher = "echo $$$$ >'$dir/family'; \"$$0\" \"$$@\"; :"
+        assert run_with(dir, ["/bin/sh", "-c", launcher.clone(), wrapper.clone(), "$dir/bin/app"], []).is_empty()
+        assert helper_ended("$dir/pid") && helper_runs("$dir/mount")
+
+        // A parent that is OpenCode itself, as when its shell tool starts the app: it counts.
+        start_named(dir, "pid", SERVICE_LINE, [old.clone()], false)
+        connect_put("$dir/service", connect_read("$dir/pid"))
+        assert run_with(dir, ["/bin/sh", "-c", "echo $$$$ >'$dir/family'; \"$$W\" '$dir/bin/app'; :"], ["W=$wrapper"]).contains("vollständig beenden")
+        assert helper_runs("$dir/pid")
+        end_sleeper(dir, "pid")
+        end_sleeper(dir, "mount")
+    }
+}
+
+test "desktop: a process that no longer is the service is not ended" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("dash")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path().clone()
+        let wrapper = desktop_world(dir)
+        connect_put("$dir/ring", CONNECT_KEY)
+        start_sleeper(dir, "pid", ["VLLM_API_KEY=alt"], false)
+        connect_put("$dir/service", connect_read("$dir/pid"))
+        assert menu_start(dir, wrapper, []).contains("liess sich nicht beenden")
+        assert helper_runs("$dir/pid") && connect_has("$dir/app-log")
+        end_sleeper(dir, "pid")
+    }
+}
+
+test "desktop: a keyring or a notifier that hangs does not stop the app" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("dash")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path().clone()
+        let wrapper = desktop_world(dir)
+        assert (try std.sys.Fs.remove("$dir/bin/secret-tool")).is_ok()
+        connect_program(dir, "secret-tool", "exec /usr/bin/sleep 20")
+        // The same as the real one, only sooner.
+        connect_program(dir, "timeout", "echo \"$$*\" >'$dir/timeout-log'\nshift 3\nexec /usr/bin/timeout -k 1 1 \"$$@\"")
+        assert (try std.sys.Fs.remove("$dir/bin/notify-send")).is_ok()
+        connect_program(dir, "notify-send", "/usr/bin/sleep 5\necho late >'$dir/notify-done'")
+        let said = menu_start(dir, wrapper, [])
+        assert said.contains("Kein API-Schlüssel") && connect_has("$dir/app-log") && !connect_has("$dir/notify-done")
+        assert connect_read("$dir/timeout-log") == "-k 5 60 secret-tool lookup service modal-dashboard slot active\n"
+        connect_put("$dir/home/.config/modal-dashboard/key", "aus-der-datei\n")
+        assert menu_start(dir, wrapper, []).is_empty()
+        assert connect_read("$dir/app-log").contains("\nVLLM_API_KEY=aus-der-datei\n")
+    }
+}
+
+test "desktop: another data folder at disconnect, and no entry at all" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("dash")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path().clone()
+        connect_world(dir)
+        connect_fakes(dir)
+        let entry = "$dir/home/.local/share/applications/opencode-desktop.desktop"
+        let wrapper = "$dir/home/.local/bin/opencode-desktop-modal"
+        let jobs = connect_jobs()
+        let c = Connect {}
+        let facts = connect_ready()
+        connect_put(entry, MENU_ENTRY)
+        connect_now(mut c, mut jobs, facts, .OpenCode)
+        std.sys.Env.Test.set("XDG_DATA_HOME", "$dir/elsewhere")
+        disconnect_now(mut c, mut jobs, facts)
+        assert c.error.is_empty() && connect_read(entry) == MENU_ENTRY && !connect_has(wrapper)
+
+        // Connected in a folder that is not looked at later: the script has to stay.
+        std.sys.Env.Test.set("XDG_DATA_HOME", "$dir/first")
+        connect_put("$dir/first/applications/opencode-desktop.desktop", MENU_ENTRY)
+        assert (try std.sys.Fs.remove(entry)).is_ok()
+        connect_now(mut c, mut jobs, facts, .OpenCode)
+        std.sys.Env.Test.set("XDG_DATA_HOME", "$dir/elsewhere")
+        disconnect_now(mut c, mut jobs, facts)
+        assert c.notice.contains("kein Menüeintrag gefunden") && connect_has(wrapper)
+        connect_shutdown(move jobs)
+    }
+}
+
+test "desktop: a broken configuration does not keep the menu entry from being put back" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("dash")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path().clone()
+        connect_world(dir)
+        connect_fakes(dir)
+        let entry = "$dir/home/.local/share/applications/opencode-desktop.desktop"
+        let config = "$dir/home/.config/opencode/opencode.json"
+        let jobs = connect_jobs()
+        let c = Connect {}
+        let facts = connect_ready()
+        connect_put(entry, MENU_ENTRY)
+        connect_now(mut c, mut jobs, facts, .OpenCode)
+        connect_put(config, "{ modal-dashboard")
+        disconnect_now(mut c, mut jobs, facts)
+        assert c.error.is_empty() && c.notice.contains("kein gültiges JSON")
+        assert connect_read(entry) == MENU_ENTRY && !connect_has("$dir/home/.local/bin/opencode-desktop-modal")
+        assert connect_read(config) == "{ modal-dashboard"
+        connect_shutdown(move jobs)
+    }
+}
+
+test "desktop: without a saved key the card does not promise it" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("dash")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path().clone()
+        connect_world(dir)
+        connect_fakes(dir)
+        connect_put("$dir/home/.local/share/applications/opencode-desktop.desktop", MENU_ENTRY)
+        let jobs = connect_jobs()
+        let c = Connect {}
+        let facts = connect_ready()
+        connect_now(mut c, mut jobs, facts, .OpenCode)
+        for key in [KeySource.Environment, KeySource.Memory, KeySource.Missing] {
+            facts.key = key
+            let _ = connect_step(mut c, mut jobs, facts, .Refresh)
+            assert note_of(c).contains("braucht einen gespeicherten Schlüssel") && !note_of(c).contains("bekommt den Schlüssel")
+        }
+        facts.key = .File
+        let _ = connect_step(mut c, mut jobs, facts, .Refresh)
+        assert note_of(c).contains("bekommt den Schlüssel")
+        connect_shutdown(move jobs)
+    }
+}

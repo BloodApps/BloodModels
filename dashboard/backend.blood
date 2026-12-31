@@ -1,0 +1,989 @@
+// Runs `modal` and `curl` for the window. Children are polled on each Tick, never waited for.
+// The rules are in backend_core.blood, backend_models.blood and backend_billing.blood; the commands
+// about the list of models are in backend_model_jobs.blood.
+
+const HEALTH_MAX_S: u64 = 30
+const CHAT_MAX_S: u64 = 900
+const MODAL_MAX_S: u64 = 45
+/// Building an image can take many minutes.
+const DEPLOY_MAX_S: u64 = 1800
+/// Of the output of a deploy or download only the end is kept, about this many bytes.
+const TAIL_KEEP: u64 = 16_384
+/// A command that prints more than this is ended.
+const OUTPUT_MAX: u64 = 32_000_000
+/// No other program gets these; a download gets its token under a name of its own.
+priv fn secret_vars() -> Vec<str> { ["VLLM_API_KEY", "HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "MODEL_HF_TOKEN"] }
+
+/// What the backend runs and asks. Tests put harmless commands and a dead address here.
+pub struct Programs {
+    /// Program and leading arguments; the same for `curl` and `browser`.
+    pub modal: Vec<str>
+    /// Tried below $HOME when `modal` is not on PATH; empty for no second try.
+    pub modal_in_home: str
+    pub curl: Vec<str>
+    pub browser: Vec<str>
+    pub secret_tool: Vec<str>
+    /// Stands in for the address of every server; empty in the app.
+    pub base_url: str
+}
+
+/// A running command and what it has printed so far. What has arrived is read on every poll: a
+/// command with a long output would otherwise block on its full pipe and never end.
+pub linear struct Proc {
+    priv child: std.sys.IoChild
+    priv out: std.bytes.Bytes
+    priv err: std.bytes.Bytes
+    /// Only the end of the output counts.
+    priv tail: bool
+}
+
+pub linear struct Jobs {
+    priv programs: Programs
+    /// The active app; the others are in `others`.
+    priv track: Track
+    priv others: Vec<Watch>
+    priv list: Option<Proc>
+    /// A container list that names an app no app list has shown yet, when it came, and by the wall
+    /// clock. It waits for the next app list.
+    priv held: Option<JobResult>
+    priv held_ns: u64
+    priv held_wall_s: i64
+    priv logs: Option<Proc>
+    priv logs_app: str
+    priv stop: Option<Proc>
+    priv stop_app: str
+    priv stop_id: str
+    /// The stop of one container, apart from `stop`, which belongs to the Stop of an app.
+    priv single: Option<Proc>
+    priv single_app: str
+    priv single_id: str
+    priv health: Option<Proc>
+    priv chat: Option<Proc>
+    priv billing: Option<Proc>
+    priv apps: Option<Proc>
+    /// The last readable app list.
+    priv app_rows: Vec<AppRow>
+    /// Looks up the address of the server of `url_app`.
+    priv url: Option<Proc>
+    priv url_app: str
+    priv deploy: Option<Proc>
+    priv deploy_app: str
+    priv shelf: Shelf
+    /// `modal volume ls` for the folder `files_dir`.
+    priv files: Option<Proc>
+    priv download: Option<Proc>
+    priv hub: HfClient
+    priv keys: KeyStore
+    /// `secret-tool`, one command at a time.
+    priv key_child: Option<Proc>
+    priv key_write: Option<Proc>
+    /// Held while the saved keys are read and changed, so that two windows do not mix them up.
+    priv key_lock: Option<std.sys.Fs.Lock>
+}
+
+pub fn jobs_new() -> Jobs {
+    jobs_with(Programs {
+        modal: ["modal"],
+        modal_in_home: ".local/bin/modal",
+        curl: ["curl"],
+        browser: ["xdg-open"],
+        secret_tool: ["secret-tool"],
+        base_url: "",
+    })
+}
+
+pub fn jobs_with(move programs: Programs) -> Jobs {
+    let hub = hf_with(programs.curl.clone())
+    Jobs {
+        programs,
+        track: new_track(DEFAULT_APP),
+        others: [],
+        list: .None,
+        held: .None,
+        held_ns: 0,
+        held_wall_s: 0,
+        logs: .None,
+        logs_app: "",
+        stop: .None,
+        stop_app: "",
+        stop_id: "",
+        single: .None,
+        single_app: "",
+        single_id: "",
+        health: .None,
+        chat: .None,
+        billing: .None,
+        apps: .None,
+        app_rows: [],
+        url: .None,
+        url_app: "",
+        deploy: .None,
+        deploy_app: "",
+        shelf: Shelf {},
+        files: .None,
+        download: .None,
+        hub: move hub,
+        keys: KeyStore {},
+        key_child: .None,
+        key_write: .None,
+        key_lock: .None,
+    }
+}
+
+// Reads the configuration (hourly rate, included credits) from the environment.
+pub fn session_new() -> Session needs { std.sys.Env } {
+    let credits = parse_amount(std.sys.Env.var("DASHBOARD_USD_CREDITS") ?? "") ?? DEFAULT_CREDITS_USD
+    session_with(credits, parse_amount(std.sys.Env.var("DASHBOARD_USD_PER_HOUR") ?? ""))
+}
+
+/// `rate` is the hourly rate if it is configured by hand.
+pub fn session_with(credits: f64, rate: Option<f64>) -> Session {
+    Session {
+        status: .Unknown,
+        chat: [],
+        sending: false,
+        starting: false,
+        stopping: false,
+        start_seconds: 0,
+        start_detail: "",
+        stop_seconds: 0,
+        stop_detail: "",
+        stop_error: "",
+        deploying: false,
+        deploy_seconds: 0,
+        deploy_line: "",
+        deploy_error: "",
+        wake_error: "",
+        returned_draft: "",
+        notice: "",
+        run_seconds: 0,
+        cost_usd: 0.0,
+        usd_per_hour: rate ?? DEFAULT_USD_PER_HOUR,
+        rate_from_modal: false,
+        rate_from_env: rate.is_some(),
+        key: KeyState {
+            source: .Loading,
+            place: "",
+            masked: "",
+            pending_masked: "",
+            previous_masked: [],
+            replaces_saved: false,
+            unreadable: false,
+            unconfirmed: false,
+            overridden: false,
+            work: .Loading,
+            work_seconds: 0,
+            server: .Unknown,
+            restart_needed: false,
+            redeploy: false,
+            advice: "",
+            notice: "",
+            error: "",
+            shown: "",
+            shown_slot: .None,
+            copy: "",
+            shell: "$$VLLM_API_KEY",
+        },
+        billing: billing_new(credits),
+        metrics: Metrics {
+            containers: 0,
+            uptime_seconds: 0,
+            requests: 0,
+            failures: 0,
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            last_prompt_tokens: 0,
+            last_completion_tokens: 0,
+            last_tokens_per_second: 0.0,
+            last_reply_seconds: 0.0,
+        },
+    }
+}
+
+pub fn step(mut s: Session, mut jobs: Jobs, move cmd: Command) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let now_ns = std.sys.Clock.now()
+    let wall_s = std.time.wall_ns() / 1_000_000_000
+    // A command is about the models the window shows, so another program's change of the list waits
+    // for the next Tick. Only the very first step cannot do without the list.
+    if jobs.shelf.next_read_ns == 0 || cmd is .Tick && now_ns >= jobs.shelf.next_read_ns { read_models(mut s, mut jobs, now_ns) }
+    match move cmd {
+        .Start => start_server(mut s, mut jobs, now_ns)
+        .Stop => {
+            let app = jobs.track.app.clone()
+            stop_server(mut s, mut jobs, app, now_ns)
+        }
+        .Deploy => {
+            let may = jobs.track.deployed is .Some(false) || s.key.redeploy
+            if may && !s.deploying && !s.stopping {
+                let app = jobs.track.app.clone()
+                let id = if s.models.list.models.is_empty() { "" } else { s.model.id.clone() }
+                start_deploy(mut s, mut jobs, app, id, s.model.context, now_ns)
+            }
+        }
+        .Send { text } => send_chat(mut s, mut jobs, text, now_ns)
+        .ClearChat => {
+            // The answer under way belongs to the lines that would go.
+            if !s.sending { s.chat = [] }
+        }
+        .CancelChat => {
+            // What has arrived by now is kept.
+            collect_chat(mut s, mut jobs, now_ns)
+            cancel_chat(mut s, mut jobs.track)
+            drop_child(mut jobs.chat)
+        }
+        .RefreshBilling => begin_billing(mut s, mut jobs.track, now_ns)
+        .OpenUsage => open_usage(mut s, jobs.programs)
+        .Key { ask } => key_command(mut s, mut jobs, move ask, now_ns, wall_s)
+        .Model { ask } => model_command(mut s, mut jobs, move ask, now_ns)
+        .CancelDeploy => {
+            let app = jobs.track.app.clone()
+            stop_deploy(mut s, mut jobs, app, now_ns)
+        }
+        .StopWaiting => {
+            let app = jobs.track.app.clone()
+            stop_waiting(mut s, mut jobs, app, now_ns)
+        }
+        .StopContainer { id } => on_each_app(mut s, mut jobs) { mut _s, mut t => ask_single_stop(mut t, id) }
+        .Tick => {
+            collect_keys(mut s, mut jobs, wall_s)
+            launch_keys(mut jobs, now_ns)
+            jobs.track.key_count = jobs.keys.count
+            collect(mut s, mut jobs, now_ns, wall_s)
+            collect_models(mut s, mut jobs, now_ns)
+            launch_due(mut s, mut jobs, now_ns, wall_s)
+            launch_models(mut jobs, s.models.list, now_ns)
+            note_deployments(mut s, mut jobs)
+        }
+    }
+    price_models(mut s, mut jobs)
+    refresh(mut s, jobs.track, now_ns, wall_s)
+    s.model.url = server_url(jobs)
+    refresh_models(mut s, mut jobs, now_ns, wall_s)
+    refresh_key(mut s, mut jobs.keys, jobs.track, now_ns)
+    jobs.track.key_count = jobs.keys.count
+    if !is_key_busy(jobs.keys) { free_keys(mut jobs) }
+}
+
+// Aborts every child process. Called once when the window closes. A Stop that is not finished
+// is handed to commands that outlive the app: each known container gets its own, and where containers
+// are likely to come back the app is stopped as a whole (`leaves_app_stop`). A download is asked
+// to end and gets a few seconds for it, as only then does it end at Modal at once.
+pub fn shutdown(move jobs: Jobs) needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let Jobs { programs, track, others, list, held: _, held_ns: _, held_wall_s: _, logs, logs_app: _, stop, stop_app: _, stop_id: _, single, single_app: _, single_id: _, health, chat, billing, apps, app_rows: _, url, url_app: _, deploy, deploy_app: _, shelf: _, files, download, hub, keys, key_child, key_write, key_lock } = move jobs
+    abort_proc(move list)
+    abort_proc(move logs)
+    abort_proc(move stop)
+    abort_proc(move single)
+    abort_proc(move health)
+    abort_proc(move chat)
+    abort_proc(move billing)
+    abort_proc(move apps)
+    abort_proc(move url)
+    // Nobody would see how these end. What is deployed so far stays as it is.
+    abort_proc(move deploy)
+    abort_proc(move files)
+    hf_close(move hub)
+    abort_proc(move key_child)
+    abort_proc(move key_write)
+    drop_secret_file(keys)
+    if move key_lock is .Some(lock) { lock.release() }
+    let commands: Vec<Vec<str>> = []
+    for id in open_stops(track) { commands.push(stop_args(id)) }
+    if leaves_app_stop(track) { commands.push(app_stop_args(app_stop_target(track))) }
+    for w in others {
+        for id in open_stops(w.t) { commands.push(stop_args(id)) }
+        if leaves_app_stop(w.t) { commands.push(app_stop_args(app_stop_target(w.t))) }
+    }
+    for args in commands {
+        let argv = modal_argv(programs, args)
+        if launch_detached(argv) is .Some(.NotFound) && home_modal(programs) is .Some(program) {
+            argv[0] = program.clone()
+            let _ = launch_detached(argv)
+        }
+    }
+    end_gently(move download)
+}
+
+/// The containers a closing window has to tell to stop, each once.
+priv fn open_stops(t: Track) -> Vec<str> {
+    let ids = unfinished_stops(t)
+    for id in unsent_single_stops(t) {
+        if !ids.contains(id) { ids.push(id.clone()) }
+    }
+    ids
+}
+
+const FAREWELL_STEP_MS: u64 = 50
+const FAREWELL_STEPS: u64 = 100
+
+/// Interrupts a command like Ctrl-C and waits for its end, at most five seconds.
+priv fn end_gently(move p: Option<Proc>) needs { std.sys.Process, std.sys.Env } {
+    let slot = move p
+    let pid = child_pid(slot)
+    if pid != 0 && launch_detached(["kill", "-INT", "$pid"]).is_none() {
+        for _ in 0..FAREWELL_STEPS {
+            // Its output is read as well, so that it cannot get stuck on a full pipe.
+            if (poll_within(mut slot, FAREWELL_STEP_MS * 1_000_000) { mut _out => }).is_some() { break }
+        }
+    }
+    abort_proc(move slot)
+}
+
+/// Lets `run` work on the session and track of `app`; nothing happens if it is not watched any more.
+pub fn on_app(mut s: Session, mut jobs: Jobs, app: str, run: |mut Session, mut Track| -> ()) {
+    if jobs.track.app == app {
+        run(mut s, mut jobs.track)
+        return
+    }
+    for w in mut jobs.others {
+        if w.t.app == app { run_on(mut w, run) }
+    }
+}
+
+pub fn on_each_app(mut s: Session, mut jobs: Jobs, run: |mut Session, mut Track| -> ()) {
+    run(mut s, mut jobs.track)
+    for w in mut jobs.others { run_on(mut w, run) }
+}
+
+priv fn run_on(mut w: Watch, run: |mut Session, mut Track| -> ()) { run(mut w.s, mut w.t) }
+
+/// Where requests to the active server go; empty if that is not known.
+priv fn server_url(jobs: Jobs) -> str {
+    if jobs.programs.base_url.is_empty() { address_of(jobs.track) } else { jobs.programs.base_url.clone() }
+}
+
+// ---- Commands from the window ----
+
+pub fn start_server(mut s: Session, mut jobs: Jobs, now_ns: u64) needs { std.sys.Env } {
+    if s.stopping {
+        s.notice = NOTICE_STOPPING
+        return
+    }
+    if s.starting || s.deploying || s.status is .Ready { return }
+    if jobs.track.deployed is .Some(false) {
+        // The status explains it. Ask again: it may have changed since.
+        jobs.track.next_apps_ns = now_ns
+        return
+    }
+    // An old deploy error would hide why this start is refused.
+    s.deploy_error = ""
+    let refusal = key_refusal(jobs.keys)
+    if !refusal.is_empty() {
+        s.wake_error = refusal
+        return
+    }
+    let missing = files_refusal(s, mut jobs)
+    if !missing.is_empty() {
+        s.wake_error = missing
+        return
+    }
+    // The first request goes out with the next Tick.
+    begin_start(mut s, mut jobs.track, now_ns)
+}
+
+pub fn stop_server(mut s: Session, mut jobs: Jobs, app: str, now_ns: u64) needs { std.sys.Process } {
+    let is_new = false
+    on_app(mut s, mut jobs, app) { mut s, mut t =>
+        if !s.stopping {
+            is_new = true
+            begin_stop(mut s, mut t, now_ns)
+        }
+    }
+    if !is_new { return }
+    if jobs.track.app == app { drop_requests(mut jobs) }
+    // A deploy under way would bring the app back.
+    if jobs.deploy.is_some() && jobs.deploy_app == app {
+        stop_deploy(mut s, mut jobs, app, now_ns)
+        on_app(mut s, mut jobs, app) { mut s, mut _t => s.deploy_error = DEPLOY_CANCELLED_BY_STOP }
+    }
+    if jobs.logs_app == app { drop_child(mut jobs.logs) }
+    // A list from before Stop could be out of date.
+    drop_child(mut jobs.list)
+    jobs.held = .None
+}
+
+/// Ends the requests to the active server.
+pub fn drop_requests(mut jobs: Jobs) needs { std.sys.Process } {
+    drop_child(mut jobs.health)
+    drop_child(mut jobs.chat)
+}
+
+pub fn stop_waiting(mut s: Session, mut jobs: Jobs, app: str, now_ns: u64) needs { std.sys.Process } {
+    let over = false
+    on_app(mut s, mut jobs, app) { mut s, mut t =>
+        abandon_stop(mut s, mut t, now_ns)
+        over = !s.stopping
+    }
+    if over && jobs.stop_app == app { drop_child(mut jobs.stop) }
+}
+
+/// Ends a deploy, and nothing else: a running container stays.
+pub fn stop_deploy(mut s: Session, mut jobs: Jobs, app: str, now_ns: u64) needs { std.sys.Process } {
+    if jobs.deploy.is_none() || jobs.deploy_app != app { return }
+    drop_child(mut jobs.deploy)
+    // The running list may be from before the deploy came through.
+    drop_child(mut jobs.apps)
+    on_app(mut s, mut jobs, app) { mut s, mut t => cancel_deploy(mut s, mut t, now_ns) }
+}
+
+priv fn send_chat(mut s: Session, mut jobs: Jobs, text: str, now_ns: u64) needs { std.sys.Process, std.sys.Env } {
+    if s.sending || text.trim().is_empty() { return }
+    if s.deploying || jobs.track.deployed is .Some(false) {
+        // The status explains it, and the window keeps the text.
+        jobs.track.next_apps_ns = now_ns
+        return
+    }
+    s.deploy_error = ""
+    if !s.stopping && !jobs.keys.loaded && active_key(jobs.keys).is_none() {
+        // The window keeps the text for the next try.
+        s.wake_error = NOTICE_KEY_LOADING
+        return
+    }
+    // A request during a stop would wake the server again.
+    let refusal = if s.stopping { NOTICE_STOPPING } else { key_refusal(jobs.keys) }
+    if !refusal.is_empty() {
+        s.chat.push(Line { role: .User, text: text.clone() })
+        s.chat.push(Line { role: .Failure, text: refusal.clone() })
+        s.wake_error = refusal.clone()
+        return
+    }
+    let missing = files_refusal(s, mut jobs)
+    if !missing.is_empty() {
+        s.wake_error = missing
+        return
+    }
+    queue_chat(mut s, mut jobs.track, text, now_ns)
+    if is_app_checked(jobs.track) && !server_url(jobs).is_empty() { launch_chat(mut s, mut jobs, now_ns) }
+}
+
+priv fn launch_chat(mut s: Session, mut jobs: Jobs, now_ns: u64) needs { std.sys.Process, std.sys.Env } {
+    let .Some(key) = active_key(jobs.keys) else {
+        // It was removed while the message waited for the app list.
+        refuse_waiting(mut s, mut jobs.track)
+        s.wake_error = NOTICE_NO_KEY
+        return
+    }
+    jobs.track.context = s.model.context
+    let config = curl_config("${server_url(jobs)}/v1/chat/completions", key, chat_body(s.chat, s.model.id), CHAT_MAX_S)
+    begin_chat(mut s, mut jobs.track, now_ns)
+    if launch_curl(mut jobs.chat, jobs.programs, config, CHAT_MAX_S) is .Some(failed) {
+        on_chat(mut s, mut jobs.track, failed, now_ns)
+    } else {
+        jobs.track.woken_ns = .Some(now_ns)
+    }
+}
+
+/// Runs `modal deploy serve.py` for one model in the data folder. Only ever called for a click.
+/// `id` is empty as long as there is no list.
+pub fn start_deploy(mut s: Session, mut jobs: Jobs, app: str, id: str, context: u64, now_ns: u64) needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let problem = ""
+    let dirs = project_dirs()
+    let dir = find_project(dirs) ?? ""
+    let wanted = std.sys.Env.var("LLM_CONTEXT") ?? ""
+    if jobs.deploy.is_some() {
+        problem = "Es wird gerade die App ${jobs.deploy_app} bereitgestellt. Bitte warten, bis das fertig ist."
+    } else if configured_context(wanted, context).is_none() {
+        problem = CONTEXT_REFUSED
+    } else if dir.is_empty() {
+        problem = no_project_text(dirs)
+    }
+    on_app(mut s, mut jobs, app) { mut s, mut t =>
+        if problem.is_empty() { begin_deploy(mut s, mut t, now_ns) } else { s.deploy_error = problem.clone() }
+    }
+    if !problem.is_empty() { return }
+    let record: Option<DeployRecord> = .None
+    if entry_of(s.models.list, id) is .Some(m) { record = .Some(deploy_record(m, context_size(wanted, m.context))) }
+    note_deploy_begun(mut jobs, app, record)
+    let env = child_env()
+    env.retain { entry => !entry.starts_with("MODEL_ID=") && !entry.starts_with("LLM_CONTEXT=") }
+    if !id.is_empty() { env.push("MODEL_ID=$id") }
+    // As a plain number: serve.py hands the text on as it is.
+    if !wanted.trim().is_empty() { env.push("LLM_CONTEXT=${context_size(wanted, context)}") }
+    jobs.deploy_app = app.clone()
+    if launch_in_project(mut jobs.deploy, jobs.programs, ["deploy", "serve.py"], dir, move env, DEPLOY_MAX_S) is .Some(why) {
+        on_app(mut s, mut jobs, app) { mut s, mut t => on_deploy(mut s, mut t, why, "", now_ns) }
+        note_deploy_ended(mut jobs, app, why, 0)
+    }
+}
+
+/// Starts a long `modal` command with serve.py; its messages and errors come as one text.
+pub fn launch_in_project(mut slot: Option<Proc>, p: Programs, args: [str], dir: str, move env: Vec<str>, max_s: u64) -> Option<JobResult> needs { std.sys.Process, std.sys.Env } {
+    env.push("PYTHONUNBUFFERED=1")
+    let argv = modal_argv(p, args)
+    let failed = spawn_in(mut slot, argv, dir, env, max_s)
+    if failed is .Some(.NotFound) && home_modal(p) is .Some(program) {
+        argv[0] = program.clone()
+        return spawn_in(mut slot, argv, dir, env, max_s)
+    }
+    failed
+}
+
+priv fn spawn_in(mut slot: Option<Proc>, argv: Vec<str>, dir: str, env: Vec<str>, max_s: u64) -> Option<JobResult> needs { std.sys.Process } {
+    let cmd = std.sys.argv_command(argv)
+    cmd.cwd = dir.clone()
+    cmd.env = .Some(env.clone())
+    std.sys.timeout(mut cmd, max_s * SECOND_NS)
+    try {
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { own_group: true, stderr: .MergeStdout, ..std.sys.SpawnOptions.piped() })?
+        child.close_stdin()
+        put_child(mut slot, move child, true)
+        .None
+    } catch { std.sys.IoError { kind, .. } => .Some(failure_of(kind)) }
+}
+
+/// Shows the progress of a deploy, and its end.
+priv fn collect_deploy(mut s: Session, mut jobs: Jobs, now_ns: u64, wall_s: i64) needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let app = jobs.deploy_app.clone()
+    if poll_child(mut jobs.deploy) is .Some(r) {
+        let text = if r is .Exited { stdout, .. } { stdout.clone() } else { "" }
+        // A stale app list must not hide the new deployment.
+        drop_child(mut jobs.apps)
+        on_app(mut s, mut jobs, app) { mut s, mut t => on_deploy(mut s, mut t, r, text, now_ns) }
+        note_deploy_ended(mut jobs, app, r, wall_s)
+        if r is .Exited { code: 0, .. } && app == jobs.track.app { note_deployed(mut jobs.keys, wall_s) }
+    } else if jobs.deploy.is_some() {
+        let line = last_line(jobs.deploy, "")
+        on_app(mut s, mut jobs, app) { mut s, mut _t => s.deploy_line = line.clone() }
+    }
+}
+
+/// Lets go of the browser at once: it must outlive this app, and nothing waits for it.
+priv fn open_usage(mut s: Session, p: Programs) needs { std.sys.Process, std.sys.Env } {
+    let argv = p.browser.clone()
+    argv.push("https://modal.com/settings/usage")
+    if launch_detached(argv).is_some() { s.notice = NOTICE_NO_BROWSER }
+}
+
+/// Starts a program that outlives this app, or says why it could not.
+pub fn launch_detached(argv: Vec<str>) -> Option<JobResult> needs { std.sys.Process, std.sys.Env } {
+    let cmd = std.sys.argv_command(argv)
+    cmd.env = .Some(child_env())
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, detached: true, ..std.sys.SpawnOptions.piped() }
+    try {
+        let child = std.sys.spawn_io(cmd, options)?
+        match move std.sys.IoChild.detach(move child) {
+            .Ok(_) => .None
+            .Err(e) => {
+                let std.sys.IoDetachError { child, .. } = move e
+                child.abort()
+                .Some(JobResult.Broken)
+            }
+        }
+    } catch { std.sys.IoError { kind, .. } => .Some(failure_of(kind)) }
+}
+
+// ---- Tick ----
+
+priv fn collect(mut s: Session, mut jobs: Jobs, now_ns: u64, wall_s: i64) needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    if poll_child(mut jobs.apps) is .Some(r) {
+        if r is .Exited { code: 0, stdout, .. } {
+            if (try parse_apps(stdout)).ok() is .Some(rows) { jobs.app_rows = rows.clone() }
+        }
+        on_each_app(mut s, mut jobs) { mut s, mut t => on_apps(mut s, mut t, r) }
+    }
+    // Before the list: what appears once the command is through counts as after it.
+    if poll_child(mut jobs.single) is .Some(r) {
+        let app = jobs.single_app.clone()
+        let id = jobs.single_id.clone()
+        on_app(mut s, mut jobs, app) { mut _s, mut t => on_single_stop(mut t, id, r, now_ns, wall_s) }
+    }
+    if poll_child(mut jobs.list) is .Some(r) {
+        jobs.held = .Some(r)
+        jobs.held_ns = now_ns
+        jobs.held_wall_s = wall_s
+    }
+    settle_list(mut s, mut jobs, now_ns)
+    if poll_child(mut jobs.logs) is .Some(r) {
+        let app = jobs.logs_app.clone()
+        on_app(mut s, mut jobs, app) { mut _s, mut t => on_logs(mut t, r) }
+    }
+    if poll_child(mut jobs.stop) is .Some(r) {
+        let app = jobs.stop_app.clone()
+        let id = jobs.stop_id.clone()
+        if id.is_empty() {
+            take_app_stop(mut s, mut jobs, app, r, now_ns)
+        } else {
+            on_app(mut s, mut jobs, app) { mut _s, mut t => on_stop(mut t, id, r, now_ns) }
+        }
+    }
+    if poll_child(mut jobs.url) is .Some(r) {
+        let app = jobs.url_app.clone()
+        on_app(mut s, mut jobs, app) { mut s, mut t => on_url(mut s, mut t, r, now_ns) }
+        if app == jobs.track.app && server_url(jobs).is_empty() { refuse_without_url(mut s, mut jobs.track) }
+    }
+    if poll_child(mut jobs.health) is .Some(r) { on_health(mut s, mut jobs.track, r, now_ns) }
+    collect_chat(mut s, mut jobs, now_ns)
+    if poll_child(mut jobs.billing) is .Some(r) { on_billing(mut s, mut jobs.track, r, now_ns) }
+    collect_deploy(mut s, mut jobs, now_ns, wall_s)
+    if s.starting && now_ns >= after(jobs.track.start_began_ns, START_LIMIT_S) {
+        s.starting = false
+        s.wake_error = NOTICE_START_LIMIT
+    }
+    // Every further request would keep the server awake.
+    if !s.starting { drop_child(mut jobs.health) }
+    let no_stop = jobs.stop.is_none()
+    on_each_app(mut s, mut jobs) { mut s, mut t =>
+        if s.stopping && no_stop && is_stop_hopeless(t, now_ns) { on_stop_hopeless(mut s, mut t, now_ns) }
+        expire_guard(mut s, mut t, now_ns)
+        expire_single_stops(mut t, now_ns)
+    }
+}
+
+/// Shows what has arrived of the answer, and takes in its end.
+priv fn collect_chat(mut s: Session, mut jobs: Jobs, now_ns: u64) needs { std.sys.Process } {
+    let arrived = std.bytes.Bytes.new()
+    // Read as bytes, as a character may be split between two reads.
+    let done = poll_within(mut jobs.chat, 0) { mut out =>
+        arrived.push_bytes(out.view_of())
+        out.clear()
+    }
+    if !arrived.is_empty() { on_chat_data(mut s, mut jobs.track, arrived.view_of(), now_ns) }
+    if done is .Some(r) { on_chat(mut s, mut jobs.track, r, now_ns) }
+}
+
+/// Sends the message again that the server could not take while loading.
+priv fn retry_chat(mut s: Session, mut jobs: Jobs, now_ns: u64) needs { std.sys.Process, std.sys.Env } {
+    let .Some(at) = jobs.track.retry_ns else { return }
+    // Like a new message, a retry waits while the app is deployed.
+    if now_ns < at || jobs.chat.is_some() || s.stopping || s.deploying || server_url(jobs).is_empty() { return }
+    if active_key(jobs.keys).is_none() {
+        // It was removed meanwhile.
+        if jobs.keys.loaded { fail_chat(mut s, mut jobs.track, NOTICE_NO_KEY) }
+        return
+    }
+    launch_chat(mut s, mut jobs, now_ns)
+}
+
+/// Takes in the container list, once the app lists know every app it names. Where even a newer app
+/// list does not, they are the app's all the same, but the server or a download: see `on_unsure`.
+priv fn settle_list(mut s: Session, mut jobs: Jobs, now_ns: u64) {
+    let .Some(r) = jobs.held.clone() else { return }
+    let text = if r is .Exited { code: 0, stdout, .. } { stdout.clone() } else { "" }
+    let waits = has_unknown_app(text, jobs.track, jobs.app_rows)
+    for w in jobs.others {
+        if has_unknown_app(text, w.t, jobs.app_rows) { waits = true }
+    }
+    if waits && !(jobs.track.apps_checked_ns is .Some(at) && at >= jobs.held_ns) {
+        jobs.track.next_apps_ns = std.num.min(jobs.track.next_apps_ns, now_ns)
+        return
+    }
+    let rows = jobs.app_rows.clone()
+    let wall_s = jobs.held_wall_s
+    on_each_app(mut s, mut jobs) { mut s, mut t =>
+        let unknown = unknown_containers(text, t, rows)
+        if unknown.is_empty() { on_list(mut s, mut t, r, now_ns, wall_s) } else { on_unsure(mut s, mut t, unknown, now_ns) }
+    }
+    jobs.held = .None
+}
+
+/// Whether the time `of` some app has come.
+priv fn is_due(jobs: Jobs, now_ns: u64, of: |Track| -> u64) -> bool {
+    if now_ns >= of(jobs.track) { return true }
+    for w in jobs.others {
+        if now_ns >= of(w.t) { return true }
+    }
+    false
+}
+
+priv fn launch_due(mut s: Session, mut jobs: Jobs, now_ns: u64, wall_s: i64) needs { std.sys.Process, std.sys.Env } {
+    launch_lists(mut s, mut jobs, now_ns, wall_s)
+    if (s.starting || jobs.track.chat_waits) && is_app_checked(jobs.track) && jobs.track.deployed.is_none() && server_url(jobs).is_empty() {
+        // The app list failed, so there is no way to learn the address.
+        refuse_without_url(mut s, mut jobs.track)
+    }
+    let ready = is_app_checked(jobs.track) && !server_url(jobs).is_empty()
+    if jobs.track.chat_waits && ready { launch_chat(mut s, mut jobs, now_ns) }
+    retry_chat(mut s, mut jobs, now_ns)
+    if s.starting && jobs.keys.loaded && active_key(jobs.keys).is_none() {
+        // It was removed during the start.
+        s.starting = false
+        s.wake_error = NOTICE_NO_KEY
+        drop_child(mut jobs.health)
+    }
+    if s.starting && ready && jobs.health.is_none() && now_ns >= jobs.track.next_health_ns {
+        if active_key(jobs.keys) is .Some(key) {
+            let config = curl_config("${server_url(jobs)}/health", key, "", HEALTH_MAX_S)
+            jobs.track.health_key = jobs.track.key_count
+            if launch_curl(mut jobs.health, jobs.programs, config, HEALTH_MAX_S) is .Some(failed) {
+                on_health(mut s, mut jobs.track, failed, now_ns)
+            } else {
+                jobs.track.woken_ns = .Some(now_ns)
+            }
+        }
+    }
+    if jobs.stop.is_none() { launch_stop(mut s, mut jobs, now_ns) }
+    if jobs.single.is_none() { launch_single_stop(mut s, mut jobs, now_ns, wall_s) }
+    if jobs.logs.is_none() { launch_logs(mut s, mut jobs, now_ns) }
+    if jobs.track.billing_queue.is_empty() && now_ns >= jobs.track.next_billing_ns {
+        begin_billing(mut s, mut jobs.track, now_ns)
+    }
+    if jobs.billing.is_none() && !jobs.track.billing_queue.is_empty() {
+        let args = billing_args(jobs.track.billing_queue[0])
+        if launch_modal(mut jobs.billing, jobs.programs, args) is .Some(failed) {
+            on_billing(mut s, mut jobs.track, failed, now_ns)
+        }
+    }
+}
+
+/// The lists of containers and apps, which are for all apps at once, and the active app's address.
+priv fn launch_lists(mut s: Session, mut jobs: Jobs, now_ns: u64, wall_s: i64) needs { std.sys.Process, std.sys.Env } {
+    if jobs.list.is_none() && jobs.held.is_none() && is_due(jobs, now_ns, { t => t.next_list_ns }) {
+        let stopping = s.stopping
+        for w in jobs.others {
+            if w.s.stopping { stopping = true }
+        }
+        on_each_app(mut s, mut jobs) { mut _s, mut t =>
+            t.list_began_ns = now_ns
+            t.next_list_ns = after(now_ns, if stopping { STOP_LIST_EVERY_S } else { LIST_EVERY_S })
+        }
+        if launch_modal(mut jobs.list, jobs.programs, ["container", "list", "--json"]) is .Some(failed) {
+            on_each_app(mut s, mut jobs) { mut s, mut t => on_list(mut s, mut t, failed, now_ns, wall_s) }
+        }
+    }
+    if jobs.apps.is_none() && is_due(jobs, now_ns, { t => t.next_apps_ns }) {
+        on_each_app(mut s, mut jobs) { mut _s, mut t =>
+            t.apps_began_ns = now_ns
+            t.next_apps_ns = after(now_ns, APPS_EVERY_S)
+        }
+        if launch_modal(mut jobs.apps, jobs.programs, ["app", "list", "--json"]) is .Some(failed) {
+            on_each_app(mut s, mut jobs) { mut s, mut t => on_apps(mut s, mut t, failed) }
+        }
+    }
+    if jobs.url.is_none() && jobs.programs.base_url.is_empty() { launch_info(mut s, mut jobs, now_ns) }
+}
+
+/// Asks Modal about one server: the active one for its address, any other whose containers no app
+/// list explains for its app id.
+priv fn launch_info(mut s: Session, mut jobs: Jobs, now_ns: u64) needs { std.sys.Process, std.sys.Env } {
+    let t = jobs.track
+    let app = if t.deployed is .Some(true) && !t.url_read && now_ns >= t.next_url_ns { t.app.clone() } else { "" }
+    on_each_app(mut s, mut jobs) { mut _s, mut t =>
+        if app.is_empty() && !t.unsure.is_empty() && now_ns >= t.next_url_ns { app = t.app.clone() }
+    }
+    if app.is_empty() { return }
+    jobs.url_app = app.clone()
+    if launch_modal(mut jobs.url, jobs.programs, ["server", "info", "$app/Server", "--json"]) is .Some(failed) {
+        on_app(mut s, mut jobs, app) { mut s, mut t => on_url(mut s, mut t, failed, now_ns) }
+    }
+}
+
+priv fn take_app_stop(mut s: Session, mut jobs: Jobs, app: str, r: JobResult, now_ns: u64) needs { std.sys.Process } {
+    let done = false
+    on_app(mut s, mut jobs, app) { mut s, mut t =>
+        on_app_stop(mut s, mut t, r, now_ns)
+        done = t.app_stop is .Done { .. }
+    }
+    // A list that is under way may still show the app as deployed.
+    if done { drop_child(mut jobs.apps) }
+}
+
+/// The next stop command: whole apps first, then containers, those of the active app first.
+/// An empty `stop_id` marks a command for a whole app.
+priv fn launch_stop(mut s: Session, mut jobs: Jobs, now_ns: u64) needs { std.sys.Process, std.sys.Env } {
+    let app = ""
+    let target = ""
+    on_each_app(mut s, mut jobs) { mut s, mut t =>
+        if app.is_empty() && s.stopping && t.app_stop is .Due { at_ns } && now_ns >= at_ns {
+            app = t.app.clone()
+            target = begin_app_stop(mut t)
+        }
+    }
+    if !app.is_empty() {
+        jobs.stop_app = app.clone()
+        jobs.stop_id = ""
+        if launch_modal(mut jobs.stop, jobs.programs, app_stop_args(target)) is .Some(failed) {
+            take_app_stop(mut s, mut jobs, app, failed, now_ns)
+        }
+        return
+    }
+    let id = ""
+    on_each_app(mut s, mut jobs) { mut s, mut t =>
+        if id.is_empty() && s.stopping && !t.stop_queue.is_empty() {
+            app = t.app.clone()
+            id = t.stop_queue.remove(0) ?? ""
+            t.stop_sent.push(id.clone())
+        }
+    }
+    if id.is_empty() { return }
+    jobs.stop_app = app.clone()
+    jobs.stop_id = id.clone()
+    if launch_modal(mut jobs.stop, jobs.programs, stop_args(id)) is .Some(failed) {
+        on_app(mut s, mut jobs, app) { mut _s, mut t => on_stop(mut t, id, failed, now_ns) }
+    }
+}
+
+/// The next stop command for a container of its own, one at a time.
+priv fn launch_single_stop(mut s: Session, mut jobs: Jobs, now_ns: u64, wall_s: i64) needs { std.sys.Process, std.sys.Env } {
+    let app = ""
+    let id = ""
+    on_each_app(mut s, mut jobs) { mut _s, mut t =>
+        if id.is_empty() && next_single_stop(mut t) is .Some(next) {
+            app = t.app.clone()
+            id = next.clone()
+        }
+    }
+    if id.is_empty() { return }
+    jobs.single_app = app.clone()
+    jobs.single_id = id.clone()
+    if launch_modal(mut jobs.single, jobs.programs, stop_args(id)) is .Some(failed) {
+        on_app(mut s, mut jobs, app) { mut _s, mut t => on_single_stop(mut t, id, failed, now_ns, wall_s) }
+    }
+}
+
+/// Asks the log of a running container whether its server is ready.
+priv fn launch_logs(mut s: Session, mut jobs: Jobs, now_ns: u64) needs { std.sys.Process, std.sys.Env } {
+    let app = ""
+    let id = ""
+    on_each_app(mut s, mut jobs) { mut s, mut t =>
+        if id.is_empty() && is_log_read_due(t, now_ns) && logs_candidate(s, t) is .Some(found) {
+            app = t.app.clone()
+            id = found.clone()
+            begin_log_read(mut t, found, now_ns)
+        }
+    }
+    if id.is_empty() { return }
+    jobs.logs_app = app.clone()
+    let args = ["container", "logs", id, "--all", "--search", "listening on"]
+    if launch_modal(mut jobs.logs, jobs.programs, args) is .Some(failed) {
+        on_app(mut s, mut jobs, app) { mut _s, mut t => on_logs(mut t, failed) }
+    }
+}
+
+// ---- Child processes ----
+
+/// The result once the child has exited; the slot is empty then.
+pub fn poll_child(mut slot: Option<Proc>) -> Option<JobResult> needs { std.sys.Process } { poll_within(mut slot, 0) { mut _out => } }
+
+/// The same, but waits up to `wait_ns` for the end. `take` gets the output read so far and may
+/// consume it.
+priv fn poll_within(mut slot: Option<Proc>, wait_ns: u64, take: |mut std.bytes.Bytes| -> ()) -> Option<JobResult> needs { std.sys.Process } {
+    let .Some(p) = std.mem.replace(mut slot, .None) else { return .None }
+    let Proc { child, out, err, tail } = move p
+    let exited = try { child.wait_within(wait_ns)?.is_some() } catch {
+        std.sys.IoError { kind, .. } => {
+            child.abort()
+            return .Some(failure_of(kind))
+        }
+    }
+    // "Nothing yet" comes as an error, the end as 0.
+    while ((try child.read_stdout_within(mut out, 0)).ok() ?? 0u64) > 0 && out.len() <= OUTPUT_MAX {}
+    while ((try child.read_stderr_within(mut err, 0)).ok() ?? 0u64) > 0 && err.len() <= OUTPUT_MAX {}
+    if tail && out.len() > TAIL_KEEP { out.consume(out.len() - TAIL_KEEP) }
+    if out.len() > OUTPUT_MAX || err.len() > OUTPUT_MAX {
+        child.abort()
+        return .Some(.Broken)
+    }
+    take(mut out)
+    if !exited {
+        if move std.mem.replace(mut slot, .Some(Proc { child: move child, out: move out, err: move err, tail })) is .Some(old) { abort_proc(.Some(move old)) }
+        return .None
+    }
+    try {
+        let done = std.sys.IoChild.close(move child)?
+        if done.status is .Code { code } {
+            .Some(JobResult.Exited { code, stdout: "${std.text.from_utf8_lossy(out)}${done.stdout}", stderr: "${std.text.from_utf8_lossy(err)}${done.stderr}" })
+        } else {
+            .Some(JobResult.Broken)
+        }
+    } catch { std.sys.IoError { kind, .. } => .Some(failure_of(kind)) }
+}
+
+pub fn child_pid(slot: Option<Proc>) -> u32 { if slot is .Some(p) { p.child.pid() } else { 0 } }
+
+/// The last line that a running command has printed, unless `secret` is in its output.
+pub fn last_line(slot: Option<Proc>, secret: str) -> str {
+    if slot is .Some(p) { tail_text(without_key(std.text.from_utf8_lossy(p.out), secret), 1) } else { "" }
+}
+
+/// Only the kind is kept: the text of an error must not end up in the window.
+pub fn failure_of(kind: std.sys.IoKind) -> JobResult {
+    match kind {
+        .TimedOut => .TimedOut
+        .NotFound => .NotFound
+        _ => .Broken
+    }
+}
+
+priv fn put_child(mut slot: Option<Proc>, move child: std.sys.IoChild, tail: bool) needs { std.sys.Process } {
+    let p = Proc { child: move child, out: std.bytes.Bytes.new(), err: std.bytes.Bytes.new(), tail }
+    abort_proc(move std.mem.replace(mut slot, .Some(move p)))
+}
+
+pub fn drop_child(mut slot: Option<Proc>) needs { std.sys.Process } {
+    abort_proc(move std.mem.replace(mut slot, .None))
+}
+
+priv fn abort_proc(move p: Option<Proc>) needs { std.sys.Process } {
+    if move p is .Some(running) {
+        let Proc { child, out: _, err: _, tail: _ } = move running
+        child.abort()
+    }
+}
+
+/// Starts a child in `slot`, or says why it could not.
+///
+/// `own_group: false` leaves it in the app's process group, so that Ctrl-C ends it as well.
+priv fn launch(mut slot: Option<Proc>, argv: Vec<str>, input: str, max_s: u64, own_group: bool) -> Option<JobResult> needs { std.sys.Process, std.sys.Env } {
+    let cmd = std.sys.argv_command(argv)
+    cmd.env = .Some(child_env())
+    std.sys.timeout(mut cmd, max_s * SECOND_NS)
+    try {
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { own_group, ..std.sys.SpawnOptions.piped() })?
+        try {
+            if !input.is_empty() { child.write_all(std.bytes.of_str(input))? }
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                child.abort()
+                return .Some(failure_of(kind))
+            }
+        }
+        child.close_stdin()
+        put_child(mut slot, move child, false)
+        .None
+    } catch { std.sys.IoError { kind, .. } => .Some(failure_of(kind)) }
+}
+
+/// This app's environment without the secrets, which no child needs there.
+pub fn child_env() -> Vec<str> needs { std.sys.Env } {
+    let entries: Vec<str> = []
+    let secret = secret_vars()
+    for entry in std.sys.Env.vars() {
+        if !secret.contains(entry.0) { entries.push("${entry.0}=${entry.1}") }
+    }
+    entries
+}
+
+/// The request, with the key, goes to stdin only. `--disable` must be first to skip ~/.curlrc.
+priv fn launch_curl(mut slot: Option<Proc>, p: Programs, config: str, max_s: u64) -> Option<JobResult> needs { std.sys.Process, std.sys.Env } {
+    let argv = p.curl.clone()
+    for a in ["--disable", "--config", "-"] { argv.push(a.clone()) }
+    // curl ends by itself at `max_s`; this is only the safety net.
+    launch(mut slot, argv, config, max_s + 15, false)
+}
+
+pub fn launch_modal(mut slot: Option<Proc>, p: Programs, args: [str]) -> Option<JobResult> needs { std.sys.Process, std.sys.Env } {
+    let argv = modal_argv(p, args)
+    let failed = launch(mut slot, argv, "", MODAL_MAX_S, true)
+    if failed is .Some(.NotFound) && home_modal(p) is .Some(program) {
+        argv[0] = program.clone()
+        return launch(mut slot, argv, "", MODAL_MAX_S, true)
+    }
+    failed
+}
+
+priv fn modal_argv(p: Programs, args: [str]) -> Vec<str> {
+    let argv = p.modal.clone()
+    for a in args { argv.push(a.clone()) }
+    argv
+}
+
+priv fn stop_args(id: str) -> Vec<str> { ["container", "stop", id.clone(), "--yes"] }
+
+/// Ends the app for good, with all its containers; «Bereitstellen» brings it back.
+priv fn app_stop_args(app: str) -> Vec<str> { ["app", "stop", app.clone(), "--yes"] }
+
+/// A program started from the desktop may lack ~/.local/bin on its PATH.
+priv fn home_modal(p: Programs) -> Option<str> needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    if p.modal_in_home.is_empty() || home.is_empty() { .None } else { .Some("$home/${p.modal_in_home}") }
+}

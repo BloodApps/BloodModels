@@ -1,0 +1,303 @@
+// The model list: rules, JSON and the file, in a temporary folder.
+
+priv fn entry(id: str) -> ModelEntry {
+    ModelEntry {
+        id: id.clone(),
+        name: "Modell $id",
+        app: "app-$id",
+        repo: "owner/repo",
+        revision: "15a106ab34b68be0f4198355b9292c4d92fa9a3b",
+        files: ["m-00001-of-00002.gguf", "m-00002-of-00002.gguf"],
+        gpu: "L40S",
+        context: 131072,
+        scaledown: 120,
+    }
+}
+
+test "every field is checked" {
+    let m = entry("a")
+    assert model_problem(m) == ""
+    m = entry("a")
+    m.id = "a b"
+    assert failed(model_problem(m))
+    m = entry("a")
+    m.id = ""
+    assert failed(model_problem(m))
+    m = entry("a")
+    m.name = "  "
+    assert failed(model_problem(m))
+    m = entry("a")
+    m.app = "-x"
+    assert failed(model_problem(m))
+    m = entry("a")
+    m.repo = "owner"
+    assert failed(model_problem(m))
+    m = entry("a")
+    m.repo = "a/.."
+    assert failed(model_problem(m))
+    m = entry("a")
+    m.revision = "main"
+    assert failed(model_problem(m))
+    m = entry("a")
+    m.files = []
+    assert failed(model_problem(m))
+    m = entry("a")
+    m.files = ["/m.gguf"]
+    assert failed(model_problem(m))
+    m = entry("a")
+    m.files = ["a/../m.gguf"]
+    assert failed(model_problem(m))
+    m = entry("a")
+    m.files = ["m*.gguf"]
+    assert failed(model_problem(m))
+    m = entry("a")
+    m.files = ["m.bin"]
+    assert failed(model_problem(m))
+    m = entry("a")
+    m.files = ["a.gguf", "b.gguf"]
+    assert failed(model_problem(m))
+    m = entry("a")
+    m.files = ["m-00001-of-00002.gguf"]
+    assert failed(model_problem(m))
+    m = entry("a")
+    m.files = ["m-00002-of-00002.gguf", "m-00001-of-00002.gguf"]
+    assert failed(model_problem(m))
+    m = entry("a")
+    m.gpu = "RTX4090"
+    assert failed(model_problem(m))
+    m = entry("a")
+    m.context = 100
+    assert failed(model_problem(m))
+    m = entry("a")
+    m.scaledown = 1
+    assert failed(model_problem(m))
+    m = entry("a")
+    m.scaledown = 3601
+    assert failed(model_problem(m))
+}
+
+test "scaledown goes up to an hour, as in serve.py" {
+    let m = entry("a")
+    m.scaledown = 3600
+    assert model_problem(m) == ""
+}
+
+test "GPU names with a count" {
+    let two = model_gpu_of("H100:2")
+    assert two.is_some()
+    if two is .Some(g) { assert g.gb == 80 && g.count == 2 }
+    assert model_gpu_of("A10:4").is_some()
+    assert model_gpu_of("H100!").is_some() && model_gpu_of("H100!:2").is_some()
+    for bad in ["T4!", "H100!!", "A10:5", "H100:0", "H100:", "H100:12", "h100", "", "L40S:2:2"] { assert model_gpu_of(bad).is_none() }
+}
+
+test "split names are recognised" {
+    assert model_part_name("a/m", 2, 3) == "a/m-00002-of-00003.gguf"
+    let p = model_part_of("a/m-00002-of-00003.gguf")
+    assert p.is_some()
+    if p is .Some(part) { assert part.stem == "a/m" && part.part == 2 && part.total == 3 }
+    for other in ["m.gguf", "m-00004-of-00003.gguf", "m-00000-of-00003.gguf", "ümlaut-ümlaut-ümlaut.gguf", "-00001-of-00002.gguf"] {
+        assert model_part_of(other).is_none()
+    }
+}
+
+test "the fit estimate: fits, tight, too big, unknown" {
+    // A dense model of this size may not have room for that much context.
+    assert model_fit(22_000_000_000, 131072, "L40S").verdict is .Tight
+    let small = model_fit(22_000_000_000, 32768, "L40S")
+    assert small.verdict is .Fits
+    assert small.text.starts_with("Schätzung")
+    assert small.least_bytes < small.most_bytes
+    // The model serve.py runs today: 38.6 GB on an L40S with 131072 tokens. It is a hybrid.
+    assert model_fit(38_600_000_000, 131072, "L40S").verdict is .Tight
+    let big = model_fit(50_000_000_000, 32768, "L40S")
+    assert big.verdict is .TooBig
+    assert big.text.starts_with("Schätzung")
+    assert model_fit(50_000_000_000, 32768, "L40S:2").verdict is .Fits
+    let unknown = model_fit(1, 1024, "X1")
+    assert unknown.verdict is .UnknownGpu && unknown.have_bytes == 0
+    assert model_fit(std.u64.MAX, std.u64.MAX, "T4").verdict is .TooBig
+    assert model_gb(1_500_000_001) == "1.6"
+}
+
+priv fn failed(problem: str) -> bool { !problem.is_empty() }
+
+priv fn parse_problem(text: str) -> str {
+    try {
+        let _ = model_parse(text)?
+        ""
+    } catch { ModelError { text: why } => why.clone() }
+}
+
+test "the file format is written and read back" {
+    let list = model_list_empty()
+    model_list_add(mut list, entry("a"))?
+    model_list_add(mut list, entry("b"))?
+    let text = model_encode(list)?
+    assert text.starts_with("{\n  \"active\": \"a\",\n  \"models\": [\n    {\n      \"id\": \"a\",")
+    assert text.contains("\"context\": 131072,")
+    assert text.contains("\"scaledown\": 120")
+    let back = model_parse(text)?
+    assert back.active == "a" && back.models.len() == 2 && back.models[1].files.len() == 2
+}
+
+test "broken files are reported" {
+    let one = model_list_empty()
+    model_list_add(mut one, entry("a"))?
+    let good = model_encode(one)?
+    assert parse_problem(good) == ""
+    for bad in [
+        "", "{", "[]", "{}", "{\"active\":\"\"}", "$good x", "{\"active\":\"\",\"models\":[]}",
+        "{\"active\":\"a\",\"models\":[]}",
+        "{\"active\":\"\",\"models\":[],\"extra\":1}",
+        "{\"active\":\"\",\"active\":\"\",\"models\":[]}",
+        "{\"active\":\"\",\"models\":[{\"id\":\"a\"}]}",
+    ] { assert failed(parse_problem(bad)) }
+    let list = model_list_empty()
+    model_list_add(mut list, entry("a"))?
+    let text = model_encode(list)?
+    assert failed(parse_problem(text.replace("131072", "\"131072\"")))
+    assert failed(parse_problem(text.replace("131072", "1.5")))
+    assert failed(parse_problem(text.replace("\"active\": \"a\"", "\"active\": \"z\"")))
+    assert failed(parse_problem(text.replace("\"gpu\"", "\"mmproj\": 1, \"gpu\"")))
+}
+
+priv fn add_problem(path: str, m: ModelEntry) -> str needs { std.sys.Fs } {
+    try {
+        let _ = model_add(path, m)?
+        ""
+    } catch { ModelError { text } => text.clone() }
+}
+
+priv fn remove_problem(path: str, id: str) -> str needs { std.sys.Fs } {
+    try {
+        let _ = model_remove(path, id)?
+        ""
+    } catch { ModelError { text } => text.clone() }
+}
+
+test "add, edit, set active and remove on the file" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let dir = std.r#test.TempDir.with_prefix("models")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "models.json")
+        assert model_load(path)?.models.is_empty()
+        assert model_add(path, entry("a"))?.active == "a"
+        assert model_add(path, entry("b"))?.active == "a"
+        assert add_problem(path, entry("a")).contains("schon vergeben")
+        let same_app = entry("c")
+        same_app.app = "app-a"
+        assert add_problem(path, same_app).contains("App-Name")
+        // The active model stays active under its new id.
+        assert model_edit(path, "a", entry("a2"))?.active == "a2"
+        assert remove_problem(path, "a2").contains("aktive")
+        assert model_set_active(path, "b")?.active == "b"
+        assert remove_problem(path, "a2") == ""
+        assert remove_problem(path, "zz").contains("steht nicht")
+        // serve.py refuses an empty list.
+        let before = std.sys.Fs.read_text(path)?
+        assert remove_problem(path, "b").contains("letzte")
+        assert std.sys.Fs.read_text(path)? == before
+        // No temporary file stays behind.
+        assert std.sys.Fs.list(dir.path())?.len() == 1
+    }
+}
+
+test "a broken file is never written over" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let dir = std.r#test.TempDir.with_prefix("models")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "models.json")
+        std.sys.write_text(path, "{kaputt")?
+        assert add_problem(path, entry("a")).contains("fehlerhaft")
+        assert remove_problem(path, "a").contains("fehlerhaft")
+        assert std.sys.Fs.read_text(path)? == "{kaputt"
+    }
+}
+
+test "one file path means one repo and revision" {
+    let list = model_list_empty()
+    model_list_add(mut list, entry("a"))?
+    model_list_add(mut list, entry("same-source"))?
+    let other_repo = entry("b")
+    other_repo.repo = "owner/other"
+    let other_revision = entry("c")
+    other_revision.revision = "0000000000000000000000000000000000000000"
+    for clash in [other_repo, other_revision] {
+        let text = try {
+            model_list_add(mut list, clash)?
+            ""
+        } catch { ModelError { text: why } => why.clone() }
+        assert text.contains("m-00001-of-00002.gguf")
+    }
+    assert list.models.len() == 2
+}
+
+test "the file lies next to serve.py" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let dir = std.r#test.TempDir.with_prefix("models")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.Env.Test.set("DASHBOARD_PROJECT_DIR", dir.path())
+        assert model_file_path().is_none()
+        // Somebody else's serve.py.
+        std.sys.write_text(std.path.join(dir.path(), "serve.py"), "app = modal.App(\"other\")")?
+        assert model_file_path().is_none()
+        std.sys.write_text(std.path.join(dir.path(), "serve.py"), SERVE_PY)?
+        assert (model_file_path() ?? "") == std.path.join(dir.path(), "models.json")
+    }
+}
+
+test "without the variable the data folder is modal in the home folder" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let home = std.r#test.TempDir.with_prefix("home")?
+        defer std.r#test.TempDir.close_quiet(move home)
+        std.sys.Env.Test.set("HOME", home.path())
+        assert model_file_path().is_none()
+        let data = std.path.join(home.path(), "modal")
+        std.sys.Fs.make_dir_all(data)?
+        std.sys.write_text(std.path.join(data, "serve.py"), SERVE_PY)?
+        assert (model_file_path() ?? "") == std.path.join(data, "models.json")
+    }
+}
+
+test "a proposal has free names and passes the checks" {
+    let list = model_list_empty()
+    let revision = "15a106ab34b68be0f4198355b9292c4d92fa9a3b"
+    let files: Vec<str> = ["sub/Qwen4_35B.Q4-00001-of-00002.gguf", "sub/Qwen4_35B.Q4-00002-of-00002.gguf"]
+    let first = model_suggest(list, "o/r", revision, files)
+    assert first.id == "qwen4-35b-q4" && first.app == first.id && first.name == "Qwen4_35B.Q4"
+    model_list_add(mut list, first)?
+    let second = model_suggest(list, "o/r", revision, files)
+    assert second.id == "qwen4-35b-q4-2"
+    model_list_add(mut list, second)?
+}
+
+/// L40S at 1.99 and H200 at 4.99 USD/h, as on 2026-12-28.
+priv fn seen_rates() -> GpuRates {
+    GpuRates { known: true, gpus: [GpuPrice { key: "t4", usd: 0.59 }, GpuPrice { key: "l4", usd: 0.8 }, GpuPrice { key: "l40s", usd: 1.99 }, GpuPrice { key: "a100_80gb", usd: 2.5 }, GpuPrice { key: "rtx6000", usd: 3.03 }, GpuPrice { key: "h200", usd: 4.99 }, GpuPrice { key: "b200", usd: 6.25 }, GpuPrice { key: "b300", usd: 7.1 }] }
+}
+
+test "a large model with a long context gets the cheap GPU it plausibly fits on, marked as tight" {
+    for rates in [GpuRates {}, seen_rates()] {
+        assert model_pick_gpu(36_000_000_000, 131072, rates) == .Some("L40S")
+        let choice = model_pick(37_000_000_000, 131072, rates)
+        assert choice is .Some(picked) && picked.gpu == "L40S" && picked.tight && picked.safe == "H200"
+    }
+    let choice = model_pick(37_000_000_000, 131072, seen_rates())
+    assert choice is .Some(picked) && dashboard.choice_text(seen_rates(), picked) == "L40S, knapp · sicher passt erst H200: +3.00 USD/h"
+    assert choice is .Some(same) && dashboard.choice_text(GpuRates {}, same) == "L40S, knapp · sicher passt erst H200"
+}
+
+test "a safe GPU is preferred when it costs little more" {
+    // Tight on T4, safe on L4.
+    assert model_pick_gpu(5_680_522_464, 65536, GpuRates {}) == .Some("T4")
+    assert model_pick_gpu(5_680_522_464, 65536, seen_rates()) == .Some("T4")
+    let close = GpuRates { known: true, gpus: [GpuPrice { key: "t4", usd: 0.8 }, GpuPrice { key: "l4", usd: 1.0 }] }
+    assert model_pick_gpu(5_680_522_464, 65536, close) == .Some("L4")
+}
+
+test "several GPUs only when the largest single one is too small" {
+    assert model_pick_gpu(270_000_000_000, 4096, GpuRates {}) == .Some("B300:2")
+    let single = model_pick_gpu(250_000_000_000, 4096, GpuRates {}) ?? ""
+    assert single == "B300"
+}

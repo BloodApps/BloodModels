@@ -1,0 +1,90 @@
+// The streamed answer of a chat request: OpenAI-compatible server-sent events, followed by the line
+// that curl's write-out adds. Pure, so that tests can feed it any chunks of bytes.
+
+/// Tokens and speed of one answer; a figure the server left out is 0.
+@derive(Copy)
+pub struct ReplyStats {
+    pub prompt_tokens: u64 = 0
+    pub completion_tokens: u64 = 0
+    pub tokens_per_second: f64 = 0.0
+}
+
+/// What has arrived of one answer.
+pub struct Reply {
+    /// The bytes after the last newline: an unfinished line, at the end the HTTP status.
+    pub pending: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub content: str = ""
+    pub reasoning: str = ""
+    pub stats: ReplyStats = ReplyStats {}
+    /// At least one `data:` event came.
+    pub events: bool = false
+    /// `[DONE]` or a `finish_reason` came.
+    pub complete: bool = false
+    /// The server reported an error in the stream. Its words are not kept.
+    pub errored: bool = false
+    pub unreadable: bool = false
+}
+
+/// Takes in the next bytes. Only whole lines are decoded, so lines and characters may be split.
+pub fn feed_reply(mut r: Reply, chunk: [u8]) {
+    for i in 0..chunk.len() {
+        if chunk[i] == '\n' {
+            take_line(mut r)
+            r.pending.clear()
+        } else {
+            r.pending.push_byte(chunk[i])
+        }
+    }
+}
+
+/// The HTTP status of curl's write-out, once the output has ended; 0 if there is none.
+pub fn reply_status(r: Reply) -> u64 {
+    std.num.parse_u64(std.text.from_utf8_lossy(r.pending).trim()) ?? 0
+}
+
+priv fn take_line(mut r: Reply) {
+    let line = std.text.from_utf8_lossy(r.pending)
+    if line.ends_with("\r") { line = line[..line.len() - 1].clone() }
+    // llama-server has sent errors in both forms.
+    if line.starts_with("error:") {
+        r.events = true
+        r.errored = true
+        return
+    }
+    // Comments, empty lines and the body of a refused request are of no interest.
+    if !line.starts_with("data:") { return }
+    let data = line[5..].trim().clone()
+    r.events = true
+    if data == "[DONE]" {
+        r.complete = true
+        return
+    }
+    try {
+        take_event(mut r, data)?
+    } catch { std.json.Bad { .. } => r.unreadable = true }
+}
+
+priv fn take_event(mut r: Reply, data: str) fails { std.json.Bad } {
+    let root = std.json.Cursor.new(std.bytes.of_str(data))
+    if root.opt_field("error")?.is_some() {
+        r.errored = true
+        return
+    }
+    let prompt = figure(root, "usage", "prompt_tokens").to_u64()
+    if prompt > 0 { r.stats.prompt_tokens = prompt }
+    let completion = figure(root, "usage", "completion_tokens").to_u64()
+    if completion > 0 { r.stats.completion_tokens = completion }
+    let speed = figure(root, "timings", "predicted_per_second")
+    if speed > 0.0 { r.stats.tokens_per_second = speed }
+    let .Some(choices) = root.opt_field("choices")? else { return }
+    // The chunk with the usage has no choice.
+    let .Some(choice) = choices.next_elem()? else { return }
+    if choice.opt_str("finish_reason")? is .Some(_) { r.complete = true }
+    let .Some(delta) = choice.opt_field("delta")? else { return }
+    r.reasoning.push(delta.opt_str("reasoning_content")? ?? "")
+    r.content.push(delta.opt_str("content")? ?? "")
+}
+
+priv fn figure(root: std.json.Cursor, part: str, key: str) -> f64 {
+    try { root.field(part)?.field(key)?.as_f64()? } catch { std.json.Bad { .. } => 0.0 }
+}

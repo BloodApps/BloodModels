@@ -1,0 +1,661 @@
+// State, messages and the texts that depend on it. view_shell.blood draws the frame,
+// view_pages.blood the pages, view_connect.blood the page «Verbindungen».
+namespace dashboard
+
+@derive(Copy, Eq)
+pub enum Page {
+    Chat
+    Models
+    Status
+    Usage
+    Connections
+    Settings
+}
+
+pub enum Msg {
+    Start
+    Stop
+    Deploy
+    CancelDeploy
+    StopWaiting                      // offered once a stop takes too long
+    StopContainer { id: str }        // one of the list, the app stays
+    StopOther { app: str }           // a model that is not active but still runs
+    StopOtherWaiting { app: str }
+    Draft { text: str }
+    Send
+    NewChat
+    CancelChat
+    ChatScroll { dy: f32 }                           // the wheel over the conversation
+    ChatLatest
+    ToggleThought { index: u64 }                     // shows or hides a message's reasoning
+    Show { page: Page }
+    Connect { ask: ConnectAsk }     // the page «Verbindungen»
+    KeyDraft { text: str }
+    KeyEnter
+    KeyGenerate
+    KeyWrite                         // asks first
+    KeyKeepLocally                   // asks first if it replaces a different key
+    KeyRestore { index: u64 }
+    KeyDropPrevious { index: u64 }   // asks first
+    KeyDiscard                       // asks first
+    KeyForget                        // asks first
+    KeyConfirm
+    KeyBack                          // closes the confirmation
+    KeyCancelWrite
+    KeyShow { slot: KeySlot }
+    KeyHide
+    KeyCopy { slot: KeySlot }
+    KeyReload
+    RefreshBilling
+    OpenUsage
+    Models { ask: ModelMsg }        // the page «Modelle»
+    Tick
+}
+
+// Window state: the backend's session plus what only the window knows.
+pub struct App {
+    pub session: Session
+    pub draft: str = ""
+    pub page: Page = .Chat
+    /// How far the conversation is scrolled from its oldest line; `.None` while it follows the
+    /// newest one. The two heights are of its visible part and of all of it, 0 until known.
+    pub chat_top: Option<f32> = .None
+    pub chat_view_h: f32 = 0.0
+    pub chat_log_h: f32 = 0.0
+    /// The messages, by their place in the chat, whose reasoning is open. The chat only grows at
+    /// its end until «Neuer Chat» empties it, and what leaves it has no reasoning.
+    pub open_thoughts: Set<u64> = Set.new()
+    pub models: ModelsPage = ModelsPage {}
+    pub project_dir: str = ""        // DASHBOARD_PROJECT_DIR, empty if unset
+    pub context_bad: bool = false    // LLM_CONTEXT is set to something unusable
+    pub clipboard: str = ""          // waiting to be written to the clipboard by `run_window`
+    pub connect: Connect = Connect {}
+    pub connect_asks: Vec<ConnectAsk> = []        // waiting for `connect_step`, taken by `run_window`
+    pub connect_at: Option<ConnectTool> = .None   // whose card shows the notice or error
+    pub copy_failed: bool = false
+    pub key_draft: str = ""          // a key being typed, cleared once sent
+    pub key_copied: Option<KeySlot> = .None
+    pub asked: Option<Asked> = .None // an open confirmation
+    pub key_stale: bool = false      // a confirmation was dropped as out of date
+}
+
+pub fn window_app(move session: Session, project_dir: str, context: str) -> App {
+    App {
+        session: move session,
+        project_dir: project_dir.trim().clone(),
+        context_bad: configured_context(context, DEFAULT_CONTEXT).is_none(),
+    }
+}
+
+// Handles one message. `run` passes a command on to the backend (`step`).
+pub fn update(mut app: App, move msg: Msg, run: |mut Session, move Command| -> ()) {
+    match move msg {
+        .Draft { text } => app.draft = move text
+        .Start => {
+            if can_start(app.session) { run(mut app.session, .Start) }
+        }
+        .Stop => {
+            if !app.session.stopping { run(mut app.session, .Stop) }
+        }
+        .Deploy => {
+            if can_deploy(app.session) { run(mut app.session, .Deploy) }
+        }
+        .CancelDeploy => {
+            if app.session.deploying { run(mut app.session, .CancelDeploy) }
+        }
+        .StopWaiting => {
+            if can_stop_waiting(app.session) { run(mut app.session, .StopWaiting) }
+        }
+        .StopContainer { id } => run(mut app.session, .StopContainer { id })
+        .StopOther { app: name } => run(mut app.session, .Model { ask: .Stop { app: name } })
+        .StopOtherWaiting { app: name } => run(mut app.session, .Model { ask: .StopWaiting { app: name } })
+        .Send => {
+            if app.session.sending || app.draft.trim().is_empty() { return }
+            let sent = std.mem.replace(mut app.draft, "")
+            app.chat_top = .None
+            run(mut app.session, .Send { text: sent.trim().clone() })
+            // No request in flight means nothing was sent: give the text back.
+            if !app.session.sending { app.draft = move sent }
+        }
+        .NewChat => {
+            if !app.session.sending {
+                app.chat_top = .None
+                app.open_thoughts = Set.new()
+                run(mut app.session, .ClearChat)
+            }
+        }
+        .ChatScroll { dy } => app.chat_top = scrolled_to(app.chat_top, dy, app.chat_view_h, app.chat_log_h)
+        .ChatLatest => app.chat_top = .None
+        .ToggleThought { index } => toggle_thought(mut app, index)
+        .CancelChat => {
+            if app.session.sending { run(mut app.session, .CancelChat) }
+        }
+        .Show { page } => {
+            // A revealed key does not wait on a page nobody looks at.
+            if app.session.key.shown_slot.is_some() { run(mut app.session, .Key { ask: .Hide }) }
+            app.page = page
+            // Neither an old preview nor an old message waits for the next visit.
+            app.connect_asks.push(.Back)
+            if page is .Connections { app.connect_asks.push(.Refresh) }
+            app.connect_at = .None
+            app.copy_failed = false
+            app.key_copied = .None
+            app.key_draft = ""
+            app.models.token_draft = ""
+            app.models.remove_asked = ""
+            app.asked = .None
+            app.key_stale = false
+        }
+        .Connect { ask } => {
+            match ask {
+                .PreviewConnect { tool } => app.connect_at = .Some(tool)
+                .PreviewDisconnect { tool } => app.connect_at = .Some(tool)
+                _ => {}
+            }
+            app.connect_asks.push(ask)
+        }
+        .KeyDraft { text } => app.key_draft = move text
+        .KeyEnter => enter_key(mut app, run)
+        .KeyGenerate => {
+            if can_take_key(app.session.key) { key_act(mut app, .Generate, run) }
+        }
+        .KeyWrite => ask(mut app, .Write)
+        .KeyKeepLocally => {
+            if app.session.key.replaces_saved { ask(mut app, .Keep) } else { key_act(mut app, .KeepLocally, run) }
+        }
+        .KeyRestore { index } => {
+            if can_restore(app.session.key) { key_act(mut app, .Restore { index }, run) }
+        }
+        .KeyDropPrevious { index } => ask(mut app, .DropPrevious { index })
+        .KeyDiscard => ask(mut app, .Discard)
+        .KeyForget => ask(mut app, .Forget)
+        .KeyConfirm => confirm(mut app, run)
+        .KeyBack => app.asked = .None
+        .KeyCancelWrite => {
+            if app.session.key.work is .Writing { run(mut app.session, .Key { ask: .CancelWrite }) }
+        }
+        .KeyShow { slot } => {
+            if key_idle(app.session.key) { run(mut app.session, .Key { ask: .Show { slot } }) }
+        }
+        .KeyHide => run(mut app.session, .Key { ask: .Hide })
+        .KeyCopy { slot } => {
+            if key_idle(app.session.key) { copy_key(mut app, slot, run) }
+        }
+        .KeyReload => key_act(mut app, .Reload, run)
+        .RefreshBilling => {
+            if !app.session.billing.loading { run(mut app.session, .RefreshBilling) }
+        }
+        .OpenUsage => run(mut app.session, .OpenUsage)
+        .Models { ask } => update_models(mut app, move ask, run)
+        .Tick => {
+            run(mut app.session, .Tick)
+            // Taken after the backend's step, as `connect_step` wants it.
+            app.connect_asks.push(.Tick)
+            check_asked(mut app)
+            check_form(mut app)
+            // A message that was refused after all goes back to where it was typed.
+            if !app.session.returned_draft.is_empty() {
+                let back = std.mem.replace(mut app.session.returned_draft, "")
+                app.draft = if app.draft.is_empty() { move back } else { "$back ${app.draft}" }
+            }
+        }
+    }
+}
+
+// The view stays where it is, so that the reasoning opens and closes below its toggle. The one
+// exception: a reply still arriving that the view follows is followed on.
+fn toggle_thought(mut app: App, index: u64) {
+    if app.open_thoughts.contains(index) {
+        let _ = app.open_thoughts.remove(index)
+    } else {
+        let _ = app.open_thoughts.insert(index)
+    }
+    let arriving = app.session.sending && index + 1 == app.session.chat.len()
+    if arriving && app.chat_top is .None || !(app.chat_log_h > 0.0) { return }
+    app.chat_top = .Some(app.chat_top ?? std.num.max(app.chat_log_h - app.chat_view_h, 0.0))
+}
+
+pub fn can_start(s: Session) -> bool {
+    s.status is .Off | .Unknown && !s.starting && !s.stopping && !s.deploying
+}
+
+pub fn can_deploy(s: Session) -> bool {
+    (s.status is .NotDeployed || s.key.redeploy) && !s.deploying && !s.stopping
+}
+
+/// Whether the end of a stop has been out of sight for long enough to go on without it.
+pub fn can_stop_waiting(s: Session) -> bool { s.stopping && s.stop_seconds >= STOP_PATIENCE_S }
+
+// What the sidebar offers. «Stoppen» has a place of its own, so that no second click meant for
+// another button stops the server.
+@derive(Copy, Eq, Show)
+pub enum Action {
+    Waiting // a stop is running: its progress is shown
+    StopWaiting
+    Start
+    Stop
+    Deploy
+    Cancel  // the deploy
+}
+
+pub fn actions(s: Session) -> Vec<Action> {
+    let out: Vec<Action> = []
+    let runs = s.metrics.containers > 0
+    if s.stopping {
+        out.push(.Waiting)
+        if s.deploying { out.push(.Cancel) }
+        if can_stop_waiting(s) { out.push(.StopWaiting) }
+        return out
+    }
+    // A message under way wakes the server, a failed stop may have left it running, and so may a
+    // request that is over. Containers that nobody can attribute may be the server.
+    let maybe = !s.stop_error.is_empty() || s.woken || s.unsure > 0
+    let stop = runs || s.starting || s.sending || s.status is .Starting | .Ready || maybe
+    if stop { out.push(.Stop) }
+    if s.deploying {
+        out.push(.Cancel)
+        return out
+    }
+    if s.status is .NotDeployed {
+        out.push(.Deploy)
+    } else if !stop || maybe && !s.sending && can_start(s) {
+        out.push(.Start)
+    }
+    out
+}
+
+pub fn status_text(s: Session) -> str {
+    if s.stopping { return "Wird gestoppt …" }
+    if s.deploying { return "Wird bereitgestellt …" }
+    match s.status {
+        .Unknown => "Unbekannt"
+        .NotDeployed => "Nicht bereitgestellt"
+        .Off => if s.starting { "Startet" } else if s.woken { "Wurde geweckt" } else { "Aus" }
+        .Starting => "Startet"
+        .Ready => "Bereit"
+    }
+}
+
+// What keeps the server from being woken or stopped. Empty if nothing does.
+pub fn problem_text(s: Session) -> str {
+    if !s.stop_error.is_empty() { return s.stop_error.clone() }
+    if s.deploying { return "" }
+    if !s.deploy_error.is_empty() { return s.deploy_error.clone() }
+    if s.status is .NotDeployed { not_deployed_text(s.model.app) } else { s.wake_error.clone() }
+}
+
+pub fn progress_text(s: Session) -> str {
+    if s.stopping { return "Stoppt seit ${duration_text(s.stop_seconds)}. ${s.stop_detail}".trim() }
+    if s.deploying { return "Wird bereitgestellt … seit ${duration_text(s.deploy_seconds)}. ${s.deploy_line}".trim() }
+    // Loading: a start waits, or a container runs and its server has not answered, whoever woke it.
+    let loads = "Das Laden des Modells kann mehrere Minuten dauern."
+    let rate = "≈ ${money_text(s.usd_per_hour)} USD/h"
+    let gpu = if s.loading_gpu.is_empty() { "" } else { " auf ${s.loading_gpu}" }
+    let cost = if s.metrics.containers > 0 { "Der Container läuft$gpu und kostet $rate." } else { "Sobald ein Container$gpu läuft, kostet er $rate." }
+    if s.starting { return "Wartet seit ${duration_text(s.start_seconds)} auf den Server. $loads $cost ${s.start_detail}".trim() }
+    if !(s.status is .Starting) || s.metrics.containers == 0 { return "" }
+    "Das Modell wird geladen, seit ${duration_text(s.metrics.uptime_seconds)}. $loads $cost"
+}
+
+// A long problem, split so that its headline and its last lines show without scrolling; the
+// second part is what came between.
+pub fn problem_parts(text: str) -> (str, str) {
+    let lines: Vec<str> = []
+    for l in text.lines() { lines.push(l.clone()) }
+    if lines.len() <= 4 { return (text.clone(), "") }
+    // Lines so long that three would not fit.
+    let last: u64 = 0
+    for i in lines.len() - 3..lines.len() { last += lines[i].len() }
+    let keep: u64 = if last > 600 { 2 } else { 3 }
+    let shown: Vec<str> = [lines[0].clone()]
+    let between: Vec<str> = []
+    for i in 1..lines.len() {
+        if i + keep >= lines.len() { shown.push(lines[i].clone()) } else { between.push(lines[i].clone()) }
+    }
+    (std.text.join(shown, "\n"), std.text.join(between, "\n"))
+}
+
+// The backend's sentence, unless the progress or problem box already says it.
+pub fn notice_text(s: Session) -> str {
+    if s.stopping && s.notice != NOTICE_LIST_FAILED && s.notice != NOTICE_NO_MODAL && s.notice != NOTICE_UNSURE { return "" }
+    if s.notice == problem_text(s) { return "" }
+    s.notice.clone()
+}
+
+/// The models that still run or may do so, or are being stopped, although another one is active.
+pub fn running_others(s: Session) -> Vec<ModelRow> {
+    let out: Vec<ModelRow> = []
+    for row in s.models.rows {
+        if !row.active && row_runs(row) { out.push(row.clone()) }
+    }
+    out
+}
+
+pub fn other_text(row: ModelRow) -> str {
+    if row.stopping {
+        let about_app: Vec<str> = [DETAIL_APP_STOP, DETAIL_APP_STOP_FAILING, DETAIL_APP_STOPPED, DETAIL_APP_UNDONE]
+        let whole = if about_app.contains(row.stop_detail) { row.stop_detail.clone() } else { "" }
+        let said = "$whole ${row.stop_error}".trim()
+        return "${row.entry.name} (nicht aktiv) wird gestoppt, seit ${duration_text(row.stop_seconds)}. $said".trim()
+    }
+    if !row.stop_error.is_empty() { return "${row.entry.name} (nicht aktiv): ${row.stop_error}" }
+    if row.containers > 0 { return "${row.entry.name} ist nicht mehr aktiv, läuft aber noch und kostet Geld." }
+    if row.unsure > 0 { return "${row.entry.name} (nicht aktiv): Container laufen, Zuordnung unklar (Server oder Download)." }
+    "${row.entry.name} (nicht aktiv) wurde geweckt und startet vielleicht noch. Dann kostet es Geld."
+}
+
+/// The end of a container's id: its start is a time, which containers started together share.
+pub fn short_id(id: str) -> str {
+    if id.len() <= 10 { id.clone() } else { "…${id[id.len() - 6..]}" }
+}
+
+/// How many containers run and what they cost together; a sum that lacks a price or rests on a
+/// guessed GPU says so. Without a listed one, how many there are that nobody can attribute.
+pub fn containers_title(list: Vec<RunningContainer>, unsure: u64) -> str {
+    if list.is_empty() { return "$unsure Container mit unklarer Zuordnung (Server oder Download)" }
+    let sum = 0.0
+    let running: u64 = 0
+    let unknown: u64 = 0
+    let guessed = false
+    for c in list {
+        if c.state is .Waiting { continue }
+        running += 1
+        if c.usd_per_hour is .Some(rate) {
+            sum += rate
+            if !c.rate_sure { guessed = true }
+        } else {
+            unknown += 1
+        }
+    }
+    let waiting = list.len() - running
+    if running == 0 {
+        return if waiting == 1 { "1 Container wartet auf Start" } else { "$waiting Container warten auf Start" }
+    }
+    let count = if waiting > 0 {
+        "$running Container ${if running == 1 { "läuft" } else { "laufen" }}, $waiting ${if waiting == 1 { "wartet" } else { "warten" }}"
+    } else if running == 1 {
+        "1 Container läuft"
+    } else {
+        "$running Container laufen gleichzeitig"
+    }
+    let rate = if unknown == 0 {
+        "${if running == 1 { "" } else { "zusammen " }}≈ ${money_text(sum)} USD/h"
+    } else if unknown == running {
+        "Stundensatz unbekannt"
+    } else {
+        "zusammen mindestens ≈ ${money_text(sum)} USD/h (ohne $unknown mit unbekanntem Preis)"
+    }
+    "$count · $rate${if guessed { " (unsicher: GPU vermutet)" } else { "" }}"
+}
+
+/// One row. The model's name comes last, as it is what may be shortened.
+pub fn container_text(c: RunningContainer) -> str { row_text(c, false) }
+
+/// `brief` is for a row that would not fit beside its button: the same facts in fewer words.
+pub fn row_text(c: RunningContainer, brief: bool) -> str {
+    let gpu = if c.gpu.is_empty() { "GPU unbekannt" } else if c.gpu_sure { c.gpu.clone() } else { "vermutlich ${c.gpu}" }
+    let head = "${short_id(c.id)}${if c.new_since_stop { " · neu" } else { "" }} · $gpu"
+    if c.state is .Waiting { return "$head · wartet auf Start · ${c.model}" }
+    let state = match c.state {
+        .Ready => "bereit"
+        .Checking => if brief { "wird geprüft" } else { "Zustand wird geprüft" }
+        .Starting | .Waiting => "startet noch"
+    }
+    let cost = if c.cost_usd is .Some(usd) { "≈ ${money_text(usd)} USD" } else { "Kosten unbekannt" }
+    let time = if !brief {
+        "seit ${duration_text(c.run_seconds)}"
+    } else if c.run_seconds >= 3600 {
+        "${c.run_seconds / 3600} h ${c.run_seconds % 3600 / 60} min"
+    } else if c.run_seconds >= 60 {
+        "${c.run_seconds / 60} min"
+    } else {
+        "${c.run_seconds} s"
+    }
+    "$head · $state · $time · $cost · ${c.model}"
+}
+
+/// What the list cannot vouch for; empty if nothing.
+pub fn containers_note(s: Session) -> str {
+    let note = if s.containers_stale { "Stand unsicher: Modal liess sich zuletzt nicht zuverlässig abfragen." } else { "" }
+    // Without a listed container, the title says it.
+    if s.containers_unsure > 0 && !s.containers.is_empty() { note = "$note Nicht mitgezählt: ${s.containers_unsure} mit unklarer Zuordnung (Server oder Download).".trim().clone() }
+    note
+}
+
+/// What a container's own «Stoppen» does not do, and where to end everything: the sidebar has the
+/// active model, any other one its line above the page.
+pub fn single_stop_hint(s: Session) -> str {
+    let place = if running_others(s).is_empty() { "«Stoppen» in der Seitenleiste" } else { "«Stoppen» in der Seitenleiste, beim anderen Modell in dessen Zeile" }
+    // The app's own requests wake the server again.
+    let next = if s.starting || s.sending { "Anfragen brechen ab, die App fragt neu an" } else { "Anfragen brechen ab, Neustart möglich" }
+    "$next. Ganz aus: $place."
+}
+
+/// The title of the list: in the crowded layout it is all there is beside one row, so it is shorter
+/// and carries the hint as well.
+pub fn containers_head(s: Session, crowded: bool) -> str {
+    let failed = false
+    for c in s.containers {
+        if !c.stop_error.is_empty() { failed = true }
+    }
+    let title = containers_title(s.containers, s.containers_unsure)
+    if crowded {
+        title = title.replace(" laufen gleichzeitig", "").replace("zusammen ", "")
+        if s.containers_stale { title.push(" · Stand unsicher") }
+    }
+    if failed { title.push(" · Stopp fehlgeschlagen") }
+    if crowded && !s.containers.is_empty() {
+        title.push(if s.starting || s.sending { " · Anfragen brechen ab, App fragt neu an" } else { " · Anfragen brechen ab, Neustart möglich" })
+        title.push(if running_others(s).is_empty() { " · ganz aus: Seitenleiste" } else { " · ganz aus: Seitenleiste/Modellzeile" })
+    }
+    title
+}
+
+/// The line of the status tile about the active model's containers.
+pub fn uptime_text(s: Session) -> str {
+    if s.metrics.containers > 0 { return "Läuft seit ${duration_text(s.metrics.uptime_seconds)}" }
+    // The list above may well show those of other models.
+    if s.containers.is_empty() { "Kein Container" } else { "Kein Container dieses Modells" }
+}
+
+pub fn role_name(r: Role) -> str {
+    match r {
+        .User => "Du"
+        .Assistant => "Modell"
+        .Failure => "Fehler"
+        .Notice => "Hinweis"
+    }
+}
+
+/// Where the conversation is after the wheel moved by `dy` (positive towards the newest line);
+/// `.None` once its end is reached: it follows again.
+pub fn scrolled_to(top: Option<f32>, dy: f32, view_h: f32, log_h: f32) -> Option<f32> {
+    let most = log_h - view_h
+    if !(view_h > 0.0) || !(most > 0.0) { return .None }
+    let to = (top ?? most) + dy
+    if to >= most - 0.5 { .None } else { .Some(std.num.max(to, 0.0)) }
+}
+
+// Linux draws at most 64 lines of one text (`MAX_LINES` in ui/linux/text_linux.c), so a long
+// thought is drawn as several texts. A line of the chat holds 30 bytes even when it is narrow and
+// the letters are wide.
+const THOUGHT_ROWS: u64 = 48
+const ROW_BYTES: u64 = 30
+
+/// A thought cut into texts that are each shown in full: between its lines, and a very long line
+/// at a space.
+pub fn thought_blocks(text: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    let most = (THOUGHT_ROWS - 1) * ROW_BYTES
+    for line in text.lines() {
+        loop (rest: str = line.clone()) {
+            if rest.len() <= most {
+                parts.push(rest.clone())
+                break
+            }
+            let end = rest.floor_char_boundary(most)
+            let cut = end
+            while cut > end / 2 && rest.byte(cut) != 32 { cut -= 1 }
+            if cut <= end / 2 { cut = end }
+            parts.push(rest[0..cut].clone())
+            continue(rest[cut..].trim().clone())
+        }
+    }
+    let out: Vec<str> = []
+    let block: Vec<str> = []
+    let rows: u64 = 0
+    for part in parts {
+        let more = 1 + part.len() / ROW_BYTES
+        if rows + more > THOUGHT_ROWS && !block.is_empty() {
+            out.push(std.text.join(std.mem.replace(mut block, []), "\n"))
+            rows = 0
+        }
+        block.push(part.clone())
+        rows += more
+    }
+    if !block.is_empty() { out.push(std.text.join(block, "\n")) }
+    out
+}
+
+/// What the chat says while the answer is not finished.
+pub fn waiting_text(s: Session) -> str {
+    let answering = if s.chat.len() > 0 && s.chat.get_view(s.chat.len() - 1) is .Some(last) { last.role is .Assistant } else { false }
+    let thinking = answering && s.chat.get_view(s.chat.len() - 1) is .Some(end) && end.text.is_empty()
+    let what = if thinking {
+        "Denkt nach …"
+    } else if answering {
+        "Antwort wird erzeugt …"
+    } else if s.send_loading {
+        "Der Server lädt das Modell noch (HTTP 503). Die Nachricht wird erneut versucht …"
+    } else {
+        "Warte auf Antwort …"
+    }
+    "$what (${duration_text(s.send_seconds)})"
+}
+
+// "45 s", "4 min 10 s", "1 h 2 min 5 s"
+pub fn duration_text(secs: u64) -> str {
+    let h = secs / 3600
+    let m = secs % 3600 / 60
+    let s = secs % 60
+    if h > 0 { return "$h h $m min $s s" }
+    if m > 0 { return "$m min $s s" }
+    "$s s"
+}
+
+// Two decimals. Anything negative or not finite shows as zero.
+pub fn money_text(x: f64) -> str {
+    let cents: u64 = if x > 0.0 && x < 1000000000.0 { (x * 100.0 + 0.5).to_u64() } else { 0 }
+    let rest = cents % 100
+    let pad = if rest < 10 { "0" } else { "" }
+    "${cents / 100}.$pad$rest"
+}
+
+fn usd_or_dash(known: bool, x: f64) -> str {
+    if known { "${money_text(x)} USD" } else { "–" }
+}
+
+pub fn rate_source(s: Session) -> str {
+    if s.rate_from_env {
+        "Tarif aus DASHBOARD_USD_PER_HOUR"
+    } else if s.rate_from_modal {
+        "Tarif von Modal"
+    } else {
+        "Standardtarif"
+    }
+}
+
+pub fn credits_used_text(b: Billing) -> str {
+    let used = if b.loaded { money_text(b.credits_used_usd) } else { "–" }
+    "$used von ${money_text(b.credits_included_usd)} USD Gratisguthaben verbraucht"
+}
+
+pub fn billing_state_text(b: Billing) -> str {
+    if b.loading {
+        return if b.loaded { "Stand vor ${duration_text(b.age_seconds)}, wird aktualisiert …" } else { "Wird geladen …" }
+    }
+    if b.loaded { "Stand vor ${duration_text(b.age_seconds)}" } else { "Noch keine Daten von Modal." }
+}
+
+// A label and its value, shown side by side.
+pub struct Fact {
+    pub label: str
+    pub value: str
+}
+
+fn fact(label: str, move value: str) -> Fact {
+    Fact { label: label.clone(), value: move value }
+}
+
+pub fn spend_facts(b: Billing) -> Vec<Fact> {
+    [
+        fact("Heute", usd_or_dash(b.today_loaded, b.today_usd)),
+        fact("Monat verbraucht (vor Guthaben)", usd_or_dash(b.loaded, b.month_metered_usd)),
+        fact("Monat zu bezahlen", usd_or_dash(b.loaded, b.month_billed_usd)),
+    ]
+}
+
+// One entry per app or resource; a single "–" when there is nothing to show.
+pub fn usage_facts(items: Vec<Usage>) -> Vec<Fact> {
+    let out: Vec<Fact> = []
+    for i in 0..items.len() {
+        if items.get_view(i) is .Some(u) { out.push(fact(u.label, "${money_text(u.cost_usd)} USD")) }
+    }
+    if out.is_empty() { out.push(fact("–", "")) }
+    out
+}
+
+pub fn today_resource_facts(b: Billing) -> Vec<Fact> {
+    if !b.today_loaded { return [fact("–", "")] }
+    usage_facts(b.today_by_resource)
+}
+
+pub fn server_facts(s: Session) -> Vec<Fact> {
+    let m = s.metrics
+    let uptime = if m.containers > 0 { duration_text(m.uptime_seconds) } else { "–" }
+    [
+        fact("Status", status_text(s)),
+        fact("Laufende Container", "${m.containers}"),
+        fact("Laufzeit (ältester Container)", move uptime),
+        fact("Laufzeit für die Schätzung", duration_text(s.run_seconds)),
+        fact("Stundensatz", "${money_text(s.usd_per_hour)} USD/h"),
+        fact("Geschätzte Kosten", "≈ ${money_text(s.cost_usd)} USD"),
+    ]
+}
+
+pub fn request_facts(m: Metrics) -> Vec<Fact> {
+    // Token figures exist only once a request has succeeded.
+    let replied = m.requests > m.failures && (m.prompt_tokens > 0 || m.completion_tokens > 0)
+    let total = if replied { "${m.prompt_tokens} / ${m.completion_tokens}" } else { "–" }
+    let last = if replied { "${m.last_prompt_tokens} / ${m.last_completion_tokens}" } else { "–" }
+    let speed = if m.last_tokens_per_second > 0.0 { money_text(m.last_tokens_per_second) } else { "–" }
+    let seconds = if m.last_reply_seconds > 0.0 { "${money_text(m.last_reply_seconds)} s" } else { "–" }
+    [
+        fact("Anfragen", "${m.requests}"),
+        fact("davon fehlgeschlagen", "${m.failures}"),
+        fact("Tokens gesamt (Eingabe / Ausgabe)", move total),
+        fact("Tokens letzte Antwort (Eingabe / Ausgabe)", move last),
+        fact("Tokens pro Sekunde", move speed),
+        fact("Dauer der letzten Anfrage", move seconds),
+    ]
+}
+
+// The effective settings. `value` is what applies, `label` where it can be changed.
+pub struct Setting {
+    pub title: str
+    pub value: str
+    pub variable: str
+    pub note: str
+}
+
+pub fn settings(app: App) -> Vec<Setting> {
+    let s = app.session
+    let dir = if app.project_dir.is_empty() { "~/modal" } else { app.project_dir.clone() }
+    let context = if app.context_bad { "${s.model.context} Tokens (LLM_CONTEXT ist keine positive ganze Zahl; so wird nicht bereitgestellt)" } else { "${s.model.context} Tokens" }
+    [
+        Setting { title: "Stundensatz", value: "${money_text(s.usd_per_hour)} USD/h (${rate_source(s)})", variable: "DASHBOARD_USD_PER_HOUR", note: "Für die Kostenschätzung. Ohne Angabe gilt der Tarif von Modal, sonst 2.00 USD/h." },
+        Setting { title: "Gratisguthaben pro Monat", value: "${money_text(s.billing.credits_included_usd)} USD", variable: "DASHBOARD_USD_CREDITS", note: "Daraus wird das Restguthaben berechnet. Standard: 30 USD." },
+        Setting { title: "Datenordner", value: move dir, variable: "DASHBOARD_PROJECT_DIR", note: "Hier liegen serve.py und deine Modelle (models.json), gebraucht für «Bereitstellen» und «Herunterladen»." },
+        Setting { title: "Kontextgrösse", value: move context, variable: "LLM_CONTEXT", note: "Des aktiven Modells. Die Variable gilt für jedes Modell und wirkt erst beim Bereitstellen. Ein im Terminal mit anderem Wert bereitgestellter Server wird hier nicht erkannt." },
+    ]
+}

@@ -9,3 +9,7 @@
 
 # the public contact address of BloodApps
 : info@bloodapps\.org$
+
+# made-up addresses that the tests expect the app to refuse
+^dashboard/backend_models_tests\.blood: .*a@evil\.modal\.direct
+^dashboard/hf_tests\.blood: .*user@huggingface\.co

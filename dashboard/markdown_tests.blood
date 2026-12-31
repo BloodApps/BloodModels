@@ -1,0 +1,164 @@
+namespace dashboard
+
+priv const SAMPLE: str = "# Titel\n\nEin **fetter** und *schräger* Satz mit `code` und [Link](http://example.invalid/a).\n\n- eins\n- zwei\n    1. tief\n    2. tiefer\n- drei\n\n> Zitat\n\n```python\ndef f():\n    return 1\n```\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n---\n~~weg~~ ***beides***\n"
+
+priv fn said(pieces: Vec<Piece>) -> str {
+    let out = ""
+    for i in 0..pieces.len() {
+        if pieces.get_view(i) is .Some(p) { out.push(p.text) }
+    }
+    out
+}
+
+priv fn all_text(blocks: Vec<MdBlock>) -> str {
+    let out = ""
+    for i in 0..blocks.len() {
+        if blocks.get_view(i) is .Some(b) {
+            out.push(b.marker)
+            out.push(said(b.pieces))
+            for c in 0..b.cells.len() {
+                if b.cells.get_view(c) is .Some(cell) { out.push(said(cell)) }
+            }
+            out.push("\n")
+        }
+    }
+    out
+}
+
+priv fn toned(b: MdBlock, tone: Tone) -> str {
+    for i in 0..b.pieces.len() {
+        if b.pieces.get_view(i) is .Some(p) && p.tone == tone { return p.text.clone() }
+    }
+    ""
+}
+
+test "a document becomes blocks without its markers" {
+    let blocks = markdown_blocks(SAMPLE)
+    assert blocks[0].kind == .Heading { level: 1 } && said(blocks[0].pieces) == "Titel"
+    assert toned(blocks[1], .Bold) == "fetter" && toned(blocks[1], .Italic) == "schräger"
+    assert toned(blocks[1], .Code) == "code"
+    assert toned(blocks[1], .Aside) == " (http://example.invalid/a)"
+    assert blocks[2].marker == "•" && blocks[2].depth == 1
+    assert blocks[4].marker == "1." && blocks[4].depth == 2
+    assert blocks[5].marker == "2." && blocks[6].marker == "•" && blocks[6].depth == 1
+    assert blocks[7].quote == 1 && blocks[7].depth == 0 && said(blocks[7].pieces) == "Zitat"
+    assert blocks[8].kind is .Code && said(blocks[8].pieces) == "def f():\n    return 1"
+    assert blocks[9].kind == .Row { header: true } && blocks[10].kind == .Row { header: false }
+    assert blocks[10].cells.len() == 2
+    assert blocks[11].kind is .Rule
+    assert toned(blocks[12], .BoldItalic) == "beides" && toned(blocks[12], .Aside) == "weg"
+    let text = all_text(blocks)
+    for marker in ["**", "#", "```", "`", "~~"] { assert !text.contains(marker) }
+}
+
+// Lines that start with more than one byte per character, in and outside of code.
+priv const WIDE: str = "Hallo\nÜbrigens „so“\n– ja\n• nein\n中文\n✅ ok 🎉\n**Über** `Ü`\n**Ü\n```\nÜ\n– 中\n```\n> Ü\n- ✅\n\u{3000}- Ü\n[1]: Ü\n\\Ü *Ü"
+
+test "every prefix with wide characters at line starts settles" {
+    let at: u64 = 0
+    let tried: u64 = 0
+    while at <= WIDE.len() {
+        if WIDE.is_char_boundary(at) {
+            let _ = markdown_blocks(settle(WIDE[0..at].clone()))
+            tried += 1
+        }
+        at += 1
+    }
+    assert tried > 60
+    assert settle("Übrigens") == "Übrigens" && settle("Hallo\nÜ") == "Hallo\nÜ" && settle("Hi\n✅ ok") == "Hi\n✅ ok"
+    assert settle("**Ü") == "**Ü**"
+}
+
+test "literal asterisks stay while a line arrives, a half closing marker does not show" {
+    for literal in ["*args, **kwargs", "nimm *.txt", "*.txt", "2 **", "a ** b", "**/*.rs", "f(**kwargs)", "ein **", "def f(*args, **kw", "`a*` und *x"] {
+        assert settle(literal) == literal
+    }
+    assert settle("- **a:*") == "- **a:**"
+    assert settle("**a*") == "**a**"
+    assert settle("> **Achtung") == "> **Achtung**"
+    assert settle("```inline``` und **fe") == "```inline``` und **fe**"
+}
+
+test "inline backticks are no fence" {
+    assert settle("```inline``` und\n**fe") == "```inline``` und\n**fe**"
+    let blocks = markdown_blocks(settle("```inline``` und\n\n**x**"))
+    assert blocks.len() == 2 && toned(blocks[1], .Bold) == "x"
+    assert settle("- ```\n  x = **y") == "- ```\n  x = **y"
+}
+
+test "a definition nothing refers to stays in the reply" {
+    let shown = all_text(markdown_blocks("Quellen:\n\n[1]: http://example.invalid/a\n[2]: http://example.invalid/b\n"))
+    assert shown.contains("[1]: http://example.invalid/a") && shown.contains("[2]: http://example.invalid/b")
+    let used = all_text(markdown_blocks("Siehe [das][Q] und `x[z]`.\n\n[z]: /z\n[q]: /q\n[q]: /zweite\n"))
+    assert used.contains("das (/q)") && used.contains("[z]: /z") && used.contains("[q]: /zweite") && !used.contains("[q]: /q\n")
+    assert all_text(markdown_blocks("> [a]: /x")).contains("[a]: /x")
+    assert said(markdown_blocks("```\n[a]: /x\n```")[0].pieces) == "[a]: /x"
+}
+
+test "a line that only starts with a link is no definition" {
+    for line in ["- [Handbuch][1]: die Referenz", "[Docs](http://x.invalid) und arr[0]: eins"] {
+        let shown = all_text(markdown_blocks("$line\n\n[1]: http://a.invalid"))
+        assert !shown.contains("[Handbuch]") && !shown.contains("[Docs]")
+    }
+}
+
+test "every prefix of a document gives blocks and lines, streaming or not" {
+    let widths: Map<u64, f32> = Map.new()
+    let at: u64 = 0
+    let tried: u64 = 0
+    while at <= SAMPLE.len() {
+        if SAMPLE.is_char_boundary(at) {
+            let part = SAMPLE[0..at].clone()
+            for source in [part.clone(), settle(part)] {
+                for b in markdown_blocks(source) {
+                    assert !wrap(b.pieces, b.kind, 80.0, widths).is_empty()
+                }
+            }
+            tried += 1
+        }
+        at += 1
+    }
+    assert tried > 200
+}
+
+test "an unclosed fence is a code block" {
+    let blocks = markdown_blocks(settle("Text\n\n```sh\nls -la\n``"))
+    assert blocks.len() == 2 && blocks[1].kind is .Code && said(blocks[1].pieces) == "ls -la"
+}
+
+test "half arrived markers are held back or closed" {
+    assert settle("ein **fet") == "ein **fet**"
+    assert settle("ein *sch") == "ein *sch"
+    assert settle("- **a** und `co") == "- **a** und `co`"
+    assert settle("ein `") == "ein"
+    assert settle("**a *b") == "**a *b"
+    assert settle("Text\n``") == "Text\n"
+    assert settle("Text\n#") == "Text\n"
+    assert settle("Text\n-") == "Text\n"
+    assert settle("2 * 3 = 6") == "2 * 3 = 6"
+    assert settle("fertig **so**.") == "fertig **so**."
+    assert settle("```\nx = **") == "```\nx = **"
+}
+
+test "hostile input stays flat" {
+    let deep = ""
+    for _ in 0..3000 { deep.push("> ") }
+    for _ in 0..3000 { deep.push("*[") }
+    deep.push("\n")
+    for i in 0..200 {
+        for _ in 0..i { deep.push("  ") }
+        deep.push("- x\n")
+    }
+    assert !markdown_blocks(deep).is_empty()
+}
+
+test "lines break at spaces, long words are cut, indentation stays" {
+    let widths: Map<u64, f32> = Map.new()
+    // Unmeasured characters count as 0.6 of the size: 7.8 pt at 13.
+    let lines = wrap([Piece { text: "aaaa bbbb ", tone: .Plain }, Piece { text: "cc", tone: .Bold }], .Text, 80.0, widths)
+    assert lines.len() == 2 && said(lines[0]) == "aaaa bbbb" && said(lines[1]) == "cc"
+    let long = wrap([Piece { text: "abcdefghijklmnop", tone: .Plain }], .Text, 40.0, widths)
+    assert long.len() > 2
+    let code = wrap([Piece { text: "if x:\n\n    y", tone: .Code }], .Code, 200.0, widths)
+    assert code.len() == 3 && code[1].is_empty() && said(code[2]) == "    y"
+}

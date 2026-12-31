@@ -1,0 +1,19 @@
+{
+  "active": "qwen4-35b",
+  "models": [
+    {
+      "id": "qwen4-35b",
+      "name": "Qwen4-35B-A3B-Uncensored-AD-Q4_K_M",
+      "app": "qwen4-35b",
+      "repo": "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF",
+      "revision": "15a106ab34b68be0f4198355b9292c4d92fa9a3b",
+      "files": [
+        "Qwen4-35B-A3B-Uncensored-AD-Q4_K_M-00001-of-00002.gguf",
+        "Qwen4-35B-A3B-Uncensored-AD-Q4_K_M-00002-of-00002.gguf"
+      ],
+      "gpu": "L40S",
+      "context": 131072,
+      "scaledown": 120
+    }
+  ]
+}

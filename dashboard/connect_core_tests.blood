@@ -1,0 +1,245 @@
+// Our entry in OpenCode's configuration, as text in and text out.
+
+priv fn some_model() -> ConnectModel { ConnectModel { id: "qwen4-35b", url: "https://host.modal.direct", context: 65536 } }
+
+priv fn other_model() -> ConnectModel { ConnectModel { id: "ID", url: "https://CONTEXT.example", context: 512 } }
+
+priv fn refusal_of(text: str) -> str {
+    try {
+        let _ = config_with(text, some_model())?
+        ""
+    } catch { ConnectRefused { text: why } => why.clone() }
+}
+
+const REAL: str = r#"{
+  "$schema": "https://opencode.ai/config.json",
+  "compaction": { "auto": true, "x": 1.50 },
+  "mcp": {
+    "a": { "command": ["x", "y"], "env": { "T": "ä \" // no comment, }" } }
+  },
+  "model": "anthropic/claude",
+  "providers": {
+    "other": {
+      "name": "Mine"
+    }
+  },
+  "share": "disabled"
+}
+"#
+
+test "connect: the entry goes in, everything else stays byte for byte, and out again" {
+    let on = config_with(REAL, some_model())?
+    let at = on.find(",\n    \"modal-dashboard\": {\n      \"name\": \"Modal (dashboard)\"")?
+    assert on[..at] == REAL[..at]
+    let tail = "\n  },\n  \"share\": \"disabled\"\n}\n"
+    assert on.ends_with(tail)
+    assert on.contains("\"baseURL\": \"https://host.modal.direct/v1\"")
+    let look = config_look(on)
+    assert look.ours && !look.changed && look.problem.is_empty()
+    assert is_same_model(look.model, some_model())
+    assert config_without(on)? == REAL
+}
+
+test "connect: another model replaces the entry, also with odd names" {
+    let on = config_with(config_with(REAL, some_model())?, other_model())?
+    let look = config_look(on)
+    assert look.model.id == "ID" && look.model.url == "https://CONTEXT.example" && look.model.context == 512
+    assert !look.changed
+    assert on == config_with(REAL, other_model())?
+    assert config_without(on)? == REAL
+}
+
+test "connect: comments, trailing commas, tabs, CRLF and one-liners survive a round trip" {
+    let texts: Vec<str> = [
+        "{}\n",
+        "{\n}",
+        "{\"a\":1}",
+        "{ \"providers\": { \"x\": {} }, \"b\": [1, 2,], }",
+        "// head\n{\n\t// first\n\t\"a\": 1, // one, two }\n\t\"b\": \"/* no */\" // last\n\t/* end */\n}\n// foot\n",
+        "{\n  \"a\": {},\n  \"providers\": {\n    \"x\": { \"n\": [ ] }, // keep\n    // tail\n  },\n}\n",
+        "{\r\n    \"a\": 1,\r\n    \"providers\": {\r\n        \"x\": {}\r\n    }\r\n}\r\n",
+        "{ // c\n}",
+        "{\"providers\":{ /* why */ },\"z\":null}",
+        "{\n  \"provider\": {\"modal-dashboard\": 1},\n  \"a\": -1e5 /* x */ , \"b\": true\n}",
+    ]
+    for text in texts {
+        let on = config_with(text, some_model())?
+        let look = config_look(on)
+        assert look.ours && !look.changed && look.problem.is_empty()
+        assert config_with(on, some_model())? == on
+        let off = config_without(on)?
+        // An object without members loses or gains a line break at most.
+        let same = if text == "{\n}" { "{}" } else { text.replace("/* why */ }", "/* why */\n }") }
+        assert off == same
+    }
+}
+
+test "connect: tabs and CRLF are used for the new lines too" {
+    let on = config_with("{\n\t\"a\": 1\n}", some_model())?
+    assert on.contains("\n\t\t\t\"name\": \"Modal (dashboard)\"")
+    assert !on.contains("  ")
+    let win = config_with("{\r\n  \"a\": 1\r\n}\r\n", some_model())?
+    assert !win.replace("\r\n", "").contains("\n")
+}
+
+test "connect: what the user adds later stays when our entry goes" {
+    let on = config_with("{\n  \"a\": 1\n}\n", some_model())?
+    let later = on.replace("\"providers\": {", "\"providers\": {\n    \"mine\": {\"k\": 1}, // own").replace("\"a\": 1", "\"a\": 2")
+    let off = config_without(later)?
+    assert off.contains("\"mine\": {\"k\": 1}") && off.contains("// own") && off.contains("\"a\": 2")
+    assert !off.contains("modal-dashboard")
+    // In front of others, on one line, after a comment.
+    let front = "{\"providers\": { // c\n${config_look(config_with("{}", some_model())?).entry}, \"b\": 1}}"
+    assert config_look(front).ours
+    let rest = config_look(config_without(front)?)
+    assert rest.problem.is_empty() && !rest.found
+    assert config_without(front)?.contains("\"b\": 1")
+}
+
+test "connect: a file that cannot be changed safely is refused" {
+    for bad in ["{", "[]", "{\"a\": 1 \"b\": 2}", "{\"a\": 1} x", "{,}", "{\"a\": [,]}", "{\"a\": }", "{\"a\": 1,,}", "{ /* }", "{\"providers\": []}", "{\"providers\": {}, \"providers\": {}}", "{\"a\": 'x'}", "{\"a\": \"x}", "{\"a\":,}", "/", "\""] {
+        if refusal_of(bad).is_empty() { assert bad == "should be refused" }
+        assert !config_look(bad).problem.is_empty()
+    }
+    assert refusal_of("  \n").is_empty()
+}
+
+test "connect: an entry that is not ours is left alone" {
+    for foreign in ["{\"providers\": {\"modal-dashboard\": {\"name\": \"Mine\"}}}", "{\"providers\": {\"modal-dashboard\": 5}}", "{\"providers\": {\"modal\\u002ddashboard\": {\"name\": 1}}}"] {
+        assert refusal_of(foreign).contains("nicht von diesem Dashboard")
+        assert config_look(foreign).found && !config_look(foreign).ours
+        assert (try config_without(foreign)).is_err()
+    }
+}
+
+test "connect: changes by hand are noticed" {
+    let on = config_with("{}", some_model())?
+    assert config_look(on.replace("16384", "8192")).changed
+    assert config_look(on.replace("\"env\"", "/* x */ \"env\"")).changed
+    assert !config_look(on.replace("\n", "\n ")).changed
+}
+
+test "connect: the model offers its own levels, and none of them sends medium" {
+    let on = config_with("{}", some_model())?
+    let variants = std.json.Cursor.new(on).field("providers")?.field(CONNECT_ID)?.field("models")?.field(some_model().id)?.field("variants")?
+    let levels = ""
+    while variants.next_elem()? is .Some(v) {
+        levels.push("${v.field("id")?.as_str()?}=${v.field("settings")?.field("reasoningEffort")?.as_str()?} ")
+    }
+    assert levels == "low=low medium=high high=high xhigh=xhigh "
+    assert !on.contains("\"reasoningEffort\": \"medium\"")
+}
+
+test "connect: an entry from before without variants is reported as changed, and can be updated and removed" {
+    let old = r#"{"a": 1, "providers": {"modal-dashboard": {"name":"Modal (dashboard)","env":["VLLM_API_KEY"],"package":"@opencode/ai/providers/openai-compatible","settings":{"baseURL":"https://host.modal.direct/v1"},"models":{"qwen4-35b":{"name":"qwen4-35b","capabilities":{"tools":true,"input":["text"],"output":["text"]},"limit":{"context":65536,"output":16384},"compatibility":{"reasoningField":"reasoning_content"}}}}}}"#
+    let look = config_look(old)
+    assert look.ours && look.changed && look.problem.is_empty()
+    assert is_same_model(look.model, some_model())
+    let on = config_with(old, some_model())?
+    assert !config_look(on).changed && on.contains("\"variants\"")
+    assert config_without(old)? == "{\"a\": 1}"
+}
+
+test "connect: only safe addresses and ids get into a script" {
+    assert connect_model_problem(some_model()).is_empty()
+    for url in ["", "http://host.example", "https://a'b", "https://a b", "https://a/$$(id)", "https://a\nb", "https://", "https://a/", "ftp://a", "https://a\"b"] {
+        assert !connect_model_problem(ConnectModel { id: "a", url: url.clone(), context: 1 }).is_empty()
+    }
+    assert !connect_model_problem(ConnectModel { id: "a'b", url: "https://a", context: 1 }).is_empty()
+}
+
+test "connect: a script says what it is for" {
+    for t in [ConnectTool.OpenCode, ConnectTool.ClaudeCode, ConnectTool.OpenAi] {
+        let text = script_text(t, some_model(), "/home/o'neil/key")
+        assert text.starts_with("#!/bin/sh\n") && is_our_script(text)
+        assert is_same_model(script_model(text), some_model())
+        assert text.contains("cat '/home/o'\\''neil/key'")
+    }
+    assert !is_our_script("#!/bin/sh\nexec opencode\n")
+}
+
+test "each script keeps its tool on this model" {
+    let open = script_text(.OpenCode, some_model(), "/k")
+    assert open.contains("OPENCODE_CONFIG_CONTENT='{\"model\":\"modal-dashboard/${some_model().id}\"}'")
+    let claude = script_text(.ClaudeCode, some_model(), "/k")
+    assert claude.contains("CLAUDE_CODE_USE_BEDROCK") && claude.contains("ANTHROPIC_DEFAULT_FABLE_MODEL")
+}
+
+const WORD: str = "/home/u/.local/bin/opencode-desktop-modal"
+
+priv fn desktop_refusal(text: str) -> str {
+    try {
+        let _ = desktop_with(text, WORD)?
+        ""
+    } catch { ConnectRefused { text: why } => why.clone() }
+}
+
+test "desktop: only the Exec lines change, and the way back is exact" {
+    let plain = "[Desktop Entry]\nName=OpenCode\nExec=/home/u/Applications/opencode-desktop.AppImage\n"
+    let on = desktop_with(plain, WORD)?
+    assert on.text == "[Desktop Entry]\nName=OpenCode\n# modal-dashboard, vorher: Exec=/home/u/Applications/opencode-desktop.AppImage\nExec=$WORD /home/u/Applications/opencode-desktop.AppImage\n"
+    assert on.removed == "Exec=/home/u/Applications/opencode-desktop.AppImage\n"
+    let texts: Vec<str> = [
+        plain.clone(),
+        "[Desktop Entry]\r\nExec=/a %U\r\nName=x\r\n",
+        "[Desktop Entry]\nName=x\nExec=/a",
+        "[Desktop Entry]\r\nExec = env A=1 \"/o p/a\" %U",
+        "# head\n\n[Desktop Entry]\nTryExec=/a\nExec=/a\n\n[Desktop Action new]\nExec=/a --new\n",
+    ]
+    for text in texts {
+        let wrapped = desktop_with(text, WORD)?
+        assert wrapped.text != text && wrapped.text.contains("$WORD ")
+        assert desktop_with(wrapped.text, WORD)?.text == wrapped.text
+        assert desktop_without(wrapped.text, WORD)?.text == text
+        assert desktop_without(text, WORD)?.text == text
+        // Lines that the user changes elsewhere stay as they are.
+        let edited = wrapped.text.replace("Name=x", "Name=y")
+        assert desktop_without(edited, WORD)?.text == text.replace("Name=x", "Name=y")
+    }
+}
+
+test "desktop: a changed Exec line is left alone" {
+    let on = desktop_with("[Desktop Entry]\nExec=/a\n", WORD)?.text
+    for edited in [on.replace("$WORD /a", "$WORD /a --flag"), on.replace("\nExec=$WORD /a", "\nExec=/b"), on.replace("# modal-dashboard, vorher: Exec=/a\n", "").replace("$WORD /a", "env $WORD /a")] {
+        assert !desktop_refusal(edited).is_empty()
+        assert (try desktop_without(edited, WORD)).is_err()
+        assert is_desktop_touched(edited)
+    }
+    // Put back by hand, with the mark left over.
+    let back = on.replace("\nExec=$WORD /a", "\nExec=/a")
+    assert desktop_without(back, WORD)?.text == "[Desktop Entry]\nExec=/a\n"
+    assert desktop_with(back, WORD)?.text == on
+    assert desktop_refusal("[Desktop Entry]\nName=x\n").contains("keine Exec-Zeile")
+}
+
+test "desktop: without the mark, which KDE drops, the script is still taken out" {
+    for text in ["[Desktop Entry]\nExec=/a %U\n", "[Desktop Entry]\r\nExec = \"/o p/a\"", "[Desktop Entry]\nExec=/a\n[Desktop Action n]\nExec=/a --new\n"] {
+        let wrapped = desktop_with(text, WORD)?.text
+        let bare = ""
+        for line in wrapped.split("\n") {
+            if !line.starts_with("# modal-dashboard") { bare.push("$line\n") }
+        }
+        let kde = bare[..bare.len() - 1].clone()
+        assert !kde.contains("#") && kde.contains("$WORD ")
+        assert desktop_with(kde, WORD)?.text == kde
+        assert desktop_without(kde, WORD)?.text == text
+    }
+}
+
+test "desktop: the path of the script as a word of an Exec line" {
+    assert exec_word("/home/u/bin/x") is .Some(plain) && plain == "/home/u/bin/x"
+    assert exec_word("/home/user/a b/ü/x") is .Some(quoted) && quoted == "\"/home/user/a b/ü/x\""
+    for bad in ["/a\"b", "/a$$b", "/a`b", "/a\\b", "/a%b", "/a=b", "/a\nb"] { assert exec_word(bad).is_none() }
+}
+
+test "desktop: the script ends in the program, and no program gets the key as an argument" {
+    let text = desktop_wrapper_text("/home/u/key")
+    assert text.starts_with("#!/bin/sh\n") && is_our_script(text)
+    assert text.ends_with("\nexec \"$$@\"\n")
+    for line in text.lines() {
+        if line.contains("$$key") || line.contains("$${key") {
+            let t = line.trim()
+            assert t.starts_with("key=") || t.starts_with("[ -n \"$$key\" ]") || t.starts_with("if [ -z \"$$key\" ]") || t.starts_with("elif [ -z \"$$key\" ]") || t.starts_with("export VLLM_API_KEY=") || t.starts_with("*\"$$")
+        }
+    }
+}

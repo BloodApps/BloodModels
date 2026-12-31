@@ -1,0 +1,354 @@
+// Contract between the backend (backend*.blood) and the window (main/view).
+
+@derive(Copy)
+pub enum Status {
+    Unknown                      // no successful container list yet
+    NotDeployed                  // the app is not deployed on Modal: there is no server to wake
+    Off
+    Starting
+    Ready
+}
+
+@derive(Copy)
+pub enum Role {
+    User
+    Assistant
+    Failure
+    Notice                       // what the user did, e.g. cancelling
+}
+
+pub struct Line {
+    pub role: Role
+    pub text: str
+    pub reasoning: str = ""      // of an answer: shown apart, never sent back
+}
+
+pub struct Usage {
+    pub label: str               // app name or resource name, as Modal reports it
+    pub cost_usd: f64
+}
+
+// From `modal billing ...`. All amounts in USD.
+pub struct Billing {
+    pub loaded: bool             // false until the first successful summary
+    pub loading: bool            // a billing command is running
+    pub age_seconds: u64         // since the last successful summary
+    pub month_metered_usd: f64   // what was used this month, before credits
+    pub month_billed_usd: f64    // what will be charged
+    pub credits_used_usd: f64
+    pub credits_included_usd: f64  // configured, default 30
+    pub credits_left_usd: f64    // derived: included - used, never below 0
+    pub today_loaded: bool       // false until the first successful report for today
+    pub today_usd: f64
+    pub month_by_app: Vec<Usage>       // largest first
+    pub today_by_resource: Vec<Usage>  // largest first
+    pub error: str               // German sentence, empty if fine
+}
+
+@derive(Copy, Eq)
+pub enum ContainerState {
+    Ready                            // known of this container itself
+    Checking                         // a server has answered, but perhaps not this one
+    Starting
+    Waiting                          // listed without a start time: it does not run yet
+}
+
+// What the list may offer for one container.
+@derive(Copy, Eq)
+pub enum SingleStop {
+    Idle                             // «Stoppen» can be pressed
+    Queued                           // its own stop command waits for another one to end
+    Stopping                         // its own stop command is running or accepted
+    WithApp                          // the whole app is being stopped
+}
+
+// A container of a watched app that the last readable list showed, for the list in the window.
+pub struct RunningContainer {
+    pub id: str
+    pub model: str                   // name of the model, else of the app
+    pub gpu: str                     // empty if unknown
+    pub gpu_sure: bool               // false: taken from the entry, nobody knows what was deployed
+    pub rate_sure: bool              // also true for a rate the user has set
+    pub state: ContainerState
+    pub run_seconds: u64             // ends shortly after the last sighting, like the cost
+    pub usd_per_hour: Option<f64>    // `.None` if unknown
+    pub cost_usd: Option<f64>        // estimate so far; `.None` without a price or a start
+    pub stop: SingleStop = .Idle
+    pub stop_error: str = ""         // why stopping just this one did not work, may have several lines
+    pub new_since_stop: bool = false // showed up shortly after a stop by hand was accepted, not long ago
+}
+
+// Live figures of this app session. No request is ever made just for these.
+pub struct Metrics {
+    pub containers: u64              // containers of the app running now
+    pub uptime_seconds: u64          // of the oldest running container, 0 if none
+    pub requests: u64                // chat requests sent
+    pub failures: u64                // chat requests that failed
+    pub prompt_tokens: u64           // session totals
+    pub completion_tokens: u64
+    pub last_prompt_tokens: u64      // of the last reply
+    pub last_completion_tokens: u64
+    pub last_tokens_per_second: f64  // from llama.cpp `timings`, 0 if unknown
+    pub last_reply_seconds: f64      // wall time of the last request
+}
+
+// Where the key in use comes from, in this order of precedence.
+@derive(Copy)
+pub enum KeySource {
+    Loading                      // the keyring has not answered yet
+    Missing
+    Environment                  // VLLM_API_KEY, which always wins
+    Keyring
+    File                         // only if the keyring cannot be used
+    Memory                       // in use, but saving it has not worked (yet)
+}
+
+@derive(Copy, Eq)
+pub enum KeySlot {
+    Active                       // the key in use
+    Pending                      // a new key that is not in use yet
+    Previous { index: u64 }      // a key that was replaced; 0 is the last one
+}
+
+@derive(Copy)
+pub enum KeyWork {
+    Idle
+    Loading
+    Saving                       // also removing
+    Writing                      // `modal secret create` is running; CancelWrite ends it
+}
+
+// Whether the server takes the key in use. Only a chat answer can tell: /health needs no key.
+@derive(Copy)
+pub enum KeyMatch {
+    Unknown
+    Matches
+    Differs                      // the last answer was 401
+}
+
+// The API key as the window may show it. Clear text is only in `shown` and `copy`.
+pub struct KeyState {
+    pub source: KeySource
+    pub place: str               // the source in words, for a file with its path
+    pub masked: str              // the key in use as dots and its end, empty if none
+    pub pending_masked: str      // the new key, empty if none
+    pub previous_masked: Vec<str> // the keys that were replaced, the last one first
+    pub replaces_saved: bool     // the pending key would take the place of a different saved one
+    pub unreadable: bool         // like unconfirmed, but the new key cannot be read just now
+    pub unconfirmed: bool        // the last write ended openly: Modal may have the new key
+    pub overridden: bool         // VLLM_API_KEY hides a different saved or new key
+    pub work: KeyWork
+    pub work_seconds: u64
+    pub server: KeyMatch
+    pub restart_needed: bool     // a running container started before the last write: offer Stop
+    pub redeploy: bool           // the server refuses the key Modal has: Deploy is allowed
+    pub advice: str              // what to do now, empty if nothing
+    pub notice: str              // how the last key command went, may have several lines
+    pub error: str               // why it failed, may have several lines
+    pub shown: str               // the clear key while it is revealed (at most a minute), else empty
+    pub shown_slot: Option<KeySlot>  // which key `shown` is
+    pub copy: str                // the clear key for the clipboard; take it right after `Copy`
+    pub shell: str               // the key in use as a shell word, to be put in double quotes
+}
+
+pub enum KeyCommand {
+    Generate                     // a new random key becomes the pending one
+    Enter { text: str }          // so does this one, if it is usable
+    WriteToModal                 // REPLACES the server's key by the pending one, else the one in use
+    CancelWrite                  // ends a running write; whether Modal has the key is then open
+    KeepLocally                  // uses the pending key without writing it: the server has it already
+    Discard                      // drops the pending key
+    Restore { index: u64 }       // uses a previous key again, instead of the one in use, which
+                                 // becomes a previous one; not with a pending key
+    DropPrevious { index: u64 }  // removes one previous key for good
+    Forget                       // removes all saved keys here, not the one at Modal
+    Show { slot: KeySlot }
+    Hide
+    Copy { slot: KeySlot }
+    Reload                       // asks the keyring again, for example after unlocking it
+}
+
+// The model the window watches: "active" of models.json, or the first model of this app as long as
+// there is no list.
+pub struct ActiveModel {
+    pub id: str = DEFAULT_APP
+    pub name: str = DEFAULT_APP
+    pub app: str = DEFAULT_APP
+    pub url: str = ""                // empty until Modal has told it
+    pub gpu: str = "L40S"
+    pub context: u64 = DEFAULT_CONTEXT  // what a deploy would use: LLM_CONTEXT, else the entry's
+}
+
+// Whether the files of a model are in the volume, as far as names and sizes tell.
+@derive(Copy, Eq)
+pub enum FileState {
+    Unknown                      // not looked up yet, or the lookup failed
+    Missing
+    Partial                      // some files of a split model
+    OtherSize                    // all there, but not with the size Hugging Face names
+    Present
+}
+
+// Whether the files in the volume are those of the entry's commit, by what the download has noted
+// next to them.
+@derive(Copy, Eq)
+pub enum FileSource {
+    Unknown                      // not read yet, or nothing noted
+    Confirmed
+    Other                        // at least one is from another commit
+}
+
+// One model of the list, with everything known about its app. No request is made to its address
+// for this: "Ready" of a model that is not active comes from the log of its container.
+pub struct ModelRow {
+    pub entry: ModelEntry
+    pub listed: bool             // false: gone from models.json, but its app still runs. Only Stop
+    pub active: bool
+    pub status: Status
+    pub containers: u64
+    pub uptime_seconds: u64
+    pub run_seconds: u64
+    pub cost_usd: f64            // estimate for the containers seen by this window
+    pub usd_per_hour: Option<f64>  // on the entry's GPU; `.None` until Modal has told prices
+    pub running_gpu: str = ""    // of the running container: that of its deployment; empty if unknown
+    pub running_usd_per_hour: Option<f64> = .None
+    pub woken: bool = false      // a request may still bring up a container that no list shows yet
+    pub unsure: u64 = 0          // containers that are the server or a download, nobody knows. Offer Stop
+    pub guarding: bool = false   // stopped a moment ago: new containers are still stopped as well
+    pub starting: bool           // only the active model
+    pub stopping: bool
+    pub stop_seconds: u64        // from STOP_PATIENCE_S on, StopWaiting is possible
+    pub stop_detail: str
+    pub stop_error: str
+    pub deploying: bool
+    pub deploy_seconds: u64
+    pub deploy_line: str
+    pub deploy_error: str
+    pub notice: str              // how the last stop or deploy went
+    pub redeploy: bool           // the deployed app differs from the entry
+    pub deploy_unknown: bool = false  // deployed, but nobody knows with which settings
+    pub files: FileState
+    pub source: FileSource = .Unknown
+    pub file_bytes: u64          // size in the volume, else as known from Hugging Face, else 0
+    pub downloading: bool
+    pub download_cancelling: bool
+    pub download_seconds: u64
+    pub download_line: str
+    pub download_error: str      // of the last download, if it was this model's
+}
+
+// Prices of `modal billing rates`, in USD per hour.
+pub struct GpuPrice {
+    pub key: str                 // the end of Modal's name for it, such as "a10g"
+    pub usd: f64
+}
+
+pub struct GpuRates {
+    pub known: bool = false
+    pub gpus: Vec<GpuPrice> = []
+    pub memory_gib: f64 = 0.0
+    pub cpu_core: f64 = 0.0
+}
+
+@derive(Copy, Eq)
+pub enum HfTokenSource {
+    Missing
+    Environment                  // HF_TOKEN
+    Typed                        // typed in the window; only in memory, wins over HF_TOKEN
+}
+
+// The page for the models.
+pub struct ModelsState {
+    pub list: ModelList = ModelList { active: "", models: [] }  // as last read from models.json
+    pub list_error: str = ""     // why models.json cannot be read just now; `list` is older then
+    pub rows: Vec<ModelRow> = [] // in the order of the list, then what still runs without an entry
+    pub changes: u64 = 0         // counts the changes that were saved: close the form when it grows
+    pub error: str = ""          // why the last model command was refused; cleared by the next one
+    pub notice: str = ""         // what else the last model command means, may be empty
+    pub files_loading: bool = false
+    pub files_error: str = ""
+    pub rates: GpuRates = GpuRates {}
+    pub searching: bool = false  // a request to Hugging Face is under way
+    pub search_error: str = ""
+    pub hits: Vec<HfHit> = []    // of the last search
+    pub repo: Option<HfRepo> = .None  // the repo opened last, with its files
+    pub repo_path: str = ""      // the file named by a pasted address, may be empty
+    pub token: HfTokenSource = .Missing
+}
+
+pub enum ModelCommand {
+    Add { entry: ModelEntry }
+    // `id` is the present one, the entry may have another. `was`: the entry as the form was opened
+    // with; refused if the file has another one by now.
+    Edit { id: str, entry: ModelEntry, was: Option<ModelEntry> = .None }
+    Remove { id: str }           // only from the list; downloaded files always stay
+    SetActive { id: str }
+    Download { id: str }         // to the volume; one at a time
+    CancelDownload
+    CheckFiles                   // looks into the volume again
+    Deploy { id: str }           // also again; one at a time
+    CancelDeploy { app: str }
+    Start { id: str }            // makes the model active first
+    Stop { app: str }            // by app, as a row that is not listed has no usable id
+    StopWaiting { app: str }
+    Search { text: str }         // words, `owner/name` or an address on huggingface.co
+    OpenRepo { repo: str }       // lists the files of a search result
+    CloseSearch                  // drops results and a running request
+    SetToken { text: str }       // for Hugging Face; an empty text removes it
+}
+
+// Everything the window shows. Only the backend changes it.
+pub struct Session {
+    pub status: Status
+    pub chat: Vec<Line>          // oldest first
+    pub sending: bool            // a chat request is in flight
+    pub starting: bool           // "Starten" is waiting for /health
+    pub stopping: bool           // "Stoppen" is running
+    pub start_seconds: u64       // how long "Starten" has been waiting, 0 if it is not
+    pub start_detail: str        // what the last attempt of a waiting start met, may be empty
+    pub stop_seconds: u64        // how long "Stoppen" has been at it, 0 if it is not
+    pub stop_detail: str         // what a running stop is waiting for, empty if none runs
+    pub stop_error: str          // why the stop command fails, with its own words; may be empty
+    pub deploying: bool          // `modal deploy serve.py` is running
+    pub deploy_seconds: u64      // how long it has been running, 0 if it is not
+    pub deploy_line: str         // the last line it printed, may be empty
+    pub deploy_error: str        // why the last deploy failed or ended, possibly several lines
+    pub wake_error: str          // why the last start or message failed; stays until the next one
+    pub returned_draft: str      // a message refused before it was sent; the window takes it back
+    pub notice: str              // one German status sentence, may be empty
+    pub run_seconds: u64         // container running time seen by this app
+    pub cost_usd: f64            // estimate, each container with the price of its GPU
+    pub usd_per_hour: f64        // of the running container, else of the active model's GPU
+    pub rate_from_modal: bool    // usd_per_hour comes from `modal billing rates`
+    pub rate_from_env: bool      // usd_per_hour comes from DASHBOARD_USD_PER_HOUR
+    pub key: KeyState
+    pub billing: Billing
+    pub metrics: Metrics
+    pub woken: bool = false      // like those of `ModelRow`
+    pub unsure: u64 = 0
+    pub loading_gpu: str = ""    // of the running container, else of the deployment; empty if unknown
+    pub model: ActiveModel = ActiveModel {}
+    pub models: ModelsState = ModelsState {}
+    pub send_seconds: u64 = 0    // since the message in flight was sent
+    pub send_loading: bool = false  // it is tried again: the server loads the model (HTTP 503)
+    pub containers: Vec<RunningContainer> = []  // of all watched apps, the active one first
+    pub containers_stale: bool = false  // the last look for one of them failed: the list is older
+    pub containers_unsure: u64 = 0      // more that are the server or a download, not in `containers`
+}
+
+pub enum Command {
+    Start
+    Stop                         // also cancels a running deploy
+    Deploy                       // the active model, only while NotDeployed or with key.redeploy
+    Send { text: str }
+    ClearChat                    // empties the chat; ignored while a request is in flight
+    CancelChat                   // ends the request in flight and its retries; the partial answer stays
+    RefreshBilling               // poll billing now instead of waiting a minute
+    OpenUsage                    // open the Modal usage page in the browser
+    Key { ask: KeyCommand }      // all but Show, Hide, Copy, CancelWrite wait for key.work Idle
+    Model { ask: ModelCommand }  // a refusal shows in `models.error`
+    CancelDeploy                 // ends only the deploy
+    StopWaiting                  // gives up a stop that has run for STOP_PATIENCE_S, with a warning
+    StopContainer { id: str }    // only this container of `Session.containers`; the app stays
+    Tick                         // about every 200 ms; never blocks
+}

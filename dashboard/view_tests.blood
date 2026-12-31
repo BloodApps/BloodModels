@@ -1,0 +1,1661 @@
+namespace dashboard
+
+// The backend `step` runs real commands, so these tests never call it.
+fn blank() -> App { window_app(blank_session(), "", "") }
+
+fn blank_session() -> Session {
+    Session { status: .Off, chat: [], sending: false, starting: false, stopping: false, start_seconds: 0, start_detail: "", stop_seconds: 0, stop_detail: "", stop_error: "", deploying: false, deploy_seconds: 0, deploy_line: "", deploy_error: "", wake_error: "", returned_draft: "", notice: "", run_seconds: 0, cost_usd: 0.0, usd_per_hour: 2.0, rate_from_modal: false, rate_from_env: false, key: blank_key(), billing: Billing { loaded: false, loading: false, age_seconds: 0, month_metered_usd: 0.0, month_billed_usd: 0.0, credits_used_usd: 0.0, credits_included_usd: 30.0, credits_left_usd: 30.0, today_loaded: false, today_usd: 0.0, month_by_app: [], today_by_resource: [], error: "" }, metrics: Metrics { containers: 0, uptime_seconds: 0, requests: 0, failures: 0, prompt_tokens: 0, completion_tokens: 0, last_prompt_tokens: 0, last_completion_tokens: 0, last_tokens_per_second: 0.0, last_reply_seconds: 0.0 } }
+}
+
+fn blank_key() -> KeyState {
+    KeyState { source: .Environment, place: "Umgebungsvariable VLLM_API_KEY", masked: "••••••••cdef", pending_masked: "", previous_masked: [], replaces_saved: false, unreadable: false, unconfirmed: false, overridden: false, work: .Idle, work_seconds: 0, server: .Unknown, restart_needed: false, redeploy: false, advice: "", notice: "", error: "", shown: "", shown_slot: .None, copy: "", shell: "$$VLLM_API_KEY" }
+}
+
+// Stands in for `step`: a Send starts a request and records the line.
+fn accept(mut s: Session, move cmd: Command) {
+    match move cmd {
+        .Send { text } => {
+            s.chat.push(Line { role: .User, text: move text })
+            s.sending = true
+        }
+        .Start => s.starting = true
+        .Stop => s.stopping = true
+        .Deploy => s.deploying = true
+        .CancelDeploy => s.deploying = false
+        .StopWaiting => s.stopping = false
+        .RefreshBilling => s.billing.loading = true
+        .OpenUsage => s.notice = "Browser geöffnet."
+        .ClearChat => s.chat = []
+        .CancelChat => s.sending = false
+        .Key { ask } => stand_in_key(mut s, move ask)
+        .Model { ask } => stand_in_model(mut s, move ask)
+        .Tick => {}
+        .StopContainer { id } => {
+            for c in mut s.containers {
+                if c.id == id { c.stop = .Stopping }
+            }
+        }
+    }
+}
+
+// Records which key command came; only Show, Hide and Copy change the state.
+fn stand_in_key(mut s: Session, move ask: KeyCommand) {
+    match move ask {
+        .Generate => s.notice = "generate"
+        .Enter { text } => s.notice = "enter $text"
+        .WriteToModal => s.notice = "write"
+        .CancelWrite => s.notice = "cancel"
+        .KeepLocally => s.notice = "keep"
+        .Discard => s.notice = "discard"
+        .Forget => s.notice = "forget"
+        .Restore { index } => s.notice = "restore $index"
+        .DropPrevious { index } => s.notice = "drop $index"
+        .Reload => s.notice = "reload"
+        .Show { slot } => {
+            s.key.shown_slot = .Some(slot)
+            s.key.shown = "dummy-clear-key"
+        }
+        .Hide => {
+            s.key.shown_slot = .None
+            s.key.shown = ""
+        }
+        .Copy { slot } => s.key.copy = if slot is .Active { "dummy-active-key" } else { "dummy-pending-key" }
+    }
+}
+
+fn stand_in_model(mut s: Session, move ask: ModelCommand) {
+    match move ask {
+        .Stop { app } => s.notice = "stop $app"
+        .StopWaiting { app } => s.notice = "stop waiting $app"
+        .Start { id } => s.notice = "start $id"
+        .SetActive { id } => s.notice = "activate $id"
+        .Download { id } => s.notice = "download $id"
+        .CancelDownload => s.notice = "cancel download"
+        .Deploy { id } => s.notice = "deploy $id"
+        .CancelDeploy { app } => s.notice = "cancel deploy $app"
+        .CheckFiles => s.notice = "check files"
+        .Remove { id } => s.notice = "remove $id"
+        // Like the backend, a saved change counts.
+        .Add { entry } => {
+            s.notice = "add ${entry.id} ${entry.gpu}"
+            s.models.list.models.push(move entry)
+            s.models.changes += 1
+        }
+        .Edit { id, entry, .. } => {
+            s.notice = "edit $id ${entry.name} ${entry.gpu}"
+            s.models.changes += 1
+        }
+        .Search { text } => s.notice = "search $text"
+        .OpenRepo { repo } => s.notice = "open $repo"
+        .CloseSearch => s.notice = "close search"
+        // The token itself is not kept anywhere a test could show it.
+        .SetToken { text } => {
+            s.models.token = if text.is_empty() { .Missing } else { .Typed }
+            s.notice = "token"
+        }
+    }
+}
+
+fn refuse(mut _s: Session, move _cmd: Command) {}
+
+fn on(mut a: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    update(mut a, move msg, accept)
+    move cmds
+}
+
+fn shown(a: App, id: ui.Id) -> bool {
+    let w = ui.Scene.open<Msg>(2048, 900.0, 600.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+    w.rect_of(id).is_some()
+}
+
+fn side(key: str) -> ui.Id { ui.key("root").child("side").child(key) }
+fn main_id(key: str) -> ui.Id { ui.key("root").child("main").child(key) }
+fn talk(key: str) -> ui.Id { main_id("chat").child("talk").child(key) }
+
+// The conversation: its bubbles and lines lie below this.
+fn log() -> ui.Id { talk("history").child("view").child("window").child("log") }
+
+fn pages() -> Vec<Page> { [.Chat, .Models, .Status, .Usage, .Connections, .Settings] }
+
+fn page_body(p: Page) -> str {
+    match p {
+        .Chat => "chat"
+        .Models => "models"
+        .Status => "status"
+        .Usage => "usage"
+        .Connections => "connections"
+        .Settings => "settings"
+    }
+}
+
+fn nav_key(p: Page) -> str { "nav-${page_body(p)}" }
+
+test "status texts" {
+    let a = blank()
+    assert status_text(a.session) == "Aus"
+    a.session.starting = true
+    assert status_text(a.session) == "Startet"
+    a.session.status = .Starting
+    assert status_text(a.session) == "Startet"
+    a.session.status = .Ready
+    assert status_text(a.session) == "Bereit"
+    a.session.status = .Unknown
+    assert status_text(a.session) == "Unbekannt"
+}
+
+test "role names" {
+    assert role_name(.User) == "Du"
+    assert role_name(.Assistant) == "Modell"
+    assert role_name(.Failure) == "Fehler"
+}
+
+test "cost and duration formatting" {
+    assert duration_text(0) == "0 s"
+    assert duration_text(250) == "4 min 10 s"
+    assert duration_text(3725) == "1 h 2 min 5 s"
+    assert money_text(0.0) == "0.00"
+    assert money_text(0.0567) == "0.06"
+    assert money_text(12.5) == "12.50"
+    assert money_text(-1.0) == "0.00"
+    let a = blank()
+    assert rate_source(a.session) == "Standardtarif"
+    a.session.rate_from_modal = true
+    assert rate_source(a.session) == "Tarif von Modal"
+    a.session.rate_from_env = true
+    assert rate_source(a.session) == "Tarif aus DASHBOARD_USD_PER_HOUR"
+}
+
+test "the menu starts on the chat and reaches every page" {
+    let a = blank()
+    assert a.page is .Chat
+    a.draft = "Entwurf"
+    let w = ui.Scene.open<Msg>(2048, 900.0, 600.0)
+    let sh = ui.FakeShell {}
+    for p in pages() {
+        let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+        w.input_with(mut a, .Activate { id: side(nav_key(p)) }, draw, on)
+        assert a.page == p
+        let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+        assert w.rect_of(main_id(page_body(p))).is_some()
+        assert w.rect_of(talk("input")).is_some() == (p is .Chat)
+    }
+    assert a.draft == "Entwurf"
+}
+
+// Exactly the action of `want` is in the sidebar.
+fn only(a: App, want: str) -> bool {
+    let ok = true
+    for key in ["start", "stop", "deploy", "cancel"] {
+        if shown(a, side(key)) != (key == want) { ok = false }
+    }
+    ok
+}
+
+test "the sidebar offers one action for each state" {
+    let a = blank()
+    assert actions(a.session) == [Action.Start] && only(a, "start")
+    a.session.status = .Unknown
+    assert only(a, "start")
+    a.session.status = .NotDeployed
+    assert only(a, "deploy")
+    a.session.status = .Off
+    a.session.starting = true
+    assert only(a, "stop")
+    a.session.starting = false
+    a.session.sending = true
+    assert only(a, "stop")
+    a.session.sending = false
+    a.session.status = .Starting
+    assert only(a, "stop")
+    a.session.status = .Ready
+    assert only(a, "stop")
+    a.session.deploying = true
+    // What runs can be stopped during a deploy, and so can a start or message under way.
+    assert actions(a.session) == [Action.Stop, Action.Cancel]
+    a.session.status = .Off
+    assert only(a, "cancel")
+    a.session.starting = true
+    assert actions(a.session) == [Action.Stop, Action.Cancel]
+    a.session.starting = false
+    a.session.sending = true
+    assert actions(a.session) == [Action.Stop, Action.Cancel] && shown(a, side("stop")) && shown(a, side("cancel"))
+    a.session.stopping = true
+    assert actions(a.session) == [Action.Waiting, Action.Cancel] && only(a, "cancel")
+    assert shown(a, side("waiting"))
+}
+
+test "what may be running can be stopped, and started anew" {
+    let a = blank()
+    a.session.woken = true
+    assert actions(a.session) == [Action.Stop, Action.Start] && status_text(a.session) == "Wurde geweckt"
+    a.session.woken = false
+    a.session.unsure = 1
+    a.session.status = .Unknown
+    a.session.notice = NOTICE_UNSURE
+    assert actions(a.session) == [Action.Stop, Action.Start] && status_text(a.session) == "Unbekannt"
+    for p in pages() {
+        a.page = p
+        assert shown(a, main_id("notice")) && shown(a, side("stop"))
+    }
+}
+
+test "the sidebar button sends its command" {
+    let a = blank()
+    a.session.status = .NotDeployed
+    let w = ui.Scene.open<Msg>(2048, 900.0, 600.0)
+    let sh = ui.FakeShell {}
+    for key in ["deploy", "cancel"] {
+        let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+        w.input_with(mut a, .Activate { id: side(key) }, draw, on)
+        assert a.session.deploying == (key == "deploy") && !a.session.stopping
+    }
+}
+
+test "errors, progress and notices show on every page" {
+    let a = blank()
+    for p in pages() {
+        a.page = p
+        assert !shown(a, main_id("problem")) && !shown(a, main_id("progress")) && !shown(a, main_id("notice"))
+    }
+    a.session.wake_error = NOTICE_NO_KEY
+    a.session.starting = true
+    a.session.notice = "Ein Hinweis."
+    for p in pages() {
+        a.page = p
+        assert shown(a, main_id("problem")) && shown(a, main_id("progress")) && shown(a, main_id("notice"))
+    }
+}
+
+test "which error wins" {
+    let a = blank()
+    a.session.wake_error = "wake"
+    assert problem_text(a.session) == "wake"
+    a.session.status = .NotDeployed
+    assert problem_text(a.session) == not_deployed_text("qwen4-35b")
+    a.session.deploy_error = "deploy"
+    assert problem_text(a.session) == "deploy"
+    a.session.stopping = true
+    a.session.stop_error = "stop"
+    assert problem_text(a.session) == "stop"
+}
+
+test "while stopping, only a failing container list is worth a notice" {
+    let a = blank()
+    a.session.stopping = true
+    a.session.notice = NOTICE_STOPPING
+    assert notice_text(a.session) == ""
+    a.session.notice = NOTICE_LIST_FAILED
+    assert notice_text(a.session) == NOTICE_LIST_FAILED
+    a.session.stopping = false
+    a.session.notice = NOTICE_STOPPED
+    assert notice_text(a.session) == NOTICE_STOPPED
+    a.session.status = .NotDeployed
+    a.session.notice = not_deployed_text("qwen4-35b")
+    assert notice_text(a.session) == ""
+}
+
+test "start, stop and deploy progress" {
+    let a = blank()
+    assert progress_text(a.session) == ""
+    a.session.starting = true
+    a.session.start_seconds = 70
+    a.session.start_detail = "Letzte Antwort: noch nicht bereit (HTTP 503)."
+    assert progress_text(a.session).contains("1 min 10 s") && progress_text(a.session).contains("503")
+    a.session.stopping = true
+    a.session.stop_seconds = 75
+    a.session.stop_detail = DETAIL_ENDING
+    assert progress_text(a.session) == "Stoppt seit 1 min 15 s. $DETAIL_ENDING"
+    a.session.stopping = false
+    a.session.deploying = true
+    a.session.deploy_seconds = 5
+    a.session.deploy_line = "Building image"
+    assert progress_text(a.session) == "Wird bereitgestellt … seit 5 s. Building image"
+}
+
+test "update drops commands that make no sense" {
+    let a = blank()
+    a.session.status = .Ready
+    update(mut a, .Start, accept)
+    update(mut a, .Deploy, accept)
+    assert !a.session.starting && !a.session.deploying
+    a.session.stopping = true
+    update(mut a, .Stop, refuse)
+    a.session.stopping = false
+    update(mut a, .Stop, accept)
+    assert a.session.stopping
+}
+
+test "draft is cleared on send and kept when nothing was sent" {
+    let a = blank()
+    a.draft = "   "
+    update(mut a, .Send, accept)
+    assert a.draft == "   " && a.session.chat.is_empty()
+    a.draft = "Grüezi"
+    update(mut a, .Send, refuse)
+    assert a.draft == "Grüezi"
+    update(mut a, .Send, accept)
+    assert a.draft == "" && a.session.chat.len() == 1
+    a.draft = "noch eine"
+    update(mut a, .Send, accept)
+    assert a.draft == "noch eine" && a.session.chat.len() == 1
+}
+
+test "click, typing and Enter drive the window" {
+    let a = blank()
+    let w = ui.Scene.open<Msg>(2048, 900.0, 600.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+    w.input_with(mut a, .Activate { id: side("start") }, draw, on)
+    assert a.session.starting
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+    w.input_with(mut a, .Focus { id: talk("input").child("draft") }, draw, on)
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+    w.input_with(mut a, .Commit { text: "Grüsse" }, draw, on)
+    assert a.draft == "Grüsse"
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+    w.input_with(mut a, .Key { key: ui.KeyIn.Enter }, draw, on)
+    assert a.draft == "" && a.session.chat.len() == 1
+}
+
+test "Tab reaches the buttons with visible focus" {
+    let a = blank()
+    let w = ui.Scene.open<Msg>(2048, 900.0, 600.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+    w.input_with(mut a, .Key { key: ui.KeyIn.Tab }, draw, on)
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+    assert w.focus_visible()
+    assert w.focused() == side("start")
+}
+
+priv fn rect(w: ui.Scene<Msg>, id: ui.Id) -> ui.Rect { w.rect_of(id) ?? ui.Rect.new(-1.0, -1.0, -1.0, -1.0) }
+
+test "waiting hint and newest line at the bottom, and Neuer Chat" {
+    let a = blank()
+    assert shown(a, log().child("empty"))
+    assert !shown(a, log().child("waiting"))
+    assert !shown(a, main_id("head").child("new"))
+    a.session.sending = true
+    a.session.chat.push(Line { role: .User, text: "alt" })
+    a.session.chat.push(Line { role: .Assistant, text: "neu" })
+    assert shown(a, log().child("waiting"))
+    assert !shown(a, main_id("head").child("new"))
+    update(mut a, .NewChat, accept)
+    assert a.session.chat.len() == 2
+    a.session.sending = false
+    let w = ui.Scene.open<Msg>(2048, 900.0, 600.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+    let older = rect(w, log().index(0))
+    let newer = rect(w, log().index(1))
+    assert older.y > 0.0 && newer.y >= older.y + older.h
+    w.input_with(mut a, .Activate { id: main_id("head").child("new") }, draw, on)
+    assert a.session.chat.is_empty()
+}
+
+test "the user's bubbles stand on the right, the model's on the left, also in a small window" {
+    let a = blank()
+    let long = ""
+    for _ in 0..40 { long.push("ein langer Satz ") }
+    a.session.chat = [
+        Line { role: .User, text: "kurz" },
+        Line { role: .Assistant, text: long.clone(), reasoning: "hm" },
+        Line { role: .User, text: move long },
+        Line { role: .Failure, text: "kaputt" },
+        Line { role: .Notice, text: "abgebrochen" },
+    ]
+    for size in [(900.0f32, 600.0f32), (1300.0, 780.0)] {
+        let w = ui.Scene.open<Msg>(2048, size.0, size.1)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+        let all = rect(w, log())
+        for i in [0u64, 2] {
+            let b = rect(w, log().index(i).child("bubble"))
+            assert b.x > all.x + 40.0 && b.x + b.w >= all.x + all.w - 1.0
+        }
+        let model = rect(w, log().index(1).child("bubble"))
+        assert model.x <= all.x + 1.0 && model.x + model.w < all.x + all.w - 40.0
+        assert rect(w, log().index(0).child("bubble")).w < 200.0
+        // Errors and notices are plain lines: no bubble, no «Fehler» above them.
+        assert w.rect_of(log().index(3).child("error")).is_some()
+        assert w.rect_of(log().index(3).child("bubble")).is_none()
+        assert w.rect_of(log().index(4).child("notice")).is_some()
+        assert w.rect_of(log().index(4).child("bubble")).is_none()
+    }
+}
+
+test "an error that the conversation says is not shown twice on the chat page" {
+    let a = blank()
+    a.session.wake_error = "kaputt"
+    assert shown(a, main_id("problem"))
+    a.session.chat = [Line { role: .Failure, text: "kaputt" }]
+    assert !shown(a, main_id("problem"))
+    a.page = .Status
+    assert shown(a, main_id("problem"))
+}
+
+test "where the wheel leaves the conversation" {
+    assert scrolled_to(.None, 10.0, 100.0, 500.0) is .None
+    assert scrolled_to(.None, -10.0, 100.0, 500.0) == .Some(390.0)
+    assert scrolled_to(.Some(390.0), 20.0, 100.0, 500.0) is .None
+    assert scrolled_to(.Some(5.0), -20.0, 100.0, 500.0) == .Some(0.0)
+    assert scrolled_to(.None, -10.0, 100.0, 80.0) is .None
+    assert scrolled_to(.None, -10.0, 0.0, 500.0) is .None
+}
+
+// How far the bottom of line `i` lies below `end`.
+priv fn below(w: ui.Scene<Msg>, i: u64, end: f32) -> f32 {
+    let last = rect(w, log().index(i))
+    last.y + last.h - end
+}
+
+// A frame as the window draws it: what came out is measured, and drawn again if that changes it.
+priv fn frame(mut a: App, mut w: ui.Scene<Msg>) {
+    let sh = ui.FakeShell {}
+    w.invalidate()
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+    if measure_chat(mut a, w) {
+        w.invalidate()
+        let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+    }
+}
+
+// Turns the wheel over the middle of the conversation, without the pointer ever having moved.
+priv fn wheel(mut a: App, mut w: ui.Scene<Msg>, dy: f32) {
+    let seen = rect(w, talk("history").child("view"))
+    w.input_with(mut a, .Wheel { x: seen.x + seen.w / 2.0, y: seen.y + seen.h / 2.0, dy }, draw, on)
+    frame(mut a, mut w)
+}
+
+priv fn long_chat(n: u64) -> App {
+    let a = blank()
+    for i in 0..n {
+        a.session.chat.push(Line { role: if i % 2 == 0 { .User } else { .Assistant }, text: "Zeile $i ein paar Worte dazu, damit es bei schmalem Fenster umbricht und bei breitem nicht, also noch etwas mehr Text als sonst" })
+    }
+    a
+}
+
+test "a wider window keeps the conversation in sight of a user who had scrolled up" {
+    let a = long_chat(60)
+    let w = ui.Scene.open<Msg>(4096, 900.0, 600.0)
+    frame(mut a, mut w)
+    wheel(mut a, mut w, -60.0)
+    assert a.chat_top is .Some(_)
+    w.input_with(mut a, .Resize { width: 1900.0, height: 1000.0 }, draw, on)
+    frame(mut a, mut w)
+    let seen = rect(w, talk("history").child("view"))
+    let all = rect(w, log())
+    assert all.y <= seen.y + 1.0 && all.y + all.h >= seen.y + seen.h - 1.0
+}
+
+test "a long message taken back while scrolled up leaves the conversation in sight" {
+    let a = long_chat(3)
+    let text = ""
+    for i in 0..600 { text.push("Wort $i ") }
+    a.session.sending = true
+    a.session.chat.push(Line { role: .User, text })
+    let w = ui.Scene.open<Msg>(4096, 900.0, 600.0)
+    frame(mut a, mut w)
+    wheel(mut a, mut w, -30.0)
+    assert a.chat_top is .Some(_)
+    if (try a.session.chat.pop()).ok() is .None { assert false }
+    a.session.sending = false
+    frame(mut a, mut w)
+    let seen = rect(w, talk("history").child("view"))
+    assert a.chat_top is .None && rect(w, log()).y + rect(w, log()).h > seen.y
+}
+
+test "the oldest line stays reachable when a progress box takes room away" {
+    let a = long_chat(40)
+    let w = ui.Scene.open<Msg>(4096, 900.0, 600.0)
+    frame(mut a, mut w)
+    wheel(mut a, mut w, -1000000.0)
+    let before = rect(w, talk("history").child("view")).h
+    a.session.stopping = true
+    a.session.stop_detail = "Der Stopp-Befehl wird gesendet."
+    frame(mut a, mut w)
+    wheel(mut a, mut w, -1000000.0)
+    let seen = rect(w, talk("history").child("view"))
+    assert seen.h < before && (rect(w, log()).y - seen.y).abs() < 1.0
+}
+
+test "the window's loop learns the sizes of the frame it drew" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<ui.app.Main, Msg>(.Scale1x)
+        defer r.close()
+        let a = window_app(blank_session(), "", "")
+        let turns: u64 = 0
+        while r.next(
+            mut a,
+            { _s, mut sh => { sh.window(ui.app.MAIN, "Modal", 900.0, 600.0) } },
+            { _w, s, mut v => { draw(s, mut v) } },
+            { mut _s, move _m, mut _cmds => {} },
+        ) {
+            measure_window(mut a, mut r)
+            turns += 1
+            if r.has_open_error(ui.app.MAIN) { r.request_quit() }
+            r.invalidate(ui.app.MAIN)
+            if turns >= 3 { r.request_quit() }
+        }
+        assert a.chat_view_h > 0.0 && a.chat_log_h > 0.0
+    }
+}
+
+test "the conversation follows a growing answer, unless the user scrolled up" {
+    let a = blank()
+    for i in 0..30 { a.session.chat.push(Line { role: .User, text: "Zeile $i" }) }
+    let w = ui.Scene.open<Msg>(2048, 900.0, 600.0)
+    let sh = ui.FakeShell {}
+    let view = talk("history").child("view")
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+    let _ = measure_chat(mut a, w)
+    let seen = rect(w, view)
+    assert seen.h > 80.0 && rect(w, log()).h > seen.h
+    let end = seen.y + seen.h
+    assert below(w, 29, end).abs() < 1.0
+    assert inside(w, talk("input").child("send"), 900.0, 600.0)
+    a.session.chat.push(Line { role: .Assistant, text: "eins\nzwei\ndrei\nvier" })
+    w.invalidate()
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+    assert below(w, 30, end).abs() < 1.0
+    let _ = measure_chat(mut a, w)
+    // The wheel turns up over the conversation.
+    let x = seen.x + seen.w / 2.0
+    let y = seen.y + seen.h / 2.0
+    w.input_with(mut a, .Wheel { x, y, dy: -200.0 }, draw, on)
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+    assert a.chat_top is .Some(_)
+    assert shown(a, main_id("head").child("latest"))
+    let still = rect(w, log().index(20)).y
+    assert (below(w, 30, end) - 200.0).abs() < 1.0
+    // More text arrives: what is on screen stays.
+    a.session.chat.push(Line { role: .Assistant, text: "noch\nmehr" })
+    frame(mut a, mut w)
+    assert (rect(w, log().index(20)).y - still).abs() < 1.0
+    w.input_with(mut a, .Wheel { x, y, dy: 100000.0 }, draw, on)
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+    assert a.chat_top is .None && below(w, 31, end).abs() < 1.0
+    w.input_with(mut a, .Wheel { x, y, dy: -100000.0 }, draw, on)
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+    assert (rect(w, log().index(0)).y - seen.y).abs() < 1.0
+    w.input_with(mut a, .Activate { id: main_id("head").child("latest") }, draw, on)
+    assert a.chat_top is .None
+}
+
+fn inside(w: ui.Scene<Msg>, id: ui.Id, width: f32, height: f32) -> bool {
+    if w.rect_of(id) is .Some(r) { r.x + r.w <= width + 0.5 && r.y + r.h <= height + 0.5 && r.h > 0.0 } else { false }
+}
+
+test "at the minimum size nothing is pushed out, even with long errors and replies" {
+    for case in 0u64..15 {
+        let containers = [0u64, 1, 2, 3, 12][case % 5]
+        let height: f32 = if case < 5 { 600.0 } else if case < 10 { 700.0 } else { 760.0 }
+        let a = blank()
+        let long = ""
+        for _ in 0..200 { long.push("ein langer Satz mit Umlauten äöü ") }
+        a.session.chat.push(Line { role: .Assistant, text: long.clone() })
+        a.session.deploy_error = move long
+        a.session.notice = "Ein Hinweis."
+        a.session.starting = true
+        for i in 0..containers { a.session.containers.push(running("ta-$i", i == 0, .Some(4.5))) }
+        if containers > 0 {
+            a.session.containers_stale = true
+            a.session.containers_unsure = 2
+        }
+        let w = ui.Scene.open<Msg>(2048, 900.0, height)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+        assert inside(w, talk("input").child("send"), 900.0, height)
+        assert inside(w, side("hint"), SIDEBAR_W, height)
+        assert inside(w, side("nav-settings"), SIDEBAR_W, height)
+        let history = rect(w, talk("history")).h
+        assert history > 80.0
+        assert w.rect_of(main_id("chat").child("live")).is_none()
+        assert w.rect_of(main_id("containers")).is_some() == (containers > 0)
+    }
+}
+
+test "a wide window shows the live figures beside the chat" {
+    let a = blank()
+    let w = ui.Scene.open<Msg>(2048, 1300.0, 780.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+    assert inside(w, main_id("chat").child("live"), 1300.0, 780.0)
+}
+
+test "usage page buttons send their commands" {
+    let a = blank()
+    a.page = .Usage
+    let head = main_id("head")
+    let w = ui.Scene.open<Msg>(2048, 900.0, 600.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+    w.input_with(mut a, .Activate { id: head.child("open") }, draw, on)
+    assert a.session.notice == "Browser geöffnet."
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+    w.input_with(mut a, .Activate { id: head.child("refresh") }, draw, on)
+    assert a.session.billing.loading
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+    assert w.rect_of(head.child("refresh")).is_none()
+}
+
+fn value(facts: Vec<Fact>, i: u64) -> str {
+    if facts.get_view(i) is .Some(f) { "${f.label}: ${f.value}" } else { "" }
+}
+
+test "billing states and figures" {
+    let a = blank()
+    assert credits_used_text(a.session.billing) == "– von 30.00 USD Gratisguthaben verbraucht"
+    assert billing_state_text(a.session.billing) == "Noch keine Daten von Modal."
+    assert value(spend_facts(a.session.billing), 0) == "Heute: –"
+    a.session.billing.loading = true
+    assert billing_state_text(a.session.billing) == "Wird geladen …"
+    a.session.billing.loaded = true
+    assert billing_state_text(a.session.billing) == "Stand vor 0 s, wird aktualisiert …"
+    a.session.billing.loading = false
+    a.session.billing.age_seconds = 40
+    a.session.billing.credits_used_usd = 7.31
+    a.session.billing.today_usd = 0.84
+    a.session.billing.today_by_resource.push(Usage { label: "GPU", cost_usd: 0.84 })
+    // A summary alone says nothing about today.
+    assert value(spend_facts(a.session.billing), 0) == "Heute: –"
+    assert value(today_resource_facts(a.session.billing), 0) == "–: "
+    a.session.billing.today_loaded = true
+    assert value(today_resource_facts(a.session.billing), 0) == "GPU: 0.84 USD"
+    assert value(spend_facts(a.session.billing), 0) == "Heute: 0.84 USD"
+    assert billing_state_text(a.session.billing) == "Stand vor 40 s"
+    assert credits_used_text(a.session.billing) == "7.31 von 30.00 USD Gratisguthaben verbraucht"
+}
+
+test "live figures, unknown values as a dash" {
+    let a = blank()
+    for i in 2..6 { assert value(request_facts(a.session.metrics), i).ends_with(": –") }
+    a.session.metrics = Metrics { containers: 1, uptime_seconds: 70, requests: 3, failures: 1, prompt_tokens: 412, completion_tokens: 980, last_prompt_tokens: 210, last_completion_tokens: 402, last_tokens_per_second: 34.2, last_reply_seconds: 12.4 }
+    assert value(server_facts(a.session), 2).ends_with("1 min 10 s")
+    let full = request_facts(a.session.metrics)
+    assert value(full, 2).ends_with("412 / 980")
+    assert value(full, 3).ends_with("210 / 402")
+    assert value(full, 4).ends_with("34.20")
+    assert value(full, 5).ends_with("12.40 s")
+}
+
+test "a revealed key appears in no setting or note, and is hidden with its page" {
+    let secret = "sk-test-not-a-real-key"
+    let a = window_app(blank_session(), " /srv/modal ", "70000")
+    assert !a.context_bad && a.project_dir == "/srv/modal"
+    a.session.key.shown = secret.clone()
+    a.session.key.shown_slot = .Some(.Active)
+    let texts: Vec<str> = []
+    for item in settings(a) {
+        texts.push(item.value.clone())
+        texts.push(item.note.clone())
+    }
+    for tool in [ConnectTool.OpenCode, ConnectTool.ClaudeCode, ConnectTool.OpenAi] {
+        texts.push(tool_note(tool, a.session.model.id))
+    }
+    for t in texts { assert !t.contains(secret) }
+    update(mut a, .Show { page: .Chat }, accept)
+    assert a.session.key.shown_slot.is_none()
+    assert window_app(blank_session(), "", "nonsense").context_bad
+}
+
+test "a message refused later comes back in front of newer typing" {
+    let a = blank()
+    a.session.returned_draft = "Hallo"
+    update(mut a, .Tick, refuse)
+    assert a.draft == "Hallo"
+    assert a.session.returned_draft == ""
+    a.session.returned_draft = "eins"
+    a.draft = "zwei"
+    update(mut a, .Tick, refuse)
+    assert a.draft == "eins zwei"
+}
+
+
+// The settings page with a saved key, and with a new one pending if asked for.
+fn keyed(pending: bool) -> App {
+    let a = blank()
+    a.page = .Settings
+    a.session.key.source = .Keyring
+    a.session.key.place = "Schlüsselbund des Systems"
+    if pending { a.session.key.pending_masked = "••••••••wxyz" }
+    a
+}
+
+fn card_id(key: str) -> ui.Id { main_id("settings").child("key").child(key) }
+fn answer(key: str) -> ui.Id { card_id("confirm").child("answer").child(key) }
+
+fn tall(a: App, id: ui.Id) -> bool {
+    let w = ui.Scene.open<Msg>(2048, 900.0, 1600.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+    w.rect_of(id).is_some()
+}
+
+// Clicks the button `id`; false if it is not there.
+fn press(mut a: App, id: ui.Id) -> bool {
+    let w = ui.Scene.open<Msg>(2048, 900.0, 1600.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+    if w.rect_of(id).is_none() { return false }
+    w.input_with(mut a, .Activate { id }, draw, on)
+    true
+}
+
+test "each key button sends its command" {
+    let a = keyed(false)
+    assert press(mut a, card_id("more").child("generate")) && a.session.notice == "generate"
+    assert press(mut a, card_id("more").child("reload")) && a.session.notice == "reload"
+    let b = keyed(true)
+    assert press(mut b, card_id("actions").child("keep")) && b.session.notice == "keep"
+    b.session.notice = ""
+    assert press(mut b, card_id("actions").child("discard")) && b.session.notice == ""
+    assert press(mut b, answer("yes")) && b.session.notice == "discard"
+    assert b.asked.is_none()
+}
+
+test "an entered key is sent and the draft cleared, by button and by Enter" {
+    let a = keyed(false)
+    a.key_draft = "  "
+    assert press(mut a, card_id("entry").child("enter")) && a.session.notice == ""
+    a.key_draft = "dummy-typed-key"
+    assert press(mut a, card_id("entry").child("enter"))
+    assert a.session.notice == "enter dummy-typed-key" && a.key_draft == ""
+    let w = ui.Scene.open<Msg>(2048, 900.0, 1600.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+    w.input_with(mut a, .Focus { id: card_id("entry").child("draft") }, draw, on)
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+    w.input_with(mut a, .Commit { text: "dummy-second" }, draw, on)
+    assert a.key_draft == "dummy-second"
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+    w.input_with(mut a, .Key { key: ui.KeyIn.Enter }, draw, on)
+    assert a.session.notice == "enter dummy-second" && a.key_draft == ""
+    a.key_draft = "dummy-left-behind"
+    update(mut a, .Show { page: .Chat }, accept)
+    assert a.key_draft == ""
+}
+
+test "writing, forgetting and discarding an unconfirmed key ask first" {
+    let a = keyed(true)
+    a.session.key.unconfirmed = true
+    for (button, risk, command) in [("write", Risk.Write, "write"), ("discard", Risk.Discard, "discard")] {
+        a.session.notice = ""
+        assert press(mut a, card_id("actions").child(button))
+        assert a.session.notice == "" && a.asked is .Some(q) && q.risk == risk
+        assert !tall(a, card_id("actions")) && !tall(a, card_id("more"))
+        assert press(mut a, answer("back"))
+        assert a.asked.is_none() && a.session.notice == ""
+        assert press(mut a, card_id("actions").child(button))
+        assert press(mut a, answer("yes"))
+        assert a.session.notice == command && a.asked.is_none()
+    }
+    let b = keyed(false)
+    assert press(mut b, card_id("more").child("forget")) && b.session.notice == ""
+    assert press(mut b, answer("yes")) && b.session.notice == "forget"
+}
+
+test "a confirmation is dropped with the page or when the key changed meanwhile" {
+    let a = keyed(true)
+    update(mut a, .KeyWrite, accept)
+    update(mut a, .Show { page: .Chat }, accept)
+    assert a.asked.is_none()
+    update(mut a, .KeyConfirm, accept)
+    assert a.session.notice == ""
+    a.page = .Settings
+    update(mut a, .KeyWrite, accept)
+    a.session.key.pending_masked = "••••••••other"
+    update(mut a, .KeyConfirm, accept)
+    assert a.session.notice == "" && a.asked.is_none() && a.key_stale
+    assert tall(a, card_id("stale"))
+    update(mut a, .KeyForget, accept)
+    assert !a.key_stale
+    a.session.key.work = .Saving
+    update(mut a, .Tick, refuse)
+    assert a.asked.is_none() && a.key_stale
+}
+
+// Every message that changes the key.
+fn changing(i: u64) -> Msg {
+    match i {
+        0 => .KeyGenerate
+        1 => .KeyEnter
+        2 => .KeyWrite
+        3 => .KeyForget
+        4 => .KeyDiscard
+        5 => .KeyKeepLocally
+        _ => .KeyReload
+    }
+}
+
+test "while the key is busy its buttons are gone and do nothing" {
+    let a = keyed(true)
+    a.key_draft = "dummy-kept"
+    for work in [KeyWork.Loading, KeyWork.Saving, KeyWork.Writing] {
+        a.session.key.work = work
+        for key in ["actions", "entry", "more"] { assert !tall(a, card_id(key)) }
+        assert !tall(a, card_id("active").child("show")) && !tall(a, card_id("active").child("copy"))
+        assert tall(a, card_id("work"))
+        assert tall(a, card_id("work").child("cancel")) == (work is .Writing)
+        for i in 0..7 { update(mut a, changing(i), accept) }
+        assert a.session.notice == "" && a.asked.is_none() && a.key_draft == "dummy-kept"
+    }
+    assert press(mut a, card_id("work").child("cancel")) && a.session.notice == "cancel"
+}
+
+test "an unconfirmed key is not replaced by a new one" {
+    let a = keyed(true)
+    a.session.key.unconfirmed = true
+    assert !tall(a, card_id("entry")) && !tall(a, card_id("more").child("generate"))
+}
+
+test "the clear key is on the page only while shown, and hidden with the page" {
+    let a = keyed(true)
+    assert !tall(a, card_id("clear")) && !tall(a, card_id("clear-pending"))
+    assert press(mut a, card_id("active").child("show"))
+    assert tall(a, card_id("clear")) && !tall(a, card_id("clear-pending"))
+    assert press(mut a, card_id("active").child("hide"))
+    assert !tall(a, card_id("clear"))
+    assert press(mut a, card_id("pending").child("show"))
+    assert !tall(a, card_id("clear")) && tall(a, card_id("clear-pending"))
+    update(mut a, .Show { page: .Status }, accept)
+    assert a.session.key.shown == "" && a.session.key.shown_slot.is_none()
+}
+
+test "a copied key moves to the clipboard buffer at once" {
+    let a = keyed(true)
+    assert press(mut a, card_id("active").child("copy"))
+    assert a.clipboard == "dummy-active-key" && a.session.key.copy == ""
+    assert tall(a, card_id("active").child("result"))
+    assert press(mut a, card_id("pending").child("copy"))
+    assert a.clipboard == "dummy-pending-key" && a.session.key.copy == ""
+}
+
+test "restart and redeploy are offered on the key card" {
+    let a = keyed(false)
+    assert !tall(a, card_id("restart")) && !tall(a, card_id("redeploy"))
+    a.session.key.restart_needed = true
+    assert press(mut a, card_id("restart").child("stop")) && a.session.stopping
+    let b = keyed(false)
+    b.session.key.redeploy = true
+    assert press(mut b, card_id("redeploy").child("deploy")) && b.session.deploying
+}
+
+test "a missing or wrong key is pointed out on every other page" {
+    let a = blank()
+    assert !shown(a, main_id("keyhint"))
+    a.session.key.server = .Differs
+    for p in pages() {
+        a.page = p
+        assert shown(a, main_id("keyhint")) == !(p is .Settings)
+    }
+    a.page = .Chat
+    a.session.key.server = .Unknown
+    a.session.key.source = .Missing
+    assert press(mut a, main_id("keyhint").child("open-settings"))
+    assert a.page is .Settings
+}
+
+test "without a key there is nothing to show, write or remove" {
+    let a = keyed(false)
+    a.session.key.source = .Missing
+    a.session.key.masked = ""
+    assert !tall(a, card_id("active")) && !tall(a, card_id("actions")) && !tall(a, card_id("more").child("forget"))
+    assert tall(a, card_id("more").child("generate")) && tall(a, card_id("entry"))
+}
+
+test "a running container can always be stopped, also without a deployment or during a deploy" {
+    let a = blank()
+    a.session.status = .NotDeployed
+    a.session.metrics.containers = 1
+    assert actions(a.session) == [Action.Stop, Action.Deploy]
+    assert shown(a, side("stop")) && shown(a, side("deploy"))
+    a.session.deploying = true
+    assert actions(a.session) == [Action.Stop, Action.Cancel]
+    assert press(mut a, side("cancel"))
+    assert !a.session.deploying && !a.session.stopping
+}
+
+test "a stop without an end can be given up after two minutes" {
+    let a = blank()
+    a.session.stopping = true
+    a.session.stop_seconds = STOP_PATIENCE_S - 1
+    assert !shown(a, side("stop-waiting"))
+    update(mut a, .StopWaiting, refuse)
+    a.session.stop_seconds = STOP_PATIENCE_S
+    assert press(mut a, side("stop-waiting")) && !a.session.stopping
+    a.session.stop_error = "$STOP_ABANDONED\n$STILL_COSTS"
+    a.session.status = .Unknown
+    assert actions(a.session) == [Action.Stop, Action.Start]
+}
+
+test "taking a key over asks first if a different one is saved" {
+    let a = keyed(true)
+    a.session.key.replaces_saved = true
+    assert press(mut a, card_id("actions").child("keep"))
+    assert a.session.notice == "" && a.asked is .Some(q) && q.risk == Risk.Keep
+    assert press(mut a, answer("yes")) && a.session.notice == "keep"
+}
+
+test "each previous key can be used again or removed, but not used over a pending one" {
+    let a = keyed(false)
+    assert !tall(a, card_id("previous-0"))
+    a.session.key.previous_masked = ["••••••••pre0", "••••••••pre1"]
+    assert press(mut a, card_id("restore-1").child("swap")) && a.session.notice == "restore 1"
+    a.session.notice = ""
+    assert press(mut a, card_id("restore-0").child("drop")) && a.session.notice == ""
+    assert press(mut a, answer("yes")) && a.session.notice == "drop 0"
+    let b = keyed(true)
+    b.session.key.previous_masked = ["••••••••pre0"]
+    assert tall(b, card_id("previous-0")) && !tall(b, card_id("restore-0").child("swap"))
+}
+
+test "an unreadable pending key is not replaced, but can be given up" {
+    let a = keyed(false)
+    a.session.key.source = .Missing
+    a.session.key.unreadable = true
+    assert !tall(a, card_id("entry")) && !tall(a, card_id("more").child("generate"))
+    assert tall(a, card_id("more").child("reload")) && tall(a, card_id("more").child("forget"))
+}
+
+test "the end of a long error shows without scrolling" {
+    assert problem_parts("a\nb") == ("a\nb", "")
+    assert problem_parts("Kopf\n1\n2\n3\n4\n5\n6") == ("Kopf\n4\n5\n6", "1\n2\n3")
+    // Even lines of full length, cut at 300 characters by the backend.
+    let a = blank()
+    a.session.deploy_error = "Das Bereitstellen ist fehlgeschlagen:"
+    for _ in 0..8 {
+        a.session.deploy_error.push("\n")
+        for _ in 0..30 { a.session.deploy_error.push("neun Buch ") }
+    }
+    let w = ui.Scene.open<Msg>(2048, 900.0, 600.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+    let (top, h): (f32, f32) = if w.rect_of(main_id("problem")) is .Some(r) { (r.y, r.h) } else { (0.0, 0.0) }
+    let end: f32 = if w.rect_of(main_id("problem").child("text")) is .Some(r) { r.y + r.h } else { 9999.0 }
+    assert h > 0.0 && end <= top + h
+}
+
+test "an unusable context size is pointed out" {
+    let a = window_app(blank_session(), "", "64k")
+    let found = false
+    for item in settings(a) {
+        if item.variable == "LLM_CONTEXT" { found = item.value.contains("keine positive ganze Zahl") }
+    }
+    assert found
+}
+
+// Where the button is, from top to bottom; nothing if it is not there.
+fn spot(a: App, key: str) -> (f32, f32) {
+    let w = ui.Scene.open<Msg>(2048, 900.0, 600.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+    if w.rect_of(side(key)) is .Some(r) { (r.y, r.y + r.h) } else { (-1.0, -1.0) }
+}
+
+test "Stoppen has a place of its own in every state" {
+    let states: Vec<App> = []
+    for status in [Status.Unknown, Status.NotDeployed, Status.Off, Status.Starting, Status.Ready] {
+        for bits in 0u64..32 {
+            let a = blank()
+            a.session.status = status
+            a.session.starting = bits & 1 != 0
+            a.session.stopping = bits & 2 != 0
+            a.session.deploying = bits & 4 != 0
+            a.session.metrics.containers = (bits >> 3) & 1
+            if bits & 16 != 0 {
+                a.session.stop_error = "x"
+                a.session.stop_seconds = STOP_PATIENCE_S
+            }
+            states.push(move a)
+        }
+    }
+    let ready = blank()
+    ready.session.status = .Ready
+    let place = spot(ready, "stop")
+    assert place.0 > 0.0
+    // Where «Starten» wakes the server, giving up a stop must not be.
+    let start = spot(blank(), "start")
+    for a in states {
+        for key in ["stop", "stop-off", "waiting"] {
+            let at = spot(a, key)
+            assert at.0 < 0.0 || at == place
+        }
+        for key in ["start", "deploy", "cancel", "stop-waiting"] {
+            let at = spot(a, key)
+            assert at.0 < 0.0 || at.0 >= place.1
+            if key == "stop-waiting" { assert at.0 < 0.0 || at.0 >= start.1 }
+        }
+    }
+}
+
+test "a model that runs without being active can be stopped from every page" {
+    let a = blank()
+    let s = session_with(30.0, .None)
+    s.metrics.containers = 1
+    let t = new_track("app-zwei")
+    let row = model_row(unlisted_entry("app-zwei"), true, false, s, t, Download {}, (.Unknown, 0), 0)
+    let id = main_id("other-app-zwei")
+    for page in pages() {
+        a.page = page
+        a.session.models.rows = []
+        assert !shown(a, id)
+        a.session.models.rows = [row.clone()]
+        a.session.notice = ""
+        assert press(mut a, id.child("stop")) && a.session.notice == "stop app-zwei"
+    }
+    row.stopping = true
+    a.session.models.rows = [row.clone()]
+    assert !shown(a, id.child("stop")) && !shown(a, id.child("stop-waiting"))
+    row.stop_seconds = STOP_PATIENCE_S
+    a.session.models.rows = [row.clone()]
+    assert press(mut a, id.child("stop-waiting")) && a.session.notice == "stop waiting app-zwei"
+    row.stopping = false
+    row.containers = 0
+    for unsure in [true, false] {
+        row.unsure = if unsure { 2 } else { 0 }
+        row.woken = !unsure
+        a.session.models.rows = [row.clone()]
+        for page in pages() {
+            a.page = page
+            a.session.notice = ""
+            assert press(mut a, id.child("stop")) && a.session.notice == "stop app-zwei"
+        }
+        assert other_text(row).contains(if unsure { "Zuordnung unklar" } else { "wurde geweckt" })
+    }
+    // The active model has its own button in the sidebar.
+    row.active = true
+    a.session.models.rows = [row.clone()]
+    assert !shown(a, id)
+}
+
+test "the texts follow the active model" {
+    let a = blank()
+    a.session.model = ActiveModel { id: "zwei", name: "Modell Zwei", app: "app-zwei", url: "https://test.modal.direct", gpu: "L4", context: 32768 }
+    assert tool_note(.OpenCode, a.session.model.id).contains("modal-dashboard/zwei")
+    a.session.status = .NotDeployed
+    assert problem_text(a.session).contains("app-zwei")
+}
+
+test "while a model loads, the window says that it takes a while, since when and at what rate" {
+    let a = blank()
+    a.session.status = .Starting
+    a.session.starting = true
+    a.session.start_seconds = 70
+    a.session.usd_per_hour = 1.99
+    assert progress_text(a.session).contains("mehrere Minuten") && progress_text(a.session).contains("Sobald ein Container läuft, kostet er ≈ 1.99 USD/h.")
+    // The wait has ended, or another client woke it: the container alone tells.
+    a.session.starting = false
+    a.session.metrics.containers = 1
+    a.session.metrics.uptime_seconds = 130
+    assert progress_text(a.session) == "Das Modell wird geladen, seit 2 min 10 s. Das Laden des Modells kann mehrere Minuten dauern. Der Container läuft und kostet ≈ 1.99 USD/h."
+    a.session.loading_gpu = "L40S"
+    assert progress_text(a.session).ends_with("Der Container läuft auf L40S und kostet ≈ 1.99 USD/h.")
+    a.session.status = .Ready
+    assert progress_text(a.session) == ""
+}
+
+test "long thoughts are cut into blocks that a text node shows in full" {
+    assert thought_blocks("a\nb\n\nc") == ["a\nb\n\nc"]
+    let text = ""
+    for i in 0..300 { text.push("Zeile $i\n") }
+    for _ in 0..3000 { text.push("ü wort ") }
+    for _ in 0..3000 { text.push("ä") }
+    let blocks = thought_blocks(text.trim())
+    assert blocks.len() > 3
+    let all = ""
+    for i in 0..blocks.len() {
+        let rows: u64 = 0
+        for l in blocks[i].lines() { rows += 1 + l.len() / 30 }
+        assert rows <= 48
+        all.push(blocks[i])
+        all.push(" ")
+    }
+    // Only the white space at the cuts changes.
+    let letters = all.replace(" ", "").replace("\n", "")
+    assert letters == text.replace(" ", "").replace("\n", "")
+}
+
+test "while a reply is under way there is «Abbrechen», the thoughts apart from the answer" {
+    let a = blank()
+    a.session.sending = true
+    a.session.send_seconds = 12
+    a.session.chat.push(Line { role: .User, text: "Frage" })
+    assert waiting_text(a.session) == "Warte auf Antwort … (12 s)"
+    a.session.send_loading = true
+    assert waiting_text(a.session).contains("HTTP 503")
+    // «Abbrechen» is not where «Senden» was.
+    assert shown(a, talk("input").child("cancel")) && !shown(a, talk("input").child("send"))
+    assert shown(a, talk("input").child("send-off"))
+    a.session.chat.push(Line { role: .Assistant, text: "", reasoning: "hm" })
+    let bubble = log().index(1).child("bubble")
+    assert waiting_text(a.session) == "Denkt nach … (12 s)"
+    assert shown(a, bubble.child("toggle")) && !shown(a, bubble.child("thought")) && !shown(a, bubble.child("line")) && !shown(a, bubble.child("no-answer"))
+    a.session.chat = [Line { role: .Assistant, text: "ja", reasoning: "hm" }]
+    assert waiting_text(a.session).starts_with("Antwort wird erzeugt")
+    assert shown(a, log().index(0).child("bubble").child("line")) && !shown(a, log().index(0).child("bubble").child("thought"))
+    update(mut a, .CancelChat, accept)
+    assert !a.session.sending && shown(a, talk("input").child("send"))
+}
+
+test "a very long thought is drawn" {
+    let a = window_app(blank_session(), "", "")
+    let long = ""
+    for _ in 0..30000 { long.push("wort eins ") }
+    a.session.chat = [Line { role: .Assistant, text: "ja", reasoning: long }]
+    a.open_thoughts.insert(0)
+    for _ in 0..5 { assert shown(a, log().index(0).child("bubble").child("line")) }
+}
+
+// What the texts of line `line` of block `block` in bubble `i` say, one after the other.
+priv fn reply_line(w: ui.Scene<Msg>, i: u64, block: u64, line: u64) -> str {
+    let row = log().index(i).child("bubble").child("line").index(block).child("lines").index(line)
+    let out = ""
+    for k in 0..12 {
+        let said = w.a11y.speak(row.child("t$k"))
+        if said.ends_with(", text") { out.push(said[0..said.len() - 6]) }
+    }
+    out
+}
+
+test "a reply is shown formatted, the user's lines and errors as written" {
+    let a = blank()
+    let written = "# Kopf **x** `y`"
+    a.session.chat = [
+        Line { role: .User, text: written.clone() },
+        Line { role: .Assistant, text: "# Kopf\n\nein **fettes** `wort`\n\n```\nls\n```\n" },
+        Line { role: .Failure, text: written.clone() },
+    ]
+    let w = ui.Scene.open<Msg>(2048, 900.0, 600.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+    let mine = w.a11y.speak(log().index(0).child("bubble").child("line"))
+    assert mine == "$written, text"
+    assert w.a11y.speak(log().index(2).child("error")) == "$written, text"
+    assert reply_line(w, 1, 0, 0) == "Kopf"
+    assert reply_line(w, 1, 1, 0) == "ein fettes wort"
+    let code = log().index(1).child("bubble").child("line").index(2).child("code").child("lines").index(0).child("t0")
+    assert w.a11y.speak(code) == "ls, text"
+}
+
+test "a reply still arriving hides the half marker and grows the bubble" {
+    let a = blank()
+    a.session.sending = true
+    a.session.chat = [Line { role: .Assistant, text: "ein **fet" }]
+    let w = ui.Scene.open<Msg>(2048, 900.0, 600.0)
+    frame(mut a, mut w)
+    assert reply_line(w, 0, 0, 0) == "ein fet"
+    let before = rect(w, log().index(0)).h
+    a.session.chat = [Line { role: .Assistant, text: "ein **fettes** Wort\n\n- eins\n- zwei\n\n```\ncode" }]
+    frame(mut a, mut w)
+    assert reply_line(w, 0, 0, 0) == "ein fettes Wort"
+    assert rect(w, log().index(0)).h > before
+}
+
+test "a long reply keeps every line and stays inside the conversation" {
+    let a = blank()
+    let long = ""
+    for i in 0..300 { long.push("$i. Ein Punkt mit **fettem** Text und `code`, lang genug zum Umbrechen in diesem Fenster hier.\n") }
+    a.session.chat.push(Line { role: .Assistant, text: long })
+    let w = ui.Scene.open<Msg>(8192, 900.0, 600.0)
+    frame(mut a, mut w)
+    let seen = rect(w, talk("history").child("view"))
+    let bubble = rect(w, log().index(0))
+    assert bubble.h > 300.0 * 17.0 && bubble.w <= seen.w + 0.5
+    let end = seen.y + seen.h
+    assert below(w, 0, end).abs() < 1.0
+}
+
+test "a streamed umlaut at the start of a line is drawn" {
+    let a = blank()
+    a.session.sending = true
+    a.session.chat = [Line { role: .Assistant, text: "Hallo\nÜ" }]
+    assert shown(a, log().index(0).child("bubble"))
+}
+
+test "a list number in the thousands stays on its line" {
+    let a = blank()
+    a.session.chat = [Line { role: .Assistant, text: "2024. Jahr\n2025. noch eins" }]
+    let w = ui.Scene.open<Msg>(2048, 900.0, 600.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+    let item = log().index(0).child("bubble").child("line").index(0)
+    let mark = rect(w, item.child("marker").child("mark"))
+    // Five characters of 12 pt do not fit into the 22 pt that a bullet gets.
+    assert mark.w > 30.0 && mark.h < 20.0
+}
+
+priv fn bubble(i: u64) -> ui.Id { log().index(i).child("bubble") }
+
+priv fn toggle_in(mut a: App, mut w: ui.Scene<Msg>, id: ui.Id) {
+    w.input_with(mut a, .Activate { id }, draw, on)
+    frame(mut a, mut w)
+}
+
+priv fn thinker(text: str, reasoning: str) -> Line {
+    Line { role: .Assistant, text: text.clone(), reasoning: reasoning.clone() }
+}
+
+test "the reasoning is hidden until asked for, for each message by itself" {
+    let a = blank()
+    a.session.chat = [thinker("eins", "weil eins"), thinker("zwei", "weil zwei"), thinker("drei", "")]
+    let w = ui.Scene.open<Msg>(4096, 900.0, 600.0)
+    frame(mut a, mut w)
+    for i in 0..2u64 { assert w.rect_of(bubble(i).child("toggle")).is_some() && w.rect_of(bubble(i).child("thought")).is_none() }
+    assert w.rect_of(bubble(2).child("toggle")).is_none() && w.rect_of(bubble(2).child("thought")).is_none()
+    assert w.a11y.speak(bubble(0).child("toggle")).starts_with("Gedankengang anzeigen")
+    toggle_in(mut a, mut w, bubble(1).child("toggle"))
+    assert w.rect_of(bubble(1).child("thought")).is_some() && w.rect_of(bubble(0).child("thought")).is_none()
+    assert w.a11y.speak(bubble(1).child("toggle")).starts_with("Gedankengang ausblenden")
+    assert w.a11y.speak(bubble(1).child("thought").index(0).child("text")) == "weil zwei, text"
+    toggle_in(mut a, mut w, bubble(1).child("toggle"))
+    assert w.rect_of(bubble(1).child("thought")).is_none()
+}
+
+test "opened while the model thinks, the reasoning stays open as it grows and after the reply" {
+    let a = blank()
+    a.session.sending = true
+    a.session.chat = [thinker("", "erst")]
+    let w = ui.Scene.open<Msg>(4096, 900.0, 600.0)
+    frame(mut a, mut w)
+    toggle_in(mut a, mut w, bubble(0).child("toggle"))
+    let one = rect(w, bubble(0).child("thought")).h
+    a.session.chat = [thinker("", "erst\ndann\nzuletzt")]
+    frame(mut a, mut w)
+    assert rect(w, bubble(0).child("thought")).h > one
+    a.session.chat = [thinker("fertig", "erst\ndann\nzuletzt")]
+    a.session.sending = false
+    frame(mut a, mut w)
+    assert w.rect_of(bubble(0).child("thought")).is_some() && w.rect_of(bubble(0).child("line")).is_some()
+}
+
+test "a reply without an answer says so and keeps the toggle" {
+    let a = blank()
+    a.session.chat = [thinker("", "nur gedacht"), Line { role: .Notice, text: "abgebrochen" }]
+    assert shown(a, bubble(0).child("no-answer")) && shown(a, bubble(0).child("toggle")) && !shown(a, bubble(0).child("thought"))
+    a.open_thoughts.insert(0)
+    assert shown(a, bubble(0).child("no-answer")) && shown(a, bubble(0).child("thought"))
+}
+
+test "what is open stays with its message" {
+    let a = long_chat(0)
+    a.session.chat = [thinker("alt", "weil")]
+    update(mut a, .ToggleThought { index: 0 }, accept)
+    a.draft = "neu"
+    update(mut a, .Send, accept)
+    a.session.chat.push(thinker("", "frisch"))
+    assert a.open_thoughts.contains(0) && !a.open_thoughts.contains(2)
+    // Another model is made active: the chat stays.
+    a.session.chat.push(Line { role: .Failure, text: "gewechselt" })
+    assert shown(a, bubble(0).child("thought")) && !shown(a, bubble(2).child("thought"))
+    // A message taken back into the input leaves, the others stay as they were.
+    a.session.chat = [thinker("alt", "weil"), Line { role: .User, text: "zurück" }]
+    if (try a.session.chat.pop()).ok() is .None { assert false }
+    a.session.chat.push(thinker("anders", "auch"))
+    assert shown(a, bubble(0).child("thought")) && !shown(a, bubble(1).child("thought"))
+    // While a request is under way «Neuer Chat» does nothing.
+    update(mut a, .NewChat, accept)
+    assert a.open_thoughts.contains(0)
+    a.session.sending = false
+    update(mut a, .NewChat, accept)
+    a.session.chat = [thinker("neu", "neu gedacht")]
+    assert !shown(a, bubble(0).child("thought"))
+}
+
+priv fn long_thought() -> str {
+    let out = ""
+    for i in 0..200 { out.push("Gedanke $i\n") }
+    out.trim().clone()
+}
+
+// The toggle of message `i` stays where it was, and the conversation fills the visible part.
+priv fn stays(mut a: App, mut w: ui.Scene<Msg>, i: u64) {
+    let id = bubble(i).child("toggle")
+    let y = rect(w, id).y
+    toggle_in(mut a, mut w, id)
+    assert (rect(w, id).y - y).abs() < 1.0
+    let seen = rect(w, talk("history").child("view"))
+    let all = rect(w, log())
+    assert all.y <= seen.y + 1.0 && all.y + all.h >= seen.y + seen.h - 1.0
+}
+
+test "opening at the bottom unfolds below the toggle, closing leaves no blank view" {
+    let a = long_chat(20)
+    a.session.chat.push(thinker("Antwort", long_thought()))
+    let w = ui.Scene.open<Msg>(8192, 900.0, 600.0)
+    frame(mut a, mut w)
+    assert a.chat_top is .None
+    stays(mut a, mut w, 20)
+    assert a.chat_top is .Some(_)
+    // Closing with the toggle still in sight: the end is reached, the view follows again.
+    toggle_in(mut a, mut w, bubble(20).child("toggle"))
+    assert a.chat_top is .None
+    let seen = rect(w, talk("history").child("view"))
+    assert below(w, 20, seen.y + seen.h).abs() < 1.0
+}
+
+test "opening and closing while scrolled up keeps the toggle where it is" {
+    let a = long_chat(4)
+    a.session.chat.push(thinker("Antwort", long_thought()))
+    for i in 0..30 { a.session.chat.push(Line { role: .User, text: "danach $i" }) }
+    let w = ui.Scene.open<Msg>(8192, 900.0, 600.0)
+    frame(mut a, mut w)
+    wheel(mut a, mut w, -100000.0)
+    wheel(mut a, mut w, 120.0)
+    assert a.chat_top is .Some(_)
+    stays(mut a, mut w, 4)
+    stays(mut a, mut w, 4)
+}
+
+test "opening in a short conversation keeps the toggle in sight" {
+    let a = blank()
+    a.session.chat = [thinker("Antwort", long_thought())]
+    let w = ui.Scene.open<Msg>(8192, 900.0, 600.0)
+    frame(mut a, mut w)
+    toggle_in(mut a, mut w, bubble(0).child("toggle"))
+    let seen = rect(w, talk("history").child("view"))
+    let toggle = rect(w, bubble(0).child("toggle"))
+    assert toggle.y >= seen.y && toggle.y + toggle.h <= seen.y + seen.h
+    toggle_in(mut a, mut w, bubble(0).child("toggle"))
+    assert a.chat_top is .None && below(w, 0, seen.y + seen.h).abs() < 1.0
+}
+
+test "opened while it is being thought, the view keeps following the newest thought" {
+    let a = long_chat(20)
+    a.session.sending = true
+    a.session.chat.push(thinker("", long_thought()))
+    let w = ui.Scene.open<Msg>(8192, 900.0, 600.0)
+    frame(mut a, mut w)
+    toggle_in(mut a, mut w, bubble(20).child("toggle"))
+    assert a.chat_top is .None
+    let seen = rect(w, talk("history").child("view"))
+    let last = rect(w, bubble(20).child("thought"))
+    assert (last.y + last.h - (seen.y + seen.h)).abs() < 60.0
+}
+
+test "long thoughts are shown in full, in blocks a text node can draw" {
+    let a = blank()
+    a.session.chat = [thinker("ja", long_thought())]
+    a.open_thoughts.insert(0)
+    let w = ui.Scene.open<Msg>(8192, 900.0, 600.0)
+    frame(mut a, mut w)
+    let n: u64 = 0
+    let tall: f32 = 0.0
+    while w.rect_of(bubble(0).child("thought").index(n).child("text")) is .Some(r) {
+        // Linux draws at most 64 lines of one text.
+        assert r.h < 64.0 * 17.0
+        tall += r.h
+        n += 1
+    }
+    assert n > 3 && tall > 200.0 * 14.0
+}
+
+priv fn one_frame(a: App, mut w: ui.Scene<Msg>) {
+    let sh = ui.FakeShell {}
+    w.invalidate()
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+}
+
+test "the first frame after opening a thought in a short chat is already in place" {
+    let a = blank()
+    a.session.chat = [thinker("Antwort", "weil")]
+    let w = ui.Scene.open<Msg>(8192, 900.0, 600.0)
+    frame(mut a, mut w)
+    let id = bubble(0).child("toggle")
+    w.input_with(mut a, .Activate { id }, draw, on)
+    one_frame(a, mut w)
+    let y1 = rect(w, id).y
+    frame(mut a, mut w)
+    let y2 = rect(w, id).y
+    assert (y1 - y2).abs() < 1.0
+}
+
+test "the first frame after closing a thought leaves nothing blank" {
+    let a = long_chat(20)
+    a.session.chat.push(thinker("Antwort", long_thought()))
+    let w = ui.Scene.open<Msg>(8192, 900.0, 600.0)
+    frame(mut a, mut w)
+    let id = bubble(20).child("toggle")
+    toggle_in(mut a, mut w, id)
+    wheel(mut a, mut w, 200.0)
+    w.input_with(mut a, .Activate { id }, draw, on)
+    one_frame(a, mut w)
+    let seen = rect(w, talk("history").child("view"))
+    let gap = below(w, 20, seen.y + seen.h)
+    assert gap > -1.0
+}
+
+fn running(id: str, ready: bool, usd: Option<f64>) -> RunningContainer {
+    let cost: Option<f64> = if usd is .Some(rate) { .Some(rate / 2.0) } else { .None }
+    let state: ContainerState = if ready { .Ready } else { .Starting }
+    RunningContainer { id: id.clone(), model: "Qwen4 35B", gpu: if usd.is_some() { "H200" } else { "" }, gpu_sure: true, rate_sure: true, state, run_seconds: 250, usd_per_hour: usd, cost_usd: cost }
+}
+
+test "the running containers are named with their count, rate and state, unknown figures in words" {
+    assert containers_title([running("ta-1", true, .Some(4.5))], 0) == "1 Container läuft · ≈ 4.50 USD/h"
+    let two: Vec<RunningContainer> = [running("ta-1", true, .Some(4.5)), running("ta-2", false, .Some(4.5))]
+    assert containers_title(two, 0) == "2 Container laufen gleichzeitig · zusammen ≈ 9.00 USD/h"
+    assert container_text(two[0]) == "ta-1 · H200 · bereit · seit 4 min 10 s · ≈ 2.25 USD · Qwen4 35B"
+    assert container_text(two[1]).contains("· startet noch ·")
+    let part: Vec<RunningContainer> = [running("ta-1", true, .Some(4.5)), running("ta-2", false, .None)]
+    assert containers_title(part, 0) == "2 Container laufen gleichzeitig · zusammen mindestens ≈ 4.50 USD/h (ohne 1 mit unbekanntem Preis)"
+    assert containers_title([running("ta-2", false, .None)], 0) == "1 Container läuft · Stundensatz unbekannt"
+    let unknown = container_text(part[1])
+    assert unknown.contains("GPU unbekannt") && unknown.contains("Kosten unbekannt") && !unknown.contains("USD")
+    assert short_id("ta-01KDABCDEFGHJKMNPQRSTVWXYZ") == "…TVWXYZ"
+    let s = blank_session()
+    assert containers_note(s) == ""
+    s.containers_stale = true
+    s.containers_unsure = 2
+    s.containers = two.clone()
+    assert containers_note(s).starts_with("Stand unsicher") && containers_note(s).ends_with("2 mit unklarer Zuordnung (Server oder Download).")
+}
+
+test "the list of containers shows on every page and does not push anything out" {
+    let a = blank()
+    let id = main_id("containers")
+    for page in pages() {
+        a.page = page
+        assert !shown(a, id)
+    }
+    for i in 0..12 { a.session.containers.push(running("ta-$i", i == 0, .Some(4.5))) }
+    for page in pages() {
+        a.page = page
+        assert shown(a, id)
+    }
+    a.page = .Chat
+    a.session.status = .Starting
+    a.session.starting = true
+    a.session.notice = "Ein Hinweis."
+    let w = ui.Scene.open<Msg>(2048, 900.0, 600.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+    assert inside(w, id, 900.0, 600.0)
+    assert rect(w, id).h < 120.0
+    assert inside(w, talk("input").child("send"), 900.0, 600.0)
+    assert rect(w, talk("history")).h > 80.0
+    // Two are seen without scrolling.
+    let list = rect(w, id.child("list"))
+    let second = rect(w, id.child("list").child("c-ta-1"))
+    assert second.h > 0.0 && second.y + second.h <= list.y + list.h + 0.5
+}
+
+test "a long model name is cut off, so that the second row is seen" {
+    let a = blank()
+    for id in ["ta-01KDABCDEFGHJKMNPQRSTVWXYZ", "ta-01KDABCDEFGHJKMNPQRSTABCDEF"] {
+        let c = running(id, false, .Some(4.5))
+        c.model = "Qwen4-35B-A3B-Uncensored-AD-Q4_K_M"
+        c.state = .Checking
+        c.gpu_sure = false
+        c.run_seconds = 3725
+        a.session.containers.push(move c)
+    }
+    let w = ui.Scene.open<Msg>(2048, 900.0, 600.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+    let list = rect(w, main_id("containers").child("list"))
+    for i in 0..2u64 {
+        let row = rect(w, main_id("containers").child("list").child("c-${a.session.containers[i].id}"))
+        assert row.h > 0.0 && row.h < 24.0 && row.y + row.h <= list.y + list.h + 0.5
+    }
+}
+
+test "only unclear containers are still shown, and a waiting one is not counted as running" {
+    let a = blank()
+    a.session.containers_unsure = 2
+    assert containers_title([], 2) == "2 Container mit unklarer Zuordnung (Server oder Download)"
+    assert containers_note(a.session) == ""
+    assert shown(a, main_id("containers")) && !shown(a, main_id("containers").child("list"))
+    let waiting = running("ta-2", false, .Some(4.5))
+    waiting.state = .Waiting
+    assert container_text(waiting) == "ta-2 · H200 · wartet auf Start · Qwen4 35B"
+    assert containers_title([waiting.clone()], 0) == "1 Container wartet auf Start"
+    assert containers_title([running("ta-1", true, .Some(4.5)), waiting], 0) == "1 Container läuft, 1 wartet · ≈ 4.50 USD/h"
+    let guessed = running("ta-1", true, .Some(4.5))
+    guessed.gpu_sure = false
+    guessed.rate_sure = false
+    assert container_text(guessed).contains("· vermutlich H200 ·")
+    assert containers_title([guessed], 0) == "1 Container läuft · ≈ 4.50 USD/h (unsicher: GPU vermutet)"
+}
+
+test "the status tile says whose containers are missing" {
+    let s = blank_session()
+    assert uptime_text(s) == "Kein Container"
+    s.containers = [running("ta-1", true, .None)]
+    assert uptime_text(s) == "Kein Container dieses Modells"
+}
+
+fn list_row(id: str) -> ui.Id { main_id("containers").child("list").child("c-$id") }
+fn row_button(id: str) -> ui.Id { list_row(id).child("line").child("stop") }
+
+test "each row has its Stoppen, which stops only that container and only once" {
+    let a = blank()
+    a.session.containers = [running("ta-1", true, .Some(4.5)), running("ta-2", false, .Some(4.5))]
+    a.session.containers[1].state = .Waiting
+    for page in pages() {
+        a.page = page
+        assert shown(a, row_button("ta-1")) && shown(a, row_button("ta-2"))
+    }
+    a.page = .Chat
+    let w = ui.Scene.open<Msg>(2048, 900.0, 600.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+    w.input_with(mut a, .Activate { id: row_button("ta-2") }, draw, on)
+    assert a.session.containers[1].stop is .Stopping && a.session.containers[0].stop is .Idle
+    assert !a.session.stopping
+    assert !shown(a, row_button("ta-2")) && shown(a, row_button("ta-1"))
+    assert shown(a, list_row("ta-2").child("line").child("stopping"))
+    a.session.containers[0].stop = .Queued
+    assert shown(a, list_row("ta-1").child("line").child("queued"))
+    a.session.containers[0].stop = .WithApp
+    assert !shown(a, row_button("ta-1"))
+}
+
+test "at the minimum size the buttons stay in the window, also with errors and long rows" {
+    for case in 0u64..4 {
+        let a = blank()
+        let long = ""
+        for _ in 0..200 { long.push("ein langer Satz mit Umlauten äöü ") }
+        if case >= 1 { a.session.deploy_error = long.clone() }
+        a.session.notice = "Ein Hinweis."
+        for i in 0..6u64 {
+            let c = running("ta-01KDABCDEFGHJKMNPQRSTVWXY$i", false, .Some(4.5))
+            c.model = long.clone()
+            c.new_since_stop = true
+            c.state = .Checking
+            c.gpu_sure = false
+            if case == 2 && i == 0 { c.stop_error = "Error: nicht erlaubt" }
+            a.session.containers.push(move c)
+        }
+        a.session.containers_stale = true
+        a.session.containers_unsure = 2
+        if case == 3 {
+            a.session.deploy_error = ""
+            a.session.containers[0].stop_error = long.clone()
+        }
+        let w = ui.Scene.open<Msg>(2048, 900.0, 600.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+        assert inside(w, row_button("ta-01KDABCDEFGHJKMNPQRSTVWXY0"), 900.0, 600.0)
+        let list = rect(w, main_id("containers").child("list"))
+        let first = rect(w, row_button("ta-01KDABCDEFGHJKMNPQRSTVWXY0"))
+        assert first.y >= list.y - 0.5 && first.y + first.h <= list.y + list.h + 0.5
+        assert first.x + first.w <= list.x + list.w + 0.5 && first.w > 70.0
+        assert inside(w, talk("input").child("send"), 900.0, 600.0)
+        assert rect(w, talk("history")).h > 80.0
+        assert rect(w, main_id("containers")).h < 190.0
+    }
+}
+
+fn three_rows() -> App {
+    let a = blank()
+    for id in ["ta-1", "ta-2", "ta-3"] { a.session.containers.push(running(id, true, .Some(4.5))) }
+    a
+}
+
+test "a list that changes between press and release stops no other container" {
+    for reorder in [false, true] {
+        let a = three_rows()
+        let w = ui.Scene.open<Msg>(2048, 900.0, 780.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+        let at = rect(w, row_button("ta-1"))
+        w.input_with(mut a, .Down { x: at.x + 10.0, y: at.y + 10.0 }, draw, on)
+        // The first one ends, or the models change places.
+        if reorder {
+            a.session.containers = [running("ta-2", true, .Some(4.5)), running("ta-1", true, .Some(4.5)), running("ta-3", true, .Some(4.5))]
+        } else {
+            a.session.containers = [running("ta-2", true, .Some(4.5)), running("ta-3", true, .Some(4.5))]
+        }
+        w.invalidate()
+        let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+        w.input_with(mut a, .Up { x: at.x + 10.0, y: at.y + 10.0 }, draw, on)
+        // The press was on «ta-1»: it may still stop that one, never another.
+        for c in a.session.containers { assert c.stop is .Idle || c.id == "ta-1" }
+    }
+}
+
+test "keyboard focus stays with its container when an earlier one ends or they change places" {
+    for reorder in [false, true] {
+        let a = three_rows()
+        let w = ui.Scene.open<Msg>(2048, 900.0, 780.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+        w.input_with(mut a, .Focus { id: row_button("ta-2") }, draw, on)
+        if reorder {
+            a.session.containers = [running("ta-3", true, .Some(4.5)), running("ta-1", true, .Some(4.5)), running("ta-2", true, .Some(4.5))]
+        } else {
+            a.session.containers = [running("ta-2", true, .Some(4.5)), running("ta-3", true, .Some(4.5))]
+        }
+        w.invalidate()
+        let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+        w.input_with(mut a, .Key { key: .Enter }, draw, on)
+        for c in a.session.containers { assert (c.stop is .Stopping) == (c.id == "ta-2") }
+    }
+}
+
+test "the hint names where to stop everything, and the app's own requests" {
+    let a = three_rows()
+    assert single_stop_hint(a.session).contains("«Stoppen» in der Seitenleiste.")
+    assert !single_stop_hint(a.session).contains("App fragt")
+    a.session.starting = true
+    assert single_stop_hint(a.session).contains("Anfragen brechen ab, die App fragt neu an")
+    a.session.starting = false
+    a.session.sending = true
+    a.session.send_loading = true
+    assert single_stop_hint(a.session).contains("Anfragen brechen ab, die App fragt neu an")
+    assert containers_head(a.session, true).contains("Anfragen brechen ab, App fragt neu an · ganz aus: Seitenleiste")
+    a.session.containers[0].stop_error = "nein"
+    for crowded in [false, true] { assert containers_head(a.session, crowded).contains("Stopp fehlgeschlagen") }
+    assert containers_head(a.session, true).starts_with("3 Container · ≈ 13.50 USD/h")
+    // One line at the minimum width, with and without requests of the app.
+    for sending in [false, true] {
+        a.session.sending = sending
+        let w = ui.Scene.open<Msg>(2048, 900.0, 780.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+        assert rect(w, main_id("containers").child("hint")).h < 24.0
+    }
+}

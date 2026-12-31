@@ -1,0 +1,865 @@
+// Process plumbing against fake programs. Every test goes through `fakes`: no real `modal`,
+// `curl` or browser, and a dead local address, so nothing can reach the model or Modal.
+
+const KEY: str = "sk-test-geheim"
+
+/// The app counts as deployed; `modal` answers everything else.
+priv fn fakes(modal: str, curl: str) -> Programs needs { std.sys.Env, std.sys.Env.TestControl } {
+    fakes_with_apps("echo '[{\"app_id\":\"ap-1\",\"description\":\"qwen4-35b\",\"state\":\"deployed\"}]'", modal, curl)
+}
+
+priv fn fakes_with_apps(apps: str, modal: str, curl: str) -> Programs needs { std.sys.Env, std.sys.Env.TestControl } {
+    // Never look into a real data folder.
+    if std.sys.Env.var("DASHBOARD_PROJECT_DIR").is_none() { std.sys.Env.Test.set("DASHBOARD_PROJECT_DIR", "/nonexistent") }
+    Programs {
+        modal: ["sh", "-c", "if [ \"$$1 $$2\" = 'app list' ]; then\n$apps\nexit\nfi\n$modal", "fake-modal"],
+        modal_in_home: "",
+        curl: ["sh", "-c", curl.clone(), "fake-curl"],
+        browser: ["true"],
+        // An empty keyring.
+        secret_tool: ["false"],
+        base_url: "http://127.0.0.1:9",
+    }
+}
+
+/// Ticks until `done` holds; the test clock moves 1 s per round, the real wait is 5 ms.
+priv fn check_until(mut s: Session, mut jobs: Jobs, rounds: u64, done: Session -> bool) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random } {
+    for _ in 0..rounds {
+        step(mut s, mut jobs, .Tick)
+        if done(s) { return true }
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        wait_really()
+    }
+    false
+}
+
+/// Gives the fake programs time; the test clock does not move.
+priv fn wait_really() needs { std.sys.Process } {
+    let _ = try std.sys.Process.run_status(std.sys.argv_command(["sleep", "0.005"]))
+}
+
+priv fn session_text(s: Session) -> str {
+    let all = "${s.notice}|${s.wake_error}|${s.start_detail}|${s.returned_draft}|${s.billing.error}"
+    for line in s.chat { all.push(line.text) }
+    all
+}
+
+const REPLY: str = r#"printf 'data: {"choices":[{"delta":{"content":"%s"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n\n200' "$got""#
+
+test "chat: the key reaches curl on stdin only, never argv, environment or session" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Random.Live } {
+        std.sys.Env.Test.set("VLLM_API_KEY", KEY)
+        let script = "cfg=$$(cat); got=ok\ncase \"$$*\" in *geheim*) got=argv;; esac\ncase \"$$(env)\" in *geheim*) got=env;; esac\n[ \"$$1 $$2 $$3\" = '--disable --config -' ] || got=\"args $$*\"\ncase \"$$cfg\" in *'Bearer sk-test-geheim'*) ;; *) got=nokey;; esac\n$REPLY"
+        let s = session_new()
+        let jobs = jobs_with(fakes("echo '[]'", script))
+        step(mut s, mut jobs, .Send { text: "Hallo" })
+        assert s.sending
+        step(mut s, mut jobs, .Send { text: "zweite" })
+        step(mut s, mut jobs, .Send { text: "  " })
+        assert s.chat.len() == 1
+        assert check_until(mut s, mut jobs, 1000) { s => !s.sending }
+        shutdown(move jobs)
+        assert s.chat.len() == 2
+        assert s.chat[1].text == "ok"
+        assert !session_text(s).contains("geheim")
+    }
+}
+
+test "chat: a large conversation gets through the pipe" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Random.Live } {
+        std.sys.Env.Test.set("VLLM_API_KEY", KEY)
+        let s = session_new()
+        let jobs = jobs_with(fakes("echo '[]'", "got=$$(wc -c)\n$REPLY"))
+        let text = ""
+        for _ in 0..30_000 { text.push("Grüezi ") }
+        step(mut s, mut jobs, .Send { text })
+        assert check_until(mut s, mut jobs, 1000) { s => !s.sending }
+        shutdown(move jobs)
+        assert s.chat[1].role is .Assistant
+        assert std.num.parse_u64(s.chat[1].text)? > 200_000
+    }
+}
+
+test "without a key nothing is sent" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Random.Live } {
+        let s = session_new()
+        let jobs = jobs_with(fakes("echo '[]'", "exit 99"))
+        assert check_until(mut s, mut jobs, 1000) { s => s.key.work is .Idle }
+        step(mut s, mut jobs, .Start)
+        assert !s.starting
+        assert s.wake_error == NOTICE_NO_KEY
+        std.sys.Env.Test.set("VLLM_API_KEY", " ")
+        step(mut s, mut jobs, .Send { text: "Hallo" })
+        assert !s.sending
+        assert s.metrics.requests == 0
+        assert s.chat.len() == 2
+        assert s.chat[1].text == NOTICE_NO_KEY
+        shutdown(move jobs)
+    }
+}
+
+test "start polls health until 200, then never again" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Random.Live } {
+        std.sys.Env.Test.set("VLLM_API_KEY", KEY)
+        let dir = std.r#test.TempDir.with_prefix("dash")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let log = std.path.join(dir.path(), "health")
+        let s = session_new()
+        let script = "cat >/dev/null; echo x >>'$log'; [ $$(wc -l <'$log') -ge 3 ] && printf 'ok\\n200' || printf 'no upstreams available\\n503'"
+        let modal = "[ \"$$2\" = list ] && echo '[{\"container_id\":\"ta-1\",\"app_id\":\"ap-1\",\"app_name\":\"qwen4-35b\",\"start_time\":null}]'"
+        let jobs = jobs_with(fakes(modal, script))
+        step(mut s, mut jobs, .Start)
+        step(mut s, mut jobs, .Start)
+        assert s.starting
+        assert s.status is .Starting
+        assert check_until(mut s, mut jobs, 1000) { s => !s.starting }
+        assert s.status is .Ready
+        step(mut s, mut jobs, .Start)
+        assert !s.starting
+        // 30 s, several times the health interval.
+        assert !check_until(mut s, mut jobs, 30) { s => s.starting }
+        let calls = (std.sys.Fs.read_text(log) ?? "").lines().len()
+        shutdown(move jobs)
+        assert calls == 3
+    }
+}
+
+test "start gives up after 900 seconds, even with a request under way" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Random.Live } {
+        std.sys.Env.Test.set("VLLM_API_KEY", KEY)
+        let s = session_new()
+        let jobs = jobs_with(fakes("echo '[]'", "sleep 60"))
+        step(mut s, mut jobs, .Start)
+        for _ in 0..1000 {
+            step(mut s, mut jobs, .Tick)
+            if jobs.health.is_some() { break }
+            wait_really()
+        }
+        assert jobs.health.is_some()
+        std.sys.Clock.Test.advance(std.time.seconds(899))
+        step(mut s, mut jobs, .Tick)
+        assert s.starting
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        step(mut s, mut jobs, .Tick)
+        assert !s.starting
+        assert s.wake_error == NOTICE_START_LIMIT
+        assert jobs.health.is_none()
+        shutdown(move jobs)
+    }
+}
+
+test "stop aborts the requests, stops each container and ends when the list is empty" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Random.Live } {
+        std.sys.Env.Test.set("VLLM_API_KEY", KEY)
+        let dir = std.r#test.TempDir.with_prefix("dash")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let log = std.path.join(dir.path(), "stopped")
+        let s = session_new()
+        let modal = "if [ \"$$2\" = stop ]; then echo \"$$*\" >>'$log'; elif [ \"$$2\" = list ]; then if [ -e '$log' ]; then echo '[]'; else echo '[{\"container_id\":\"ta-1\",\"app_id\":\"ap-1\",\"app_name\":\"qwen4-35b\",\"start_time\":null}]'; fi; fi"
+        let jobs = jobs_with(fakes(modal, "sleep 60"))
+        step(mut s, mut jobs, .Start)
+        step(mut s, mut jobs, .Tick)
+        step(mut s, mut jobs, .Send { text: "Hallo" })
+        step(mut s, mut jobs, .Stop)
+        assert s.stopping && !s.sending && !s.starting
+        assert jobs.health.is_none() && jobs.chat.is_none()
+        step(mut s, mut jobs, .Send { text: "nochmals" })
+        step(mut s, mut jobs, .Start)
+        assert !s.sending && !s.starting
+        assert check_until(mut s, mut jobs, 1000) { s => !s.stopping }
+        let stops = std.sys.Fs.read_text(log) ?? ""
+        shutdown(move jobs)
+        assert stops == "container stop ta-1 --yes\n"
+        assert s.notice == NOTICE_STOPPED_GUARDING
+        assert s.status is .Off
+    }
+}
+
+test "closing the window right after Stop leaves the stop command running" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.with_prefix("dash")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let log = std.path.join(dir.path(), "stopped")
+        let s = session_new()
+        // The stop takes longer than the app lives on.
+        let modal = "if [ \"$$2\" = stop ]; then sleep 0.3; echo \"$$*\" >>'$log'; else echo '[{\"container_id\":\"ta-1\",\"app_id\":\"ap-1\",\"app_name\":\"qwen4-35b\",\"start_time\":null}]'; fi"
+        let jobs = jobs_with(fakes(modal, "exit 99"))
+        assert check_until(mut s, mut jobs, 1000) { s => s.metrics.containers == 1 }
+        step(mut s, mut jobs, .Stop)
+        shutdown(move jobs)
+        assert (std.sys.Fs.read_text(log) ?? "") == ""
+        let text = ""
+        for _ in 0..600 {
+            text = std.sys.Fs.read_text(log) ?? ""
+            if !text.is_empty() { break }
+            wait_really()
+        }
+        assert text == "container stop ta-1 --yes\n"
+    }
+}
+
+test "closing the window without a Stop stops nothing" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.with_prefix("dash")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let log = std.path.join(dir.path(), "stopped")
+        let s = session_new()
+        let modal = "if [ \"$$2\" = stop ]; then echo x >>'$log'; else echo '[{\"container_id\":\"ta-1\",\"app_id\":\"ap-1\",\"app_name\":\"qwen4-35b\",\"start_time\":null}]'; fi"
+        let jobs = jobs_with(fakes(modal, "exit 99"))
+        assert check_until(mut s, mut jobs, 1000) { s => s.metrics.containers == 1 }
+        shutdown(move jobs)
+        for _ in 0..40 { wait_really() }
+        assert (std.sys.Fs.read_text(log) ?? "") == ""
+    }
+}
+
+test "the chat is cleared, but not while an answer is under way" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Random.Live } {
+        std.sys.Env.Test.set("VLLM_API_KEY", KEY)
+        let s = session_new()
+        let jobs = jobs_with(fakes("echo '[]'", "cat >/dev/null; got=ok\n$REPLY"))
+        step(mut s, mut jobs, .Send { text: "Hallo" })
+        step(mut s, mut jobs, .ClearChat)
+        assert s.chat.len() == 1
+        assert check_until(mut s, mut jobs, 1000) { s => !s.sending }
+        step(mut s, mut jobs, .ClearChat)
+        shutdown(move jobs)
+        assert s.chat.is_empty()
+    }
+}
+
+test "a stop command that keeps failing ends with what modal said" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Random.Live } {
+        let s = session_new()
+        let modal = "if [ \"$$2\" = list ]; then echo '[{\"container_id\":\"ta-1\",\"app_id\":\"ap-1\",\"app_name\":\"qwen4-35b\",\"start_time\":null}]'; else echo 'Could not connect' >&2; exit 1; fi"
+        let jobs = jobs_with(fakes(modal, "exit 99"))
+        step(mut s, mut jobs, .Stop)
+        assert s.stopping && s.stop_detail == DETAIL_LOOKING
+        // The container stops only fail, so the app stop is tried, which fails here too.
+        assert check_until(mut s, mut jobs, 1000) { s => s.stop_error.contains("liess sich nicht stoppen") }
+        assert s.stopping && s.stop_error.contains("Could not connect")
+        assert s.stop_error.contains("«modal app stop qwen4-35b --yes»") && !(s.status is .Off)
+        shutdown(move jobs)
+    }
+}
+
+test "a container found running is asked for its log" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Random.Live } {
+        let s = session_new()
+        let modal = "case \"$$*\" in 'container list --json') echo '[{\"container_id\":\"ta-1\",\"app_id\":\"ap-1\",\"app_name\":\"qwen4-35b\",\"start_time\":\"1970-01-01 00:00:00+00:00\"}]';; 'container logs ta-1 --all --search listening on') echo '2.07.200.483 I srv  server_on_li: listening on http://0.0.0.0:8000';; *) exit 2;; esac"
+        let jobs = jobs_with(fakes(modal, "exit 99"))
+        assert check_until(mut s, mut jobs, 1000) { s => s.status is .Ready }
+        shutdown(move jobs)
+        assert s.metrics.requests == 0
+    }
+}
+
+test "billing is fetched at the start, and on request" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Random.Live } {
+        std.sys.Env.Test.set("DASHBOARD_USD_CREDITS", "10")
+        let s = session_new()
+        let modal = "case \"$$*\" in *list*) echo '[]';; *summary*) echo '{\"metered_cost\":\"3\",\"billed_cost\":\"0E-8\",\"adjustments\":{\"credits\":\"-3\"}}';; *report*) echo '[]';; *rates*) echo '{\"gpu_hour_cost_l40s\":\"2\",\"mem_gib_hour_cost\":\"0\",\"cpu_hour_cost\":\"0\"}';; esac"
+        let jobs = jobs_with(fakes(modal, "exit 99"))
+        step(mut s, mut jobs, .Tick)
+        assert s.billing.loading
+        assert check_until(mut s, mut jobs, 1000) { s => !s.billing.loading }
+        assert s.billing.error == ""
+        assert s.billing.credits_left_usd == 7.0
+        assert s.rate_from_modal
+        step(mut s, mut jobs, .RefreshBilling)
+        assert s.billing.loading
+        step(mut s, mut jobs, .OpenUsage)
+        shutdown(move jobs)
+        assert s.notice == ""
+    }
+}
+
+test "missing programs become notices" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Random.Live } {
+        std.sys.Env.Test.set("VLLM_API_KEY", KEY)
+        let s = session_new()
+        let none = "/nonexistent/programm"
+        let jobs = jobs_with(Programs { modal: [none.clone()], modal_in_home: "", curl: [none.clone()], browser: [none.clone()], secret_tool: [none], base_url: "http://127.0.0.1:9" })
+        step(mut s, mut jobs, .Tick)
+        assert s.notice == NOTICE_NO_MODAL
+        assert s.billing.error == BILLING_NO_MODAL
+        step(mut s, mut jobs, .Send { text: "Hallo" })
+        assert !s.sending
+        assert s.chat[1].text == NOTICE_NO_CURL
+        step(mut s, mut jobs, .OpenUsage)
+        assert s.notice == NOTICE_NO_BROWSER
+        shutdown(move jobs)
+    }
+}
+
+test "modal is also looked for below HOME" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Random.Live } {
+        std.sys.Env.Test.set("HOME", "/bin")
+        let s = session_new()
+        let p = fakes("exit 1", "exit 99")
+        p.modal = ["modal-gibt-es-nicht"]
+        p.modal_in_home = "true"
+        let jobs = jobs_with(move p)
+        step(mut s, mut jobs, .Tick)
+        assert jobs.list.is_some()
+        assert s.notice == ""
+        shutdown(move jobs)
+    }
+}
+
+test "rate and credits come from the environment" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("DASHBOARD_USD_PER_HOUR", "3.5")
+        assert session_new().usd_per_hour == 3.5
+        assert session_new().rate_from_env
+        std.sys.Env.Test.set("DASHBOARD_USD_PER_HOUR", "-1")
+        assert session_new().usd_per_hour == 2.0
+        assert !session_new().rate_from_env
+        assert session_new().billing.credits_included_usd == 30.0
+    }
+}
+
+const STOPPED_APPS: str = "echo '[{\"app_id\":\"ap-1\",\"description\":\"qwen4-35b\",\"state\":\"stopped\"}]'"
+
+test "an app that is not deployed gets no request, not even right after the app opened" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Random.Live } {
+        std.sys.Env.Test.set("VLLM_API_KEY", KEY)
+        let dir = std.r#test.TempDir.with_prefix("dash")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let log = std.path.join(dir.path(), "requests")
+        let s = session_new()
+        let jobs = jobs_with(fakes_with_apps(STOPPED_APPS, "echo '[]'", "echo x >>'$log'"))
+        step(mut s, mut jobs, .Start)
+        step(mut s, mut jobs, .Send { text: "Hallo" })
+        assert s.starting && s.sending
+        assert s.start_detail == DETAIL_CHECKING
+        assert check_until(mut s, mut jobs, 1000) { s => s.status is .NotDeployed }
+        assert !s.starting && !s.sending
+        assert s.returned_draft == "Hallo"
+        assert s.chat.is_empty()
+        assert s.metrics.requests == 0
+        // Known by now: refused at once.
+        step(mut s, mut jobs, .Start)
+        step(mut s, mut jobs, .Send { text: "Hallo" })
+        assert !s.starting && !s.sending && s.chat.is_empty()
+        for _ in 0..40 {
+            step(mut s, mut jobs, .Tick)
+            wait_really()
+        }
+        shutdown(move jobs)
+        assert (std.sys.Fs.read_text(log) ?? "") == ""
+    }
+}
+
+test "a new deployment is noticed without help" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.with_prefix("dash")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let mark = std.path.join(dir.path(), "deployed")
+        let s = session_new()
+        let apps = "if [ -e '$mark' ]; then echo '[{\"app_id\":\"ap-1\",\"description\":\"qwen4-35b\",\"state\":\"deployed\"}]'; else echo '[]'; fi"
+        let jobs = jobs_with(fakes_with_apps(apps, "echo '[]'", "exit 99"))
+        assert check_until(mut s, mut jobs, 1000) { s => s.status is .NotDeployed }
+        let _ = try std.sys.write_text(mark, "x")
+        assert check_until(mut s, mut jobs, 1000) { s => s.status is .Off }
+        shutdown(move jobs)
+    }
+}
+
+test "a start that the server refuses shows why" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Random.Live } {
+        std.sys.Env.Test.set("VLLM_API_KEY", KEY)
+        let cases: Vec<(str, str)> = [
+            ("printf 'modal-http: invalid function call\\n404'", "404"),
+            ("printf '\\n401'", "401"),
+            ("exit 3", "curl-Fehler 3"),
+        ]
+        for c in cases {
+            let s = session_new()
+            let jobs = jobs_with(fakes("echo '[]'", "cat >/dev/null; ${c.0}"))
+            step(mut s, mut jobs, .Start)
+            assert check_until(mut s, mut jobs, 1000) { s => !s.starting }
+            shutdown(move jobs)
+            assert s.wake_error.contains(c.1)
+        }
+    }
+}
+
+// The first real use on 2026-12-28: the window gave up, the container's log shows no interrupt until
+// a stop command by hand, and that one ended it at once. So the first accepted command has no effect.
+const LOST_STOP: str = "if [ \"$$2\" = stop ]; then echo \"$$*\" >>\"$$log\"; elif [ \"$$2\" = list ]; then if [ -e \"$$log\" ] && [ $$(wc -l <\"$$log\") -ge 2 ]; then echo '[]'; else echo '[{\"container_id\":\"ta-1\",\"app_id\":\"ap-1\",\"app_name\":\"qwen4-35b\",\"start_time\":null}]'; fi; fi"
+
+test "a stop command that Modal accepts without effect is sent again" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.with_prefix("dash")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let log = std.path.join(dir.path(), "stopped")
+        let s = session_new()
+        let jobs = jobs_with(fakes("log='$log'\n$LOST_STOP", "exit 99"))
+        assert check_until(mut s, mut jobs, 1000) { s => s.metrics.containers == 1 }
+        step(mut s, mut jobs, .Stop)
+        assert check_until(mut s, mut jobs, 1000) { s => !s.stopping }
+        let stops = std.sys.Fs.read_text(log) ?? ""
+        shutdown(move jobs)
+        assert stops.lines().len() == 2
+        assert s.notice == NOTICE_STOPPED_GUARDING
+        assert s.status is .Off
+    }
+}
+
+/// What the dashboard looks for in serve.py.
+const SERVE_PY: str = "CONFIG = \"models.json\"\nos.environ.get(\"MODEL_ID\")\napp = modal.App(settings[\"app\"])\n"
+const MODELS_JSON: str = r#"{"active":"qwen4-35b","models":[
+{"id":"qwen4-35b","name":"Eins","app":"qwen4-35b","repo":"o/a","revision":"15a106ab34b68be0f4198355b9292c4d92fa9a3b","files":["a.gguf"],"gpu":"L40S","context":131072,"scaledown":120},
+{"id":"zwei","name":"Zwei","app":"app-zwei","repo":"o/b","revision":"15a106ab34b68be0f4198355b9292c4d92fa9a3b","files":["sub/b.gguf"],"gpu":"L4","context":32768,"scaledown":60}]}"#
+
+/// A folder with a serve.py and two models, for DASHBOARD_PROJECT_DIR.
+priv fn write_project(dir: str) needs { std.sys.Fs, std.sys.Env.TestControl } {
+    let _ = try std.sys.write_text(std.path.join(dir, "serve.py"), SERVE_PY)
+    let _ = try std.sys.write_text(std.path.join(dir, "models.json"), MODELS_JSON)
+    std.sys.Env.Test.set("DASHBOARD_PROJECT_DIR", dir)
+}
+
+priv fn deploy_jobs(deploy: str) -> Jobs needs { std.sys.Env, std.sys.Env.TestControl } {
+    jobs_with(fakes_with_apps("[ -e deployed ] && echo '[{\"app_id\":\"ap-1\",\"description\":\"qwen4-35b\",\"state\":\"deployed\"}]' || echo '[]'", "if [ \"$$1\" = deploy ]; then\n$deploy\nfi\n[ \"$$2\" = list ] && echo '[]'", "exit 99"))
+}
+
+test "deploy runs once in the project folder, without the key, and shows its last line" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Random.Live } {
+        std.sys.Env.Test.set("VLLM_API_KEY", KEY)
+        std.sys.Env.Test.set("PATH", "/usr/bin:/bin")
+        let dir = std.r#test.TempDir.with_prefix("dash")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        write_project(dir.path())
+        let s = session_new()
+        let mark = std.path.join(dir.path(), "deployed")
+        std.sys.Env.Test.set("MODEL_ID", "ein-anderes")
+        std.sys.Env.Test.set("LLM_CONTEXT", " 65536 ")
+        let script = "echo \"$$*\" >>calls; env | grep -c geheim >key; env | grep -E '^(MODEL_ID|LLM_CONTEXT)=' | sort -r >model; printf '\\033[32mBaue Image\\033[0m\\n' >&2; while [ ! -e go ]; do sleep 0.01; done; touch deployed; echo fertig; exit 0"
+        let jobs = jobs_with(fakes_with_apps("[ -e '$mark' ] && echo '[{\"app_id\":\"ap-1\",\"description\":\"qwen4-35b\",\"state\":\"deployed\"}]' || echo '[]'", "if [ \"$$1\" = deploy ]; then\n$script\nfi\n[ \"$$2\" = list ] && echo '[]'", "exit 99"))
+        // Not offered before the app is known to be missing.
+        step(mut s, mut jobs, .Deploy)
+        assert !s.deploying
+        assert check_until(mut s, mut jobs, 1000) { s => s.status is .NotDeployed }
+        step(mut s, mut jobs, .Deploy)
+        step(mut s, mut jobs, .Deploy)
+        step(mut s, mut jobs, .Start)
+        step(mut s, mut jobs, .Send { text: "Hallo" })
+        assert s.deploying && !s.starting && !s.sending
+        assert check_until(mut s, mut jobs, 1000) { s => s.deploy_line == "Baue Image" }
+        assert s.deploying
+        let _ = try std.sys.write_text(std.path.join(dir.path(), "go"), "x")
+        assert check_until(mut s, mut jobs, 1000) { s => !s.deploying }
+        assert s.deploy_error == ""
+        assert s.notice == NOTICE_DEPLOYED
+        assert check_until(mut s, mut jobs, 1000) { s => s.status is .Off }
+        shutdown(move jobs)
+        assert (std.sys.Fs.read_text(std.path.join(dir.path(), "calls")) ?? "") == "deploy serve.py\n"
+        assert (std.sys.Fs.read_text(std.path.join(dir.path(), "key")) ?? "") == "0\n"
+        assert (std.sys.Fs.read_text(std.path.join(dir.path(), "model")) ?? "") == "MODEL_ID=qwen4-35b\nLLM_CONTEXT=65536\n"
+    }
+}
+
+test "a deploy that fails shows the end of its output" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.with_prefix("dash")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        write_project(dir.path())
+        let s = session_new()
+        let jobs = deploy_jobs("echo Anfang; echo 'Token missing' >&2; exit 1")
+        assert check_until(mut s, mut jobs, 1000) { s => s.status is .NotDeployed }
+        step(mut s, mut jobs, .Deploy)
+        assert check_until(mut s, mut jobs, 1000) { s => !s.deploying }
+        shutdown(move jobs)
+        assert s.deploy_error.ends_with("Anfang\nToken missing")
+        assert s.status is .NotDeployed
+    }
+}
+
+test "a deploy is cancelled by its button and by closing the window" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Random.Live } {
+        for by_stop in [true, false] {
+            let dir = std.r#test.TempDir.with_prefix("dash")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            write_project(dir.path())
+            let s = session_new()
+            let jobs = deploy_jobs("echo los; sleep 0.3; touch ended; exit 0")
+            assert check_until(mut s, mut jobs, 1000) { s => s.status is .NotDeployed }
+            step(mut s, mut jobs, .Deploy)
+            assert check_until(mut s, mut jobs, 1000) { s => s.deploy_line == "los" }
+            if by_stop {
+                step(mut s, mut jobs, .CancelDeploy)
+                assert !s.deploying && !s.stopping
+                assert s.deploy_error == DEPLOY_CANCELLED
+            }
+            shutdown(move jobs)
+            for _ in 0..80 { wait_really() }
+            assert !(std.sys.Fs.exists(std.path.join(dir.path(), "ended")) ?? true)
+        }
+    }
+}
+
+test "a deploy without the right serve.py says where it looked" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.with_prefix("dash")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        write_project(dir.path())
+        let _ = try std.sys.write_text(std.path.join(dir.path(), "serve.py"), "app = modal.App(\"etwas-anderes\")\n")
+        let s = session_new()
+        let jobs = deploy_jobs("touch ran; exit 0")
+        assert check_until(mut s, mut jobs, 1000) { s => s.status is .NotDeployed }
+        step(mut s, mut jobs, .Deploy)
+        assert !s.deploying
+        assert s.deploy_error.contains("serve.py")
+        assert s.deploy_error.contains(dir.path())
+        shutdown(move jobs)
+        assert !(std.sys.Fs.exists(std.path.join(dir.path(), "ran")) ?? true)
+    }
+}
+
+const RUNNING: str = "echo '[{\"container_id\":\"ta-1\",\"app_id\":\"ap-1\",\"app_name\":\"qwen4-35b\",\"start_time\":null}]'"
+
+/// Deployed when first asked, gone ever since.
+const GONE_APP: str = "if [ -e SEEN ]; then echo '[]'; else touch SEEN; echo '[{\"app_id\":\"ap-1\",\"description\":\"qwen4-35b\",\"state\":\"deployed\"}]'; fi"
+
+test "cancelling a deploy leaves a running server alone, and Stop cancels the deploy" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.with_prefix("dash")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        write_project(dir.path())
+        let log = std.path.join(dir.path(), "stopped")
+        let s = session_new()
+        let jobs = jobs_with(fakes_with_apps(GONE_APP.replace("SEEN", std.path.join(dir.path(), "seen")), "case \"$$1 $$2\" in 'deploy serve.py') sleep 60;; 'container stop') echo x >>'$log';; 'container list') $RUNNING;; esac", "exit 99"))
+        assert check_until(mut s, mut jobs, 1000) { s => s.status is .NotDeployed && s.metrics.containers == 1 }
+        step(mut s, mut jobs, .Deploy)
+        assert s.deploying
+        step(mut s, mut jobs, .CancelDeploy)
+        assert !s.deploying && !s.stopping
+        for _ in 0..40 {
+            step(mut s, mut jobs, .Tick)
+            wait_really()
+        }
+        assert (std.sys.Fs.read_text(log) ?? "") == ""
+        // Not deployed, yet its container can be stopped.
+        assert check_until(mut s, mut jobs, 1000) { s => s.status is .NotDeployed }
+        step(mut s, mut jobs, .Deploy)
+        assert s.deploying
+        step(mut s, mut jobs, .Stop)
+        assert s.stopping && !s.deploying && jobs.deploy.is_none()
+        assert s.deploy_error == DEPLOY_CANCELLED_BY_STOP
+        let stopped = false
+        for _ in 0..400 {
+            step(mut s, mut jobs, .Tick)
+            wait_really()
+            if (std.sys.Fs.read_text(log) ?? "") != "" {
+                stopped = true
+                break
+            }
+        }
+        assert stopped
+        shutdown(move jobs)
+    }
+}
+
+test "a stop whose end never shows can be given up, and the server started again" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Random.Live } {
+        std.sys.Env.Test.set("VLLM_API_KEY", KEY)
+        let dir = std.r#test.TempDir.with_prefix("dash")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let broken = std.path.join(dir.path(), "broken")
+        for list_fails in [false, true] {
+            let _ = try std.sys.Fs.remove(broken)
+            let s = session_new()
+            let jobs = jobs_with(fakes("if [ \"$$2\" = list ]; then [ -e '$broken' ] && exit 1; $RUNNING; fi", "sleep 60"))
+            assert check_until(mut s, mut jobs, 1000) { s => s.metrics.containers == 1 }
+            if list_fails { let _ = try std.sys.write_text(broken, "x") }
+            step(mut s, mut jobs, .Stop)
+            step(mut s, mut jobs, .StopWaiting)
+            assert s.stopping
+            assert check_until(mut s, mut jobs, 1000) { s => s.stop_seconds >= STOP_PATIENCE_S + 10 }
+            assert s.stopping
+            step(mut s, mut jobs, .StopWaiting)
+            assert !s.stopping
+            assert s.stop_error.contains(STILL_COSTS)
+            for _ in 0..40 {
+                step(mut s, mut jobs, .Tick)
+                wait_really()
+            }
+            assert !s.stopping && s.stop_error.contains(STILL_COSTS)
+            assert s.status is .Unknown == list_fails
+            step(mut s, mut jobs, .Start)
+            assert s.starting
+            shutdown(move jobs)
+        }
+    }
+}
+
+test "an unusable context size is not deployed" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.with_prefix("dash")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        write_project(dir.path())
+        std.sys.Env.Test.set("LLM_CONTEXT", "0")
+        let s = session_new()
+        let jobs = deploy_jobs("touch ran; exit 0")
+        assert check_until(mut s, mut jobs, 1000) { s => s.status is .NotDeployed }
+        step(mut s, mut jobs, .Deploy)
+        shutdown(move jobs)
+        assert !s.deploying && s.deploy_error == CONTEXT_REFUSED
+    }
+    for bad in ["-1", "64k", "1.5", "99999999999"] { assert configured_context(bad, 1).is_none() }
+}
+
+/// Requests wait at Modal: after every container stop another container is there, until the app is
+/// stopped. `$D/broken` makes that command fail.
+const RESPAWN: str = "case \"$$1 $$2\" in 'container stop') echo \"$$3\" >>\"$$D/stops\";; 'container list') if [ -e \"$$D/gone\" ]; then echo '[]'; elif [ ! -e \"$$D/quiet\" ]; then n=$$(cat \"$$D/stops\" 2>/dev/null | wc -l); echo \"[{\\\"container_id\\\":\\\"ta-$$((n))\\\",\\\"app_id\\\":\\\"ap-1\\\",\\\"app_name\\\":\\\"qwen4-35b\\\",\\\"start_time\\\":null}]\"; else echo '[]'; fi;; 'app stop') echo \"$$*\" >>\"$$D/app-stops\"; [ -e \"$$D/broken\" ] && exit 1; touch \"$$D/gone\";; esac"
+
+const RESPAWN_APPS: str = "if [ -e 'DIR/gone' ]; then s=stopped; else s=deployed; fi; echo \"[{\\\"app_id\\\":\\\"ap-1\\\",\\\"description\\\":\\\"qwen4-35b\\\",\\\"state\\\":\\\"$$s\\\"}]\""
+
+priv fn respawn_jobs(dir: str) -> Jobs needs { std.sys.Env, std.sys.Env.TestControl } {
+    jobs_with(fakes_with_apps(RESPAWN_APPS.replace("DIR", dir), "D='$dir'\n$RESPAWN", "cat >/dev/null; sleep 60"))
+}
+
+test "containers that keep coming back end with one app stop" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Random.Live } {
+        std.sys.Env.Test.set("VLLM_API_KEY", KEY)
+        // With a container at the Stop, and with a start under way that has none yet.
+        for pending in [false, true] {
+            let dir = std.r#test.TempDir.with_prefix("dash")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let d = dir.path()
+            if pending { let _ = try std.sys.write_text(std.path.join(d, "quiet"), "x") }
+            let s = session_new()
+            let jobs = respawn_jobs(d)
+            if pending {
+                step(mut s, mut jobs, .Start)
+                assert check_until(mut s, mut jobs, 1000) { s => s.status is .Starting }
+                step(mut s, mut jobs, .Stop)
+                let _ = try std.sys.Fs.remove(std.path.join(d, "quiet"))
+            } else {
+                assert check_until(mut s, mut jobs, 1000) { s => s.metrics.containers == 1 }
+                step(mut s, mut jobs, .Stop)
+            }
+            assert check_until(mut s, mut jobs, 1000) { s => s.stop_detail == DETAIL_APP_STOP || s.stop_detail == DETAIL_APP_STOPPED }
+            assert check_until(mut s, mut jobs, 1000) { s => !s.stopping }
+            for _ in 0..40 {
+                step(mut s, mut jobs, .Tick)
+                std.sys.Clock.Test.advance(std.time.seconds(1))
+                wait_really()
+            }
+            shutdown(move jobs)
+            for _ in 0..40 { wait_really() }
+            assert (std.sys.Fs.read_text(std.path.join(d, "app-stops")) ?? "") == "app stop ap-1 --yes\n"
+            assert s.status is .NotDeployed && !s.stopping && !s.starting
+            assert s.notice == NOTICE_APP_STOPPED && s.stop_error == ""
+            assert dashboard.actions(s).contains(.Deploy) && !dashboard.actions(s).contains(.Start)
+        }
+    }
+}
+
+test "a window that closes before the app stop is through leaves it to a command that outlives it" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.with_prefix("dash")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let d = dir.path()
+        let _ = try std.sys.write_text(std.path.join(d, "broken"), "x")
+        let s = session_new()
+        let jobs = respawn_jobs(d)
+        assert check_until(mut s, mut jobs, 1000) { s => s.metrics.containers == 1 }
+        step(mut s, mut jobs, .Stop)
+        assert check_until(mut s, mut jobs, 1000) { s => s.stop_error.contains("modal app stop qwen4-35b --yes") }
+        assert s.stopping && s.stop_error.contains(STILL_COSTS)
+        let log = std.path.join(d, "app-stops")
+        let before = (std.sys.Fs.read_text(log) ?? "").lines().len()
+        shutdown(move jobs)
+        let after_close: u64 = before
+        for _ in 0..1000 {
+            after_close = (std.sys.Fs.read_text(log) ?? "").lines().len()
+            if after_close > before { break }
+            wait_really()
+        }
+        assert after_close == before + 1
+    }
+}
+
+test "a container stop that works does not stop the app" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.with_prefix("dash")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let d = dir.path()
+        let s = session_new()
+        let modal = "D='$d'\ncase \"$$2\" in stop) echo \"$$*\" >>\"$$D/calls\";; list) if [ -e \"$$D/calls\" ]; then echo '[]'; else $RUNNING; fi;; esac"
+        let jobs = jobs_with(fakes(modal, "exit 99"))
+        assert check_until(mut s, mut jobs, 1000) { s => s.metrics.containers == 1 }
+        step(mut s, mut jobs, .Stop)
+        assert check_until(mut s, mut jobs, 1000) { s => !s.stopping }
+        for _ in 0..40 {
+            step(mut s, mut jobs, .Tick)
+            std.sys.Clock.Test.advance(std.time.seconds(1))
+            wait_really()
+        }
+        shutdown(move jobs)
+        assert (std.sys.Fs.read_text(std.path.join(d, "calls")) ?? "") == "container stop ta-1 --yes\n"
+        assert s.notice == NOTICE_STOPPED_GUARDING && s.status is .Off
+    }
+}
+
+test "an app list under way when the app stop went through is not waited for" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.with_prefix("dash")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let d = dir.path()
+        let _ = try std.sys.write_text(std.path.join(d, "broken"), "x")
+        let s = session_new()
+        let apps = "echo x >>'$d/asked'; [ -e '$d/hang' ] && exec sleep 20\n${RESPAWN_APPS.replace("DIR", d)}"
+        let jobs = jobs_with(fakes_with_apps(apps, "D='$d'\n$RESPAWN", "exit 99"))
+        assert check_until(mut s, mut jobs, 1000) { s => s.metrics.containers == 1 }
+        step(mut s, mut jobs, .Stop)
+        assert check_until(mut s, mut jobs, 1000) { s => !s.stop_error.is_empty() }
+        let _ = try std.sys.write_text(std.path.join(d, "hang"), "x")
+        // Until a list that does not end is under way.
+        std.sys.Clock.Test.advance(std.time.seconds(APPS_EVERY_S.to_i64()))
+        for _ in 0..40 {
+            step(mut s, mut jobs, .Tick)
+            wait_really()
+        }
+        let asked = (std.sys.Fs.read_text(std.path.join(d, "asked")) ?? "").lines().len()
+        assert jobs.apps.is_some()
+        let _ = try std.sys.Fs.remove(std.path.join(d, "broken"))
+        assert check_until(mut s, mut jobs, 1000) { s => s.notice == NOTICE_APP_STOPPED }
+        for _ in 0..40 {
+            step(mut s, mut jobs, .Tick)
+            wait_really()
+        }
+        shutdown(move jobs)
+        assert (std.sys.Fs.read_text(std.path.join(d, "asked")) ?? "").lines().len() > asked
+    }
+}
+
+/// One event of a streamed answer, for `printf` of a fake `curl`.
+priv fn event(field: str, text: str) -> str { "data: {\"choices\":[{\"delta\":{\"$field\":\"$text\"}}]}\\n\\n" }
+
+const DONE: str = "data: [DONE]\\n\\n\\n200"
+
+test "chat: the reply grows as it arrives, and cancel keeps it and ends curl" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Random.Live } {
+        std.sys.Env.Test.set("VLLM_API_KEY", KEY)
+        let dir = std.r#test.TempDir.with_prefix("dash")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let d = dir.path()
+        let s = session_new()
+        // «ü» is split between two writes, as is its line.
+        let script = "cat >/dev/null; printf '${event("reasoning_content", "hm")}'; printf 'data: {\"choices\":[{\"delta\":{\"content\":\"Gr\\303'; while [ ! -e '$d/go' ]; do sleep 0.01; done; printf '\\274ezi\"}}]}\\n\\n'; sleep 0.3; touch '$d/ended'"
+        let jobs = jobs_with(fakes("echo '[]'", script))
+        step(mut s, mut jobs, .Send { text: "Hallo" })
+        assert check_until(mut s, mut jobs, 1000) { s => s.chat.len() == 2 }
+        assert s.sending && s.chat[1].reasoning == "hm" && s.chat[1].text == ""
+        let _ = try std.sys.write_text(std.path.join(d, "go"), "x")
+        assert check_until(mut s, mut jobs, 1000) { s => s.chat[1].text == "Grüezi" }
+        step(mut s, mut jobs, .CancelChat)
+        assert !s.sending && jobs.chat.is_none()
+        assert s.chat.len() == 3 && s.chat[1].text == "Grüezi" && s.chat[2].text == CHAT_CANCELLED
+        for _ in 0..100 { wait_really() }
+        shutdown(move jobs)
+        assert !(std.sys.Fs.exists(std.path.join(d, "ended")) ?? true)
+        assert !session_text(s).contains("geheim")
+    }
+}
+
+test "chat: a loading server is asked again until it answers" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Random.Live } {
+        std.sys.Env.Test.set("VLLM_API_KEY", KEY)
+        let dir = std.r#test.TempDir.with_prefix("dash")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let log = std.path.join(dir.path(), "asked")
+        let s = session_new()
+        let script = "cat >/dev/null; echo x >>'$log'; if [ $$(wc -l <'$log') -lt 3 ]; then printf 'loading\\n503'; else printf '${event("content", "da")}$DONE'; fi"
+        let jobs = jobs_with(fakes("echo '[]'", script))
+        step(mut s, mut jobs, .Send { text: "Hallo" })
+        assert check_until(mut s, mut jobs, 1000) { s => s.send_loading }
+        assert s.sending && s.chat.len() == 1 && s.wake_error == ""
+        assert check_until(mut s, mut jobs, 1000) { s => !s.sending }
+        assert s.chat[1].text == "da" && !s.send_loading && s.send_seconds == 0
+        assert s.metrics.requests == 1 && s.metrics.failures == 0
+        assert (std.sys.Fs.read_text(log) ?? "").lines().len() == 3
+        shutdown(move jobs)
+    }
+}
+
+test "chat: cancel and Stop end the retries" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Random.Live } {
+        std.sys.Env.Test.set("VLLM_API_KEY", KEY)
+        for by_stop in [false, true] {
+            let dir = std.r#test.TempDir.with_prefix("dash")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let log = std.path.join(dir.path(), "asked")
+            let s = session_new()
+            let jobs = jobs_with(fakes("echo '[]'", "cat >/dev/null; echo x >>'$log'; printf 'loading\\n503'"))
+            step(mut s, mut jobs, .Send { text: "Hallo" })
+            assert check_until(mut s, mut jobs, 1000) { s => s.send_loading }
+            step(mut s, mut jobs, if by_stop { .Stop } else { .CancelChat })
+            assert !s.sending
+            assert !check_until(mut s, mut jobs, 30) { s => s.sending }
+            shutdown(move jobs)
+            assert (std.sys.Fs.read_text(log) ?? "").lines().len() == 1
+        }
+    }
+}
+
+test "chat: a failure in the middle of a stream keeps what arrived" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Random.Live } {
+        std.sys.Env.Test.set("VLLM_API_KEY", KEY)
+        let half = event("content", "halb")
+        let cases: Vec<(str, str)> = [
+            ("printf '${half}data: {\"error\":{\"message\":\"innen\"}}\\n\\n\\n200'", CHAT_FAILED_IN_STREAM),
+            ("printf '$half\\n200'", CHAT_INCOMPLETE),
+            ("printf '$half\\n200'; exit 28", CHAT_CUT_OFF),
+            ("printf '$half\\n200'; exit 18", "unterbrochen"),
+        ]
+        for c in cases {
+            let s = session_new()
+            let jobs = jobs_with(fakes("echo '[]'", "cat >/dev/null; ${c.0}"))
+            step(mut s, mut jobs, .Send { text: "Hallo" })
+            assert check_until(mut s, mut jobs, 1000) { s => !s.sending }
+            shutdown(move jobs)
+            assert s.chat.len() == 3 && s.chat[1].text == "halb"
+            assert s.chat[2].role is .Failure && s.chat[2].text.contains(c.1)
+            assert s.metrics.failures == 1 && !session_text(s).contains("innen")
+        }
+    }
+}
+
+test "chat: nothing is retried while the app is deployed" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Random.Live } {
+        std.sys.Env.Test.set("VLLM_API_KEY", KEY)
+        let dir = std.r#test.TempDir.with_prefix("dash")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let log = std.path.join(dir.path(), "asked")
+        let s = session_new()
+        let jobs = jobs_with(fakes("echo '[]'", "cat >/dev/null; echo x >>'$log'; printf 'loading\\n503'"))
+        step(mut s, mut jobs, .Send { text: "Hallo" })
+        assert check_until(mut s, mut jobs, 1000) { s => s.send_loading }
+        s.deploying = true
+        assert !check_until(mut s, mut jobs, 30) { s => !s.sending }
+        shutdown(move jobs)
+        assert (std.sys.Fs.read_text(log) ?? "").lines().len() == 1
+    }
+}
+
+test "chat: closing after a cancel and a Stop still stops the app" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Random.Live } {
+        std.sys.Env.Test.set("VLLM_API_KEY", KEY)
+        let dir = std.r#test.TempDir.with_prefix("dash")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let log = std.path.join(dir.path(), "modal")
+        let s = session_new()
+        let jobs = jobs_with(fakes("echo \"$$*\" >>'$log'; echo '[]'", "cat >/dev/null; sleep 5"))
+        step(mut s, mut jobs, .Send { text: "Hallo" })
+        let _ = check_until(mut s, mut jobs, 10) { s => s.woken && s.metrics.requests == 1 }
+        step(mut s, mut jobs, .CancelChat)
+        step(mut s, mut jobs, .Stop)
+        shutdown(move jobs)
+        for _ in 0..100 { wait_really() }
+        assert (std.sys.Fs.read_text(log) ?? "").contains("app stop")
+    }
+}

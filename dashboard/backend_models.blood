@@ -1,0 +1,484 @@
+// Several models, one Modal app each: which one the window watches, what goes on with the others,
+// and what is known about their files. No process, file or clock access in here.
+//
+// Each app has a `Track` and a `Session` of its own. Those of the active one are the window's; the
+// others wait in `Watch`es, where the same rules go on with them: a stop that was under way when the
+// active model changed is repeated, given up or finished as before. A command that ends is brought
+// home by the name of the app it was started for, never to "the active one".
+
+pub struct Watch {
+    /// Only its fields about the app are used, see `swap_apps`.
+    pub s: Session
+    pub t: Track
+}
+
+/// A download from Hugging Face to the volume; one at a time.
+pub struct Download {
+    /// The model it runs for, or ran for last.
+    pub id: str = ""
+    pub running: bool = false
+    pub began_ns: u64 = 0
+    pub line: str = ""
+    pub error: str = ""
+    /// Set while a cancelled download may still end by itself.
+    pub cancel_ns: Option<u64> = .None
+}
+
+/// A file in the volume, with its path from the volume's root.
+pub struct VolumeFile {
+    pub path: str
+    pub size: u64
+}
+
+/// What one folder of the volume holds; "" is the root.
+pub struct VolumeDir {
+    pub dir: str
+    pub files: Vec<VolumeFile>
+}
+
+/// From which commit a file in the volume comes; empty if that is not noted there.
+pub struct FileMark {
+    pub path: str
+    pub revision: str
+    /// The look into the volume that found it, see `Shelf.round`.
+    pub round: u64
+}
+
+/// How large a model is according to Hugging Face.
+pub struct KnownSize {
+    pub repo: str
+    pub revision: str
+    pub first: str
+    pub bytes: u64
+}
+
+// ---- The active model ----
+
+pub fn new_track(app: str) -> Track {
+    Track { app: app.clone(), url: "" }
+}
+
+/// Starts to watch an app. It takes part in lists that are under way: they name every app.
+priv fn new_watch(app: str, beside: Track, now_ns: u64) -> Watch {
+    let t = new_track(app)
+    t.list_began_ns = beside.list_began_ns
+    t.next_list_ns = beside.next_list_ns
+    t.apps_began_ns = beside.apps_began_ns
+    t.next_apps_ns = now_ns
+    t.key_count = beside.key_count
+    Watch { s: session_with(DEFAULT_CREDITS_USD, .None), t }
+}
+
+pub fn entry_of(list: ModelList, id: str) -> Option<ModelEntry> {
+    for m in list.models {
+        if m.id == id { return .Some(model_copy(m)) }
+    }
+    .None
+}
+
+/// Whether something about the app must not be lost sight of.
+pub fn is_alive(s: Session, t: Track) -> bool {
+    has_containers(t) || t.served_ns.is_some() || s.stopping || s.deploying || t.guard_until_ns.is_some() || t.woken_ns.is_some() || !t.unsure.is_empty()
+}
+
+/// Why the app may not be let go, empty if it may.
+pub fn alive_reason(s: Session, t: Track) -> str {
+    let app = t.app
+    if s.stopping { return "Die App $app wird gerade gestoppt. Bitte das Ende abwarten." }
+    if s.deploying { return "Die App $app wird gerade bereitgestellt. Bitte das Ende abwarten oder abbrechen." }
+    if !t.unsure.is_empty() { return "Unter dem Namen $app laufen Container, deren Zuordnung unklar ist. Bitte zuerst stoppen oder ihr Ende abwarten." }
+    if has_containers(t) || t.served_ns.is_some() { return "Die App $app läuft noch. Bitte zuerst stoppen und das Ende abwarten." }
+    if t.woken_ns.is_some() { return "Die App $app wurde vor Kurzem geweckt und startet vielleicht noch. Bitte zuerst stoppen." }
+    if t.guard_until_ns.is_some() { return "Die App $app wurde gerade gestoppt. Bis 5 Minuten danach werden Nachzügler noch gestoppt; erst dann geht es." }
+    if !t.listed { return "Ob die App $app noch läuft, ist noch nicht bekannt. Bitte in einem Moment nochmals versuchen." }
+    ""
+}
+
+/// Exchanges what belongs to an app; the chat, the key, billing and the token counts stay.
+priv fn swap_apps(mut a: Watch, mut s: Session, mut t: Track) {
+    std.mem.swap(mut a.t, mut t)
+    std.mem.swap(mut a.t.billing_queue, mut t.billing_queue)
+    std.mem.swap(mut a.t.billing_problem, mut t.billing_problem)
+    std.mem.swap(mut a.t.next_billing_ns, mut t.next_billing_ns)
+    std.mem.swap(mut a.t.summary_ns, mut t.summary_ns)
+    t.key_count = a.t.key_count
+    std.mem.swap(mut a.s.status, mut s.status)
+    std.mem.swap(mut a.s.stopping, mut s.stopping)
+    std.mem.swap(mut a.s.stop_error, mut s.stop_error)
+    std.mem.swap(mut a.s.deploying, mut s.deploying)
+    std.mem.swap(mut a.s.deploy_line, mut s.deploy_line)
+    std.mem.swap(mut a.s.deploy_error, mut s.deploy_error)
+    std.mem.swap(mut a.s.notice, mut s.notice)
+}
+
+/// Makes `app` the one the window watches. The caller ends the requests to the old server: neither
+/// their answers nor the wait for its start mean anything for the new one.
+pub fn switch_app(mut s: Session, mut t: Track, mut others: Vec<Watch>, app: str, now_ns: u64) {
+    if s.sending && !t.chat_waits {
+        s.chat.push(Line { role: .Failure, text: CHAT_SWITCHED })
+        s.metrics.failures += 1
+    }
+    refuse_waiting(mut s, mut t)
+    s.sending = false
+    t.retry_ns = .None
+    t.loading = false
+    s.start_detail = ""
+    s.wake_error = ""
+    s.key.server = .Unknown
+    let next: Option<Watch> = .None
+    for i in 0..others.len() {
+        if others[i].t.app == app {
+            next = others.try_remove(i)
+            break
+        }
+    }
+    let w = move next ?? new_watch(app, t, now_ns)
+    swap_apps(mut w, mut s, mut t)
+    others.push(move w)
+}
+
+/// Brings the watched apps in line with `list`. Returns whether the active app has changed. An app
+/// that is only in `records` is watched too: it is still deployed, and anyone may wake it.
+pub fn apply_list(mut s: Session, mut t: Track, mut others: Vec<Watch>, move list: ModelList, records: Vec<DeployRecord>, context: str, now_ns: u64) -> bool {
+    for m in list.models {
+        for old in s.models.list.models {
+            if old.app == m.app && needs_deploy(old, m) { mark_redeploy(mut t, mut others, m.app) }
+        }
+    }
+    s.models.list = move list
+    let model = ActiveModel {}
+    if entry_of(s.models.list, s.models.list.active) is .Some(m) {
+        model = ActiveModel { id: m.id.clone(), name: m.name.clone(), app: m.app.clone(), url: "", gpu: m.gpu.clone(), context: m.context }
+    }
+    model.context = context_size(context, model.context)
+    let switched = model.app != t.app
+    if switched { switch_app(mut s, mut t, mut others, model.app, now_ns) }
+    s.model = move model
+    let apps: Vec<str> = []
+    for m in s.models.list.models { apps.push(m.app.clone()) }
+    for r in records {
+        if !apps.contains(r.app) { apps.push(r.app.clone()) }
+    }
+    for app in apps {
+        let known = app == t.app
+        for w in others {
+            if w.t.app == app { known = true }
+        }
+        if !known { others.push(new_watch(app, t, now_ns)) }
+    }
+    others.retain { w => apps.contains(w.t.app) || is_alive(w.s, w.t) }
+    apply_rate(mut s)
+    switched
+}
+
+/// Whether a deployed app would be another one after `modal deploy`.
+priv fn needs_deploy(old: ModelEntry, new: ModelEntry) -> bool {
+    old.gpu != new.gpu || old.context != new.context || old.scaledown != new.scaledown || old.files != new.files
+}
+
+priv fn mark_redeploy(mut t: Track, mut others: Vec<Watch>, app: str) {
+    if t.app == app { t.redeploy = true }
+    for w in mut others {
+        if w.t.app == app { w.t.redeploy = true }
+    }
+}
+
+/// Whether the deployed app differs from the entry, and whether nobody can tell.
+pub fn deploy_state(m: ModelEntry, s: Session, t: Track, record: Option<DeployRecord>, context: u64) -> (bool, bool) {
+    if t.deployed is .Some(false) { return (false, false) }
+    if record is .Some(r) && r.known { return (record_differs(r, m, context), false) }
+    (t.redeploy, !t.redeploy && !s.deploying && t.deployed is .Some(true))
+}
+
+/// Keeps the GPU of the deployed app, on which new containers run. An entry that has changed since
+/// says nothing about it.
+priv fn settle_gpu(mut t: Track, deploying: bool, record: Option<DeployRecord>, entry_gpu: str) {
+    if deploying && !t.gpu.is_empty() { return }
+    if record is .Some(r) && r.known {
+        t.gpu = r.gpu.clone()
+    } else if (!t.redeploy || t.gpu.is_empty()) && !entry_gpu.is_empty() {
+        t.gpu = entry_gpu.clone()
+    }
+}
+
+/// Gives every container the price of the GPU it was started on; `configured` goes before all.
+pub fn price_track(mut t: Track, deploying: bool, record: Option<DeployRecord>, entry_gpu: str, rates: GpuRates, configured: Option<f64>) {
+    settle_gpu(mut t, deploying, record, entry_gpu)
+    let gpu = t.gpu.clone()
+    for c in mut t.seen {
+        if c.gpu.is_empty() {
+            c.gpu = gpu.clone()
+            // Else it is only what the entry says now.
+            c.gpu_sure = !gpu.is_empty() && record is .Some(r) && r.known && c.begin_s >= r.at_s
+        }
+        c.rate_set = configured.is_some()
+        c.usd_per_hour = if configured.is_some() { configured } else { gpu_usd_per_hour(rates, c.gpu) }
+    }
+}
+
+/// The GPU of the running container and its price; the newest if there are several.
+pub fn running_price(t: Track) -> (str, Option<f64>) {
+    let gpu = ""
+    let usd: Option<f64> = .None
+    for c in t.seen {
+        if c.present {
+            gpu = c.gpu.clone()
+            usd = c.usd_per_hour
+        }
+    }
+    (gpu, usd)
+}
+
+/// Where requests of the app go; empty if that is not known.
+pub fn address_of(t: Track) -> str {
+    t.url.clone()
+}
+
+pub fn on_url(mut s: Session, mut t: Track, r: JobResult, now_ns: u64) {
+    if r is .Exited { code: 0, stdout, .. } {
+        // Only a deployed app is found by its name, so its containers are servers. This also helps
+        // when the app list cannot be read.
+        let id = (try parse_server_app(stdout)).ok() ?? ""
+        if !id.is_empty() && !t.stopped_ids.contains(id) { note_deployed_id(mut s, mut t, id) }
+    }
+    // Asked again for containers that are still not explained.
+    if !t.unsure.is_empty() { t.next_url_ns = after(now_ns, URL_AGAIN_S) }
+    let url = if r is .Exited { code: 0, stdout, .. } { (try parse_server_url(stdout)).ok() ?? "" } else { "" }
+    if url.is_empty() {
+        t.next_url_ns = after(now_ns, URL_AGAIN_S)
+        return
+    }
+    t.url = url
+    t.url_read = true
+}
+
+/// Ends a start or message that has no address to go to.
+pub fn refuse_without_url(mut s: Session, mut t: Track) {
+    if !s.starting && !t.chat_waits { return }
+    refuse_waiting(mut s, mut t)
+    s.wake_error = NOTICE_NO_URL
+}
+
+// ---- Files in the volume ----
+
+/// The folder of a path, "" for the root.
+pub fn volume_dir_of(path: str) -> str {
+    let parent = std.path.parent(path) ?? ""
+    if parent == "." || parent == "/" { "" } else { parent }
+}
+
+/// The folders in which the files of the listed models lie.
+pub fn volume_dirs(list: ModelList) -> Vec<str> {
+    let dirs: Vec<str> = []
+    for m in list.models {
+        for f in m.files {
+            let dir = volume_dir_of(f)
+            if !dirs.contains(dir) { dirs.push(dir) }
+        }
+    }
+    dirs
+}
+
+pub fn volume_args(dir: str) -> Vec<str> {
+    let args: Vec<str> = ["volume", "ls", "modelle"]
+    if !dir.is_empty() { args.push(dir.clone()) }
+    args.push("--json")
+    args
+}
+
+/// The files of one listing; `.None` if it says nothing about them. A missing folder or volume is
+/// an empty one.
+pub fn parse_volume(r: JobResult, dir: str) -> Option<Vec<VolumeFile>> {
+    let .Exited { code, stdout, stderr } = r else { return .None }
+    if code != 0 {
+        let said = std.text.join(plain_lines("$stdout\n$stderr"), " ")
+        let gone = said.contains("No such file or directory") || said.contains("Volume 'modelle' not found")
+        return if gone { .Some([]) } else { .None }
+    }
+    try {
+        let files: Vec<VolumeFile> = []
+        let rows = std.json.Cursor.new(stdout)
+        while rows.next_elem()? is .Some(row) {
+            if row.field("type")?.as_str()? != "file" { continue }
+            let name = row.field("filename")?.as_str()?
+            if name.starts_with("/") { name = name[1..].clone() }
+            // Modal names the folder too, but does not document it.
+            let path = if dir.is_empty() || name.starts_with("$dir/") { name } else { "$dir/$name" }
+            files.push(VolumeFile { path, size: row.u64_or("size", 0)? })
+        }
+        Option<Vec<VolumeFile>>.Some(files)
+    } catch { std.json.Bad { .. } => .None }
+}
+
+pub fn note_volume(mut volume: Vec<VolumeDir>, dir: str, files: Vec<VolumeFile>) {
+    volume.retain { d => d.dir != dir }
+    volume.push(VolumeDir { dir: dir.clone(), files: files.clone() })
+}
+
+/// The size in the volume, or `.None` if the file is not there. `known` is false without a listing.
+priv fn volume_size(volume: Vec<VolumeDir>, path: str, mut known: bool) -> Option<u64> {
+    let dir = volume_dir_of(path)
+    known = false
+    for d in volume {
+        if d.dir != dir { continue }
+        known = true
+        for f in d.files {
+            if f.path == path { return .Some(f.size) }
+        }
+    }
+    .None
+}
+
+/// Whether the files are there, and their size: in the volume if all are, else as Hugging Face
+/// says, else 0.
+pub fn file_state(m: ModelEntry, volume: Vec<VolumeDir>, sizes: Vec<KnownSize>) -> (FileState, u64) {
+    let expected: u64 = 0
+    for k in sizes {
+        if k.repo == m.repo && k.revision == m.revision && k.first == m.files[0] { expected = k.bytes }
+    }
+    let there: u64 = 0
+    let total: u64 = 0
+    for f in m.files {
+        let known = false
+        if volume_size(volume, f, mut known) is .Some(size) {
+            there += 1
+            total += size
+        }
+        if !known { return (.Unknown, expected) }
+    }
+    if there == 0 { return (.Missing, expected) }
+    if there < m.files.len() { return (.Partial, expected) }
+    (if expected > 0 && expected != total { FileState.OtherSize } else { FileState.Present }, total)
+}
+
+// `snapshot_download` with `local_dir` keeps a small file next to the downloads for each of them. Its
+// first line is the commit; it is written when the file is complete.
+
+pub fn mark_args(path: str) -> Vec<str> { ["volume", "get", "modelle", ".cache/huggingface/download/$path.metadata", "-"] }
+
+/// The commit it names, or "" if there is none or it cannot be read.
+pub fn parse_mark(r: JobResult) -> str {
+    let .Exited { code: 0, stdout, .. } = r else { return "" }
+    let first = stdout.split("\n")[0].trim().clone()
+    if model_is_commit(first) { first } else { "" }
+}
+
+pub fn file_source(m: ModelEntry, marks: Vec<FileMark>) -> FileSource {
+    let confirmed: u64 = 0
+    for f in m.files {
+        for mark in marks {
+            if mark.path != f || mark.revision.is_empty() { continue }
+            if mark.revision != m.revision { return .Other }
+            confirmed += 1
+        }
+    }
+    if confirmed == m.files.len() { .Confirmed } else { .Unknown }
+}
+
+/// A file of the list that is in the volume, but whose origin this round has not looked up yet.
+pub fn next_unmarked(list: ModelList, volume: Vec<VolumeDir>, marks: Vec<FileMark>, round: u64) -> str {
+    for m in list.models {
+        for f in m.files {
+            let known = false
+            if volume_size(volume, f, mut known).is_none() { continue }
+            let done = false
+            for mark in marks {
+                if mark.path == f && mark.round == round { done = true }
+            }
+            if !done { return f.clone() }
+        }
+    }
+    ""
+}
+
+pub fn note_size(mut sizes: Vec<KnownSize>, repo: str, revision: str, first: str, bytes: u64) {
+    if bytes == 0 { return }
+    sizes.retain { k => k.repo != repo || k.revision != revision || k.first != first }
+    sizes.push(KnownSize { repo: repo.clone(), revision: revision.clone(), first: first.clone(), bytes })
+}
+
+// ---- Rows ----
+
+/// The state of the deployment, the files' origin and the rate are left to the caller.
+pub fn model_row(entry: ModelEntry, listed: bool, active: bool, s: Session, t: Track, d: Download, files: (FileState, u64), now_ns: u64) -> ModelRow {
+    let ours = listed && d.id == entry.id
+    let (gpu, usd) = running_price(t)
+    ModelRow {
+        entry: model_copy(entry),
+        listed,
+        active,
+        status: s.status,
+        containers: s.metrics.containers,
+        uptime_seconds: s.metrics.uptime_seconds,
+        run_seconds: s.run_seconds,
+        cost_usd: s.cost_usd,
+        usd_per_hour: .None,
+        running_gpu: gpu,
+        running_usd_per_hour: usd,
+        woken: s.woken,
+        unsure: s.unsure,
+        guarding: t.guard_until_ns.is_some() && !s.stopping,
+        starting: s.starting,
+        stopping: s.stopping,
+        stop_seconds: s.stop_seconds,
+        stop_detail: s.stop_detail.clone(),
+        stop_error: s.stop_error.clone(),
+        deploying: s.deploying,
+        deploy_seconds: s.deploy_seconds,
+        deploy_line: s.deploy_line.clone(),
+        deploy_error: s.deploy_error.clone(),
+        notice: s.notice.clone(),
+        redeploy: false,
+        files: files.0,
+        file_bytes: files.1,
+        downloading: ours && d.running,
+        download_cancelling: ours && d.running && d.cancel_ns.is_some(),
+        download_seconds: if ours && d.running { (now_ns - std.num.min(now_ns, d.began_ns)) / SECOND_NS } else { 0 },
+        download_line: if ours { d.line.clone() } else { "" },
+        download_error: if ours { d.error.clone() } else { "" },
+    }
+}
+
+/// Stands for the entry of an app that still runs but is no longer in the list.
+pub fn unlisted_entry(app: str) -> ModelEntry {
+    ModelEntry { id: "", name: app.clone(), app: app.clone(), repo: "", revision: "", files: [], gpu: "", context: 0, scaledown: 0 }
+}
+
+// ---- For the form ----
+
+/// An entry for a chosen file, with free names and the GPU of `model_pick`; without a GPU
+/// if it fits on none, as the largest are too expensive to be chosen unasked. `bytes` is
+/// `HfFile.size`. The user may change everything before `Add`.
+pub fn propose_entry(m: ModelsState, repo: str, revision: str, files: Vec<str>, bytes: u64) -> ModelEntry {
+    let entry = model_suggest(m.list, repo, revision, files)
+    if bytes > 0 { entry.gpu = model_pick_gpu(bytes, entry.context, m.rates) ?? "" }
+    entry
+}
+
+/// A common open model whose repo, commit and files were looked up on 2026-12-28.
+pub struct ModelPreset {
+    pub entry: ModelEntry
+    pub bytes: u64
+}
+
+pub fn model_presets() -> Vec<ModelPreset> {
+    [
+        preset("qwen3.5-9b", "Qwen3.5 9B", "unsloth/Qwen3.5-9B-GGUF", "3885219b6810b007914f3a7950a8d1b469d598a5", ["Qwen3.5-9B-Q4_K_M.gguf"], 5_680_522_464, 65_536),
+        preset("gpt-oss-20b", "gpt-oss 20B", "ggml-org/gpt-oss-20b-GGUF", "41e8a94d15d62070b36cf4553a0250717ecf46b8", ["gpt-oss-20b-MXFP4.gguf"], 12_109_566_624, 32_768),
+        preset("qwen3.8-27b", "Qwen3.8 27B", "unsloth/Qwen3.8-27B-GGUF", "4af51b3542f775b0a8e4b310bfb3f17e01c306c9", ["Qwen3.8-27B-UD-Q4_K_M.gguf"], 16_564_259_744, 65_536),
+        preset("gemma-4-31b", "Gemma 4 31B", "unsloth/gemma-4-31B-it-GGUF", "c1ac76e99d5513b141e8adde7288b85c3f9c32ec", ["gemma-4-31B-it-Q4_K_M.gguf"], 18_323_733_440, 65_536),
+        preset("qwen3-coder-next", "Qwen3 Coder Next 80B", "Qwen/Qwen3-Coder-Next-GGUF", "b82fb7382639d97b38fa7672e526c760c2fb358e", [
+            "Qwen3-Coder-Next-Q4_K_M/Qwen3-Coder-Next-Q4_K_M-00001-of-00004.gguf",
+            "Qwen3-Coder-Next-Q4_K_M/Qwen3-Coder-Next-Q4_K_M-00002-of-00004.gguf",
+            "Qwen3-Coder-Next-Q4_K_M/Qwen3-Coder-Next-Q4_K_M-00003-of-00004.gguf",
+            "Qwen3-Coder-Next-Q4_K_M/Qwen3-Coder-Next-Q4_K_M-00004-of-00004.gguf",
+        ], 48_410_992_032, 65_536),
+    ]
+}
+
+priv fn preset(id: str, name: str, repo: str, revision: str, files: Vec<str>, bytes: u64, context: u64) -> ModelPreset {
+    ModelPreset {
+        entry: ModelEntry { id: id.clone(), name: name.clone(), app: id.replace(".", "-"), repo: repo.clone(), revision: revision.clone(), files: files.clone(), gpu: model_pick_gpu(bytes, context, GpuRates {}) ?? "L40S", context, scaledown: 120 },
+        bytes,
+    }
+}

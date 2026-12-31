@@ -1,0 +1,209 @@
+// A model's answer drawn as formatted Markdown: measured and broken into lines first, so that the
+// bubble can be as narrow as its content, then drawn.
+namespace dashboard
+
+// Indent per list level and per quote, and the least room for a list marker. Deeper levels look
+// alike.
+const LEVEL: f32 = 18.0
+const MARKER: f32 = 22.0
+const MAX_LEVELS: u64 = 6
+const CODE_PAD: f32 = 8.0
+// What the widths of single characters may be off from the width of the whole line.
+const SLACK: f32 = 4.0
+// A table with narrower columns is written as lines of "a | b".
+const COLUMN: f32 = 56.0
+const CELL_GAP: f32 = 10.0
+
+struct LaidBlock {
+    kind: BlockKind
+    quoted: bool
+    indent: f32
+    marker: str
+    lines: Vec<Vec<Piece>> = []
+    cells: Vec<Vec<Vec<Piece>>> = []
+    column: f32 = 0.0
+}
+
+/// An answer broken into lines for a given width.
+struct Laid {
+    blocks: Vec<LaidBlock> = []
+    marker: f32 = 0.0 // room for the widest list marker
+    width: f32 = 0.0 // of its widest line
+}
+
+fn measure_pieces(pieces: Vec<Piece>, kind: BlockKind, mut widths: Map<u64, f32>, mut v: ui.View<Msg>) {
+    for i in 0..pieces.len() {
+        let .Some(p) = pieces.get_view(i) else { break }
+        let face = text_face(kind, p.tone)
+        let size = text_size(kind, p.tone)
+        let at: u64 = 0
+        while at < p.text.len() {
+            let d = std.text.decode_char(p.text, at)
+            let cp: u32 = d.c
+            let next = at + d.len
+            let key = width_key(face, size, cp)
+            if cp != 10 && cp < MEASURED_BELOW && !widths.contains(key) {
+                widths.insert(key, v.measure_text(p.text[at..next], ui.Font.sized(size, face)))
+            }
+            at = next
+        }
+    }
+}
+
+fn line_width(line: Vec<Piece>, kind: BlockKind, mut widths: Map<u64, f32>, mut v: ui.View<Msg>) -> f32 {
+    let w: f32 = 0.0
+    for i in 0..line.len() {
+        if line.get_view(i) is .Some(p) {
+            let at: u64 = 0
+            while at < p.text.len() {
+                let d = std.text.decode_char(p.text, at)
+                let cp: u32 = d.c
+                at += d.len
+                let size = text_size(kind, p.tone)
+                w += widths.lookup(width_key(text_face(kind, p.tone), size, cp)) ?? size * 1.05
+            }
+        }
+    }
+    w
+}
+
+fn lay_out(text: str, width: f32, mut v: ui.View<Msg>) -> Laid {
+    let widths: Map<u64, f32> = Map.new()
+    let laid = Laid { marker: MARKER }
+    let blocks = markdown_blocks(text)
+    // One room for all markers, so that the items of a list start in one column.
+    for i in 0..blocks.len() {
+        if blocks.get_view(i) is .Some(b) && !b.marker.is_empty() {
+            let mark: Vec<Piece> = [Piece { text: b.marker.clone(), tone: .Plain }]
+            // Markers are captions: as small as code, in the regular face.
+            measure_pieces(mark, .Code, mut widths, mut v)
+            laid.marker = std.num.max(laid.marker, line_width(mark, .Code, mut widths, mut v) + 6.0)
+        }
+    }
+    for block in move blocks {
+        let MdBlock { kind, depth, quote, marker, pieces, cells } = move block
+        let levels = std.num.min(depth, MAX_LEVELS) + std.num.min(quote, MAX_LEVELS)
+        let indent: f32 = 0.0
+        for _ in 0..levels { indent += LEVEL }
+        // The marker stands in the last level of the indent.
+        if !marker.is_empty() && indent >= LEVEL { indent -= LEVEL }
+        let lead = if marker.is_empty() { indent } else { indent + laid.marker }
+        let room = std.num.max(width - lead - SLACK, 60.0)
+        let out = LaidBlock { kind, quoted: quote > 0, indent, marker }
+        if kind is .Row { .. } && !cells.is_empty() {
+            let n = cells.len()
+            let gaps: f32 = 0.0
+            let count: f32 = 0.0
+            for _ in 0..n {
+                count += 1.0
+                gaps += CELL_GAP
+            }
+            let column = (room - gaps) / count
+            if column < COLUMN {
+                let joined: Vec<Piece> = []
+                for i in 0..n {
+                    if i > 0 { joined.push(Piece { text: " | ", tone: .Aside }) }
+                    if cells.get_view(i) is .Some(cell) {
+                        for k in 0..cell.len() {
+                            if cell.get_view(k) is .Some(p) { joined.push(Piece { text: p.text.clone(), tone: p.tone }) }
+                        }
+                    }
+                }
+                measure_pieces(joined, kind, mut widths, mut v)
+                out.lines = wrap(joined, kind, room, widths)
+            } else {
+                out.column = column
+                for i in 0..n {
+                    if cells.get_view(i) is .Some(cell) {
+                        measure_pieces(cell, kind, mut widths, mut v)
+                        out.cells.push(wrap(cell, kind, column - SLACK, widths))
+                    }
+                }
+                laid.width = width
+            }
+        } else if !(kind is .Rule) {
+            measure_pieces(pieces, kind, mut widths, mut v)
+            let inner = if kind is .Code { room - CODE_PAD - CODE_PAD } else { room }
+            out.lines = wrap(pieces, kind, inner, widths)
+        }
+        if kind is .Rule { laid.width = width }
+        let extra = if kind is .Code { lead + SLACK + CODE_PAD + CODE_PAD } else { lead + SLACK }
+        for i in 0..out.lines.len() {
+            if out.lines.get_view(i) is .Some(l) {
+                laid.width = std.num.max(laid.width, line_width(l, kind, mut widths, mut v) + extra)
+            }
+        }
+        laid.blocks.push(move out)
+    }
+    laid
+}
+
+// Quoted text is faint: `ui` has no bar that grows with its neighbour.
+fn tone_color(kind: BlockKind, tone: Tone, quoted: bool) -> ui.Color {
+    match tone {
+        .Code => if kind is .Code { ink() } else { amber() }
+        .Aside => faint()
+        .Plain | .Bold | .Italic | .BoldItalic => if quoted { faint() } else { ink() }
+    }
+}
+
+// One row per line, one text per stretch of the same style.
+fn draw_lines(key: str, kind: BlockKind, quoted: bool, lines: Vec<Vec<Piece>>, mut v: ui.View<Msg>) {
+    v.col(key, ui.Box {}) { mut v =>
+        for i in 0..lines.len() {
+            let .Some(l) = lines.get_view(i) else { break }
+            if l.is_empty() {
+                v.col_ix(i, ui.Box { h: .Fixed { pt: text_size(kind, .Plain) + 4.0 } }) { mut _v => {} }
+                continue
+            }
+            v.row_ix(i, ui.Box { align: .Center }) { mut v =>
+                for k in 0..l.len() {
+                    if l.get_view(k) is .Some(p) {
+                        let st = v.style(ui.Style { color: .Some(tone_color(kind, p.tone, quoted)), font: ui.Font.sized(text_size(kind, p.tone), text_face(kind, p.tone)) })
+                        v.text("t$k", p.text, st)
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn draw_markdown(key: str, laid: Laid, mut v: ui.View<Msg>) {
+    v.col(key, ui.Box { gap: 6.0 }) { mut v =>
+        for i in 0..laid.blocks.len() {
+            let .Some(b) = laid.blocks.get_view(i) else { break }
+            v.row_ix(i, ui.Box {}) { mut v =>
+                if b.indent > 0.0 { v.rect("indent", ui.Box { w: .Fixed { pt: b.indent }, h: .Fixed { pt: 1.0 } }) }
+                if !b.marker.is_empty() {
+                    v.col("marker", ui.Box { w: .Fixed { pt: laid.marker } }) { mut v => caption("mark", b.marker, mut v) }
+                }
+                match b.kind {
+                    .Rule => {
+                        let thin = v.style(ui.Style { bg: .Some(outline()) })
+                        v.rect("rule", ui.Box { h: .Fixed { pt: 1.0 }, style: thin })
+                    }
+                    .Code => {
+                        // On the surface: the model's bubble has the colour of the ground.
+                        let st = v.style(ui.Style { bg: .Some(surface()), border: .Some(raised()), border_w: 1.0, pad: ui.Insets.all(CODE_PAD), radius: FIELD_RADIUS })
+                        v.col("code", ui.Box { style: st }) { mut v => draw_lines("lines", b.kind, b.quoted, b.lines, mut v) }
+                    }
+                    .Row { .. } => {
+                        if b.cells.is_empty() {
+                            draw_lines("lines", b.kind, b.quoted, b.lines, mut v)
+                        } else {
+                            v.row("cells", ui.Box { gap: CELL_GAP }) { mut v =>
+                                for c in 0..b.cells.len() {
+                                    if b.cells.get_view(c) is .Some(cell) {
+                                        v.col_ix(c, ui.Box { w: .Fixed { pt: b.column } }) { mut v => draw_lines("lines", b.kind, b.quoted, cell, mut v) }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .Text | .Heading { .. } => draw_lines("lines", b.kind, b.quoted, b.lines, mut v)
+                }
+            }
+            if b.kind is .Heading { .. } { v.describe_heading() }
+        }
+    }
+}

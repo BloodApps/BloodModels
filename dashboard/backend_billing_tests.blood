@@ -1,0 +1,128 @@
+const SUMMARY: str = r#"{"metered_cost":"0.525","billed_cost":"0E-8","adjustments":{"network_egress_allowance":"-0.015","credits":"-0.51000000"},"metered_cost_breakdown":{"volumes":"0E-8"}}"#
+const MONTH: str = r#"[{"object_id":"ap-3","description":"mein-modell","environment":"main","interval_start":"2026-12-28T00:00:00","cost":"0.25"},{"object_id":"ap-1","description":"qwen4-35b","cost":"0.5"},{"object_id":"ap-2","description":"qwen4-35b","cost":"0.25"}]"#
+const TODAY: str = r#"[{"description":"a","resource":"Network Egress","cost":"6.3E-7"},{"description":"a","resource":"L40S","cost":"0.5"},{"description":"b","resource":"Memory","cost":"0.25"},{"description":"b","resource":"L40S","cost":"0.5"}]"#
+const RATES: str = r#"{"gpu_hour_cost_l40s":"1.99000","mem_gib_hour_cost":"0.00800","cpu_hour_cost":"0.04730","gpu_hour_cost_a10g":"0.99","gpu_hour_cost_a100_40gb":"2.19","gpu_hour_cost_a100_80gb":"2.69","gpu_hour_cost_rtx6000":"3.39","gpu_hour_cost_h100":"4.29"}"#
+
+priv fn done(json: str) -> JobResult { .Exited { code: 0, stdout: json.clone() } }
+
+priv fn near(a: f64, b: f64) -> bool { a - b < 0.000001 && b - a < 0.000001 }
+
+test "a whole billing round" {
+    provide { std.sys.Env.Empty } {
+        let s = session_new()
+        let t = Track {}
+        begin_billing(mut s, mut t, 0)
+        assert s.billing.loading
+        assert t.billing_queue.len() == 4
+        for json in [SUMMARY, MONTH] { on_billing(mut s, mut t, done(json), 0) }
+        assert !s.billing.today_loaded
+        for json in [TODAY, RATES] { on_billing(mut s, mut t, done(json), 0) }
+        assert s.billing.today_loaded
+        let b = s.billing.clone()
+        assert b.loaded && !b.loading
+        assert b.error == ""
+        assert near(b.month_metered_usd, 0.525)
+        assert b.month_billed_usd == 0.0
+        assert near(b.credits_used_usd, 0.51)
+        assert near(b.credits_left_usd, 29.49)
+        assert b.month_by_app.len() == 2
+        assert b.month_by_app[0].label == "qwen4-35b"
+        assert near(b.month_by_app[0].cost_usd, 0.75)
+        assert near(b.today_usd, 1.25000063)
+        assert b.today_by_resource[0].label == "L40S"
+        assert b.today_by_resource[2].label == "Network Egress"
+        assert s.rate_from_modal
+        assert near(s.usd_per_hour, 1.99 + 0.256 + 0.0059125)
+        refresh(mut s, t, after(0, 42), 0)
+        assert s.billing.age_seconds == 42
+        begin_billing(mut s, mut t, after(0, 60))
+        assert t.billing_queue.len() == 3
+    }
+}
+
+test "today means the local day" {
+    assert billing_args(.Today) == ["billing", "report", "--for", "today", "--resolution", "h", "--tz", "local", "--show-resources", "--json"]
+}
+
+test "a configured rate is not replaced, but the prices of the other models are read" {
+    let s = session_with(30.0, .Some(0.5))
+    let t = Track {}
+    begin_billing(mut s, mut t, 0)
+    for json in [SUMMARY, MONTH, TODAY, RATES] { on_billing(mut s, mut t, done(json), 0) }
+    assert s.usd_per_hour == 0.5 && !s.rate_from_modal && s.rate_from_env
+    assert s.models.rates.known
+}
+
+test "the hourly rate follows the GPU" {
+    let rates = parse_rates(RATES)?
+    let base = 0.256 + 0.0059125
+    assert near(gpu_usd_per_hour(rates, "L40S") ?? 0.0, 1.99 + base)
+    assert near(gpu_usd_per_hour(rates, "A10") ?? 0.0, 0.99 + base)
+    assert near(gpu_usd_per_hour(rates, "A100") ?? 0.0, 2.19 + base)
+    assert near(gpu_usd_per_hour(rates, "A100-80GB") ?? 0.0, 2.69 + base)
+    assert near(gpu_usd_per_hour(rates, "RTX-PRO-6000") ?? 0.0, 3.39 + base)
+    assert near(gpu_usd_per_hour(rates, "H100!") ?? 0.0, 4.29 + base)
+    // The memory and CPU are the container's, however many GPUs it has.
+    assert near(gpu_usd_per_hour(rates, "L40S:2") ?? 0.0, 3.98 + base)
+    assert gpu_usd_per_hour(rates, "T4").is_none()
+    assert gpu_usd_per_hour(rates, "Quatsch").is_none()
+    assert gpu_usd_per_hour(GpuRates {}, "L40S").is_none()
+    let s = session_with(30.0, .None)
+    s.models.rates = rates.clone()
+    s.model.gpu = "A10"
+    apply_rate(mut s)
+    assert near(s.usd_per_hour, 0.99 + base) && s.rate_from_modal
+    s.model.gpu = "T4"
+    apply_rate(mut s)
+    assert s.usd_per_hour == DEFAULT_USD_PER_HOUR && !s.rate_from_modal
+}
+
+test "a second round does not start" {
+    provide { std.sys.Env.Empty } {
+        let s = session_new()
+        let t = Track {}
+        begin_billing(mut s, mut t, 0)
+        assert t.billing_queue.len() == 4
+        on_billing(mut s, mut t, done(SUMMARY), 0)
+        begin_billing(mut s, mut t, 0)
+        assert t.billing_queue.len() == 3
+    }
+}
+
+test "a failure keeps the older figures and is reported" {
+    provide { std.sys.Env.Empty } {
+        let s = session_new()
+        let t = Track {}
+        begin_billing(mut s, mut t, 0)
+        for json in [SUMMARY, MONTH, TODAY, RATES] { on_billing(mut s, mut t, done(json), 0) }
+        begin_billing(mut s, mut t, 1)
+        on_billing(mut s, mut t, done("kein JSON"), 1)
+        assert s.billing.loading
+        on_billing(mut s, mut t, .Exited { code: 1, stdout: "" }, 1)
+        on_billing(mut s, mut t, done("[]"), 1)
+        assert !s.billing.loading
+        assert s.billing.error == BILLING_FAILED
+        assert s.billing.loaded
+        assert near(s.billing.credits_used_usd, 0.51)
+        assert s.billing.month_by_app.len() == 2
+        assert s.billing.today_usd == 0.0
+        begin_billing(mut s, mut t, 2)
+        on_billing(mut s, mut t, .NotFound, 2)
+        assert !s.billing.loading
+        assert s.billing.error == BILLING_NO_MODAL
+    }
+}
+
+test "more used than included leaves zero, a positive credit entry counts as unused" {
+    provide { std.sys.Env.Empty } {
+        let s = session_new()
+        let t = Track {}
+        begin_billing(mut s, mut t, 0)
+        on_billing(mut s, mut t, done(SUMMARY.replace("-0.51000000", "-99")), 0)
+        assert s.billing.credits_left_usd == 0.0
+        begin_billing(mut s, mut t, 0)
+        t.billing_queue = [.Summary]
+        on_billing(mut s, mut t, done(SUMMARY.replace("-0.51000000", "0E-8")), 0)
+        assert s.billing.credits_used_usd == 0.0
+    }
+}

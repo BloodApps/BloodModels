@@ -1,0 +1,726 @@
+// The commands about several models against fake programs, see backend_tests.blood. Every fake
+// reads its answers from files in a folder of the test, so that they can change under way.
+
+const HUB_TOKEN: str = "hf_streng_vertraulich"
+
+/// Answers from `$D/apps`, `$D/containers`, `$D/info` and `$D/volume`; notes every call and what
+/// secrets its environment had. A stop takes effect when `$D/lazy` is missing.
+const FAKE_MODAL: str = r#"
+echo "$*" >>"$D/calls"
+env | grep -q -e vertraulich -e geheim && echo "$1 $2 $3" >>"$D/leaks"
+case "$1 $2" in
+'app list') cat "$D/apps";;
+'container list') cat "$D/containers";;
+'container stop') echo "$3" >>"$D/stops"
+  [ ! -e "$D/slow" ] || { rm "$D/slow"; exec sleep 20; }
+  [ ! -e "$D/fail" ] || { cat "$D/fail" >&2; exit 1; }
+  if [ -e "$D/one" ]; then sed -i "s/{[^{}]*\"container_id\":\"$3\"[^{}]*}//; s/,,/,/; s/\[,/[/; s/,]/]/" "$D/containers"
+  elif [ -e "$D/respawn" ]; then sed -i "s/\"container_id\":\"[^\"]*/\"container_id\":\"ta-r$(wc -l <"$D/stops")/" "$D/containers"
+  elif [ ! -e "$D/lazy" ]; then echo '[]' >"$D/containers"; fi;;
+'app stop') echo "$*" >>"$D/app-stops"; [ -e "$D/broken" ] && exit 1; echo '[]' >"$D/containers"; sed -i 's/"app-zwei","state":"deployed"/"app-zwei","state":"stopped"/' "$D/apps";;
+'server info') cat "$D/info-${3%/*}" 2>/dev/null || cat "$D/info" 2>/dev/null || exit 1;;
+'volume ls') cat "$D/volume" 2>/dev/null || exit 1;;
+'volume get') cat "$D/mark" 2>/dev/null || exit 1;;
+'deploy serve.py') env | grep '^MODEL_ID=' >"$D/deployed"; pwd >>"$D/deployed"; [ ! -e "$D/deploy" ] || . "$D/deploy";;
+'run -q') env | grep '^MODEL_' | sort >"$D/download"; . "$D/run";;
+*) exit 1;;
+esac
+"#
+
+/// Notes the address and answers from `$D/answer`.
+const FAKE_CURL: str = r#"
+grep '^url' >>"$D/urls"
+cat "$D/answer"
+"#
+
+const TWO_APPS: str = r#"[{"app_id":"ap-1","description":"qwen4-35b","state":"deployed"},{"app_id":"ap-2","description":"app-zwei","state":"deployed"}]"#
+
+priv fn put_in(dir: str, name: str, text: str) needs { std.sys.Fs } {
+    let _ = try std.sys.write_text("$dir/$name", text)
+}
+
+priv fn got(dir: str, name: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text("$dir/$name") ?? "" }
+
+/// Jobs with the two models of `MODELS_JSON`, both deployed and their files there.
+priv fn model_jobs(dir: str) -> Jobs needs { std.sys.Fs, std.sys.Env, std.sys.Env.TestControl } {
+    std.sys.Env.Test.set("PATH", "/usr/bin:/bin")
+    std.sys.Env.Test.set("VLLM_API_KEY", KEY)
+    std.sys.Env.Test.set("XDG_CONFIG_HOME", "$dir/config")
+    write_project(dir)
+    put_in(dir, "apps", TWO_APPS)
+    put_in(dir, "containers", "[]")
+    put_in(dir, "volume", r#"[{"filename":"a.gguf","type":"file","size":5},{"filename":"sub/b.gguf","type":"file","size":6}]"#)
+    put_in(dir, "answer", "{\"status\":\"ok\"}\n200")
+    put_in(dir, "run", "exit 0")
+    put_in(dir, "info-qwen4-35b", r#"{"server_url":"https://test--qwen4-35b-server.us-east.modal.direct"}"#)
+    let p = fakes("", "")
+    p.modal = ["sh", "-c", "D='$dir'\n$FAKE_MODAL", "fake-modal"]
+    p.curl = ["sh", "-c", "D='$dir'\n$FAKE_CURL", "fake-curl"]
+    p.base_url = ""
+    jobs_with(p)
+}
+
+priv fn row_of(s: Session, app: str) -> ModelRow {
+    for row in s.models.rows {
+        if row.entry.app == app { return row.clone() }
+    }
+    assert false
+    s.models.rows[0].clone()
+}
+
+priv fn tell(mut s: Session, mut jobs: Jobs, move command: ModelCommand) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    step(mut s, mut jobs, .Model { ask: move command })
+}
+
+test "a running model stays visible and can be stopped after another became active" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.with_prefix("dash")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let d = dir.path()
+        let s = session_new()
+        let jobs = model_jobs(d)
+        put_in(d, "containers", "[${container_row("ta-1", "ap-1", "qwen4-35b")}]")
+        assert check_until(mut s, mut jobs, 1000) { s => s.metrics.containers == 1 }
+        tell(mut s, mut jobs, .SetActive { id: "zwei" })
+        assert s.models.error == "" && s.models.changes == 1
+        assert s.model.app == "app-zwei" && s.metrics.containers == 0
+        assert row_of(s, "app-zwei").active && !row_of(s, "qwen4-35b").active
+        assert row_of(s, "qwen4-35b").containers == 1
+        // "Stoppen" of the active model does not touch the other one.
+        assert check_until(mut s, mut jobs, 1000) { s => s.status is .Off }
+        step(mut s, mut jobs, .Stop)
+        assert check_until(mut s, mut jobs, 1000) { s => !s.stopping }
+        assert got(d, "stops") == ""
+        tell(mut s, mut jobs, .Stop { app: "qwen4-35b" })
+        assert row_of(s, "qwen4-35b").stopping && !s.stopping
+        assert check_until(mut s, mut jobs, 1000) { s => !row_of(s, "qwen4-35b").stopping }
+        assert got(d, "stops") == "ta-1\n"
+        assert row_of(s, "qwen4-35b").containers == 0 && row_of(s, "qwen4-35b").status is .Off
+        shutdown(move jobs)
+        assert got(d, "models.json").contains("\"active\": \"zwei\"") || got(d, "models.json").contains("\"active\":\"zwei\"")
+    }
+}
+
+test "a stop goes on when the active model changes, and when the window closes" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.with_prefix("dash")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let d = dir.path()
+        let s = session_new()
+        let jobs = model_jobs(d)
+        put_in(d, "lazy", "")
+        put_in(d, "containers", "[${container_row("ta-1", "ap-1", "qwen4-35b")}]")
+        assert check_until(mut s, mut jobs, 1000) { s => s.metrics.containers == 1 }
+        step(mut s, mut jobs, .Stop)
+        tell(mut s, mut jobs, .SetActive { id: "zwei" })
+        assert !s.stopping && row_of(s, "qwen4-35b").stopping
+        // Modal takes the command, but the container stays: it is sent again.
+        for _ in 0..1000 {
+            step(mut s, mut jobs, .Tick)
+            std.sys.Clock.Test.advance(std.time.seconds(1))
+            wait_really()
+            if got(d, "stops").lines().len() >= 2 { break }
+        }
+        assert got(d, "stops").starts_with("ta-1\nta-1\n")
+        assert row_of(s, "qwen4-35b").stopping && !s.stopping
+        let before = got(d, "stops").lines().len()
+        shutdown(move jobs)
+        for _ in 0..400 {
+            wait_really()
+            if got(d, "stops").lines().len() > before { break }
+        }
+        assert got(d, "stops").lines().len() > before
+    }
+}
+
+test "a download with the name of the app is no server and is never stopped" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.with_prefix("dash")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let d = dir.path()
+        let s = session_new()
+        let jobs = model_jobs(d)
+        assert check_until(mut s, mut jobs, 1000) { s => s.status is .Off }
+        // The app list that explains the new id may only come after the container.
+        put_in(d, "containers", "[${container_row("ta-run", "ap-run", "qwen4-35b")}]")
+        put_in(d, "apps", TWO_APPS.replace("]", ",{\"app_id\":\"ap-run\",\"description\":\"qwen4-35b\",\"state\":\"ephemeral\"}]"))
+        step(mut s, mut jobs, .Stop)
+        for _ in 0..200 {
+            step(mut s, mut jobs, .Tick)
+            assert s.metrics.containers == 0
+            std.sys.Clock.Test.advance(std.time.seconds(1))
+            wait_really()
+        }
+        assert !s.stopping && s.status is .Off && got(d, "stops") == ""
+        // A new deployment, seen in the container list first.
+        put_in(d, "containers", "[${container_row("ta-run", "ap-run", "qwen4-35b")},${container_row("ta-9", "ap-9", "qwen4-35b")}]")
+        put_in(d, "apps", got(d, "apps").replace("ap-1", "ap-9"))
+        std.sys.Clock.Test.advance(std.time.seconds(STOP_GUARD_S.to_i64()))
+        assert check_until(mut s, mut jobs, 1000) { s => s.metrics.containers == 1 }
+        shutdown(move jobs)
+        assert !got(d, "stops").contains("ta-run")
+    }
+}
+
+test "containers of an unknown app id make the list unreadable, not empty" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.with_prefix("dash")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let d = dir.path()
+        let s = session_new()
+        let jobs = model_jobs(d)
+        put_in(d, "apps", "kein JSON")
+        put_in(d, "containers", "[${container_row("ta-1", "ap-1", "qwen4-35b")}]")
+        assert check_until(mut s, mut jobs, 1000) { s => s.notice == NOTICE_UNSURE }
+        assert s.status is .Unknown && s.unsure == 1
+        // The other app is not concerned.
+        assert row_of(s, "app-zwei").status is .Off
+        shutdown(move jobs)
+    }
+}
+
+test "starting another model makes it active and only asks the address Modal names" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.with_prefix("dash")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let d = dir.path()
+        let s = session_new()
+        let jobs = model_jobs(d)
+        tell(mut s, mut jobs, .Start { id: "zwei" })
+        assert s.model.id == "zwei" && s.starting && s.model.url == ""
+        // Modal does not know it: the start ends, and nothing was sent anywhere.
+        assert check_until(mut s, mut jobs, 1000) { s => !s.starting }
+        assert s.wake_error == NOTICE_NO_URL && got(d, "urls") == ""
+        put_in(d, "info", r#"{"server_url":"https://test--app-zwei-server.modal.direct"}"#)
+        tell(mut s, mut jobs, .Start { id: "zwei" })
+        assert check_until(mut s, mut jobs, 1000) { s => !s.starting }
+        assert s.wake_error == "" && s.model.url == "https://test--app-zwei-server.modal.direct"
+        assert got(d, "urls").contains("https://test--app-zwei-server.modal.direct/health")
+        assert !got(d, "urls").contains("qwen4")
+        assert got(d, "calls").contains("server info app-zwei/Server --json")
+        shutdown(move jobs)
+    }
+}
+
+test "an answer of the old server does not count for the new model" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.with_prefix("dash")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let d = dir.path()
+        let s = session_new()
+        let jobs = model_jobs(d)
+        jobs.programs.curl = ["sh", "-c", "cat >/dev/null; echo x >>'$d/asked'; sleep 0.2; printf '{\"choices\":[{\"message\":{\"content\":\"alt\"}}]}\\n200'"]
+        step(mut s, mut jobs, .Send { text: "Hallo" })
+        for _ in 0..1000 {
+            step(mut s, mut jobs, .Tick)
+            wait_really()
+            if got(d, "asked") != "" { break }
+        }
+        assert got(d, "asked") != "" && s.sending
+        tell(mut s, mut jobs, .SetActive { id: "zwei" })
+        assert !s.sending
+        for _ in 0..80 {
+            step(mut s, mut jobs, .Tick)
+            wait_really()
+        }
+        assert s.chat.len() == 2 && s.chat[1].text == CHAT_SWITCHED
+        assert !(s.status is .Ready) && s.key.server is .Unknown
+        shutdown(move jobs)
+    }
+}
+
+test "a model without its files is not woken" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.with_prefix("dash")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let d = dir.path()
+        let s = session_new()
+        let jobs = model_jobs(d)
+        put_in(d, "volume", "[]")
+        assert check_until(mut s, mut jobs, 1000) { s => row_of(s, "qwen4-35b").files is .Missing && s.status is .Off }
+        step(mut s, mut jobs, .Start)
+        assert !s.starting && s.wake_error.contains("herunterladen")
+        step(mut s, mut jobs, .Send { text: "Hallo" })
+        assert !s.sending && s.chat.is_empty()
+        put_in(d, "volume", r#"[{"filename":"a.gguf","type":"file","size":5}]"#)
+        tell(mut s, mut jobs, .CheckFiles)
+        assert check_until(mut s, mut jobs, 1000) { s => row_of(s, "qwen4-35b").files is .Present }
+        assert row_of(s, "qwen4-35b").file_bytes == 5
+        step(mut s, mut jobs, .Start)
+        assert s.starting
+        shutdown(move jobs)
+    }
+}
+
+test "only the download gets the token, and no secret shows" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.with_prefix("dash")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let d = dir.path()
+        let s = session_new()
+        let jobs = model_jobs(d)
+        std.sys.Env.Test.set("HF_TOKEN", "hf_umgebung_vertraulich")
+        std.sys.Env.Test.set("MODEL_HF_TOKEN", "hf_fremd_vertraulich")
+        tell(mut s, mut jobs, .Download { id: "zwei" })
+        assert check_until(mut s, mut jobs, 1000) { s => !row_of(s, "app-zwei").downloading }
+        assert got(d, "download") == "MODEL_HF_TOKEN=hf_umgebung_vertraulich\nMODEL_ID=zwei\n"
+        assert s.models.token is .Environment
+        // A typed token goes first. More output than fits into a pipe, and then a failure.
+        tell(mut s, mut jobs, .SetToken { text: " $HUB_TOKEN " })
+        assert s.models.token is .Typed
+        put_in(d, "run", "head -c 300000 /dev/zero | tr '\\0' 'x'; echo; echo \"Token $$MODEL_HF_TOKEN abgelehnt\" >&2; exit 1")
+        tell(mut s, mut jobs, .Download { id: "zwei" })
+        assert row_of(s, "app-zwei").downloading && !row_of(s, "qwen4-35b").downloading
+        tell(mut s, mut jobs, .Download { id: "qwen4-35b" })
+        assert s.models.error != ""
+        tell(mut s, mut jobs, .Remove { id: "zwei" })
+        assert s.models.error != "" && s.models.list.models.len() == 2
+        // Another token does not make the one in use less secret.
+        tell(mut s, mut jobs, .SetToken { text: "" })
+        assert check_until(mut s, mut jobs, 1000) { s => !row_of(s, "app-zwei").downloading }
+        let failed = row_of(s, "app-zwei").download_error
+        assert failed.starts_with("Der Download ist fehlgeschlagen") && !failed.contains("vertraulich")
+        assert got(d, "download") == "MODEL_HF_TOKEN=$HUB_TOKEN\nMODEL_ID=zwei\n"
+        tell(mut s, mut jobs, .Deploy { id: "zwei" })
+        assert row_of(s, "app-zwei").deploying && !s.deploying
+        assert check_until(mut s, mut jobs, 1000) { s => !row_of(s, "app-zwei").deploying }
+        assert row_of(s, "app-zwei").deploy_error == "" && s.model.id == "qwen4-35b"
+        assert got(d, "deployed").starts_with("MODEL_ID=zwei\n")
+        shutdown(move jobs)
+        for line in got(d, "leaks").lines() { assert line == "run -q serve.py::download" }
+        assert got(d, "calls").contains("run -q serve.py::download") && !got(d, "calls").contains("vertraulich")
+        assert !got(d, "models.json").contains("vertraulich")
+    }
+}
+
+test "a cancelled download is asked to end first" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Random.Live } {
+        for listens in [true, false] {
+            let dir = std.r#test.TempDir.with_prefix("dash")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let d = dir.path()
+            let s = session_new()
+            let jobs = model_jobs(d)
+            put_in(d, "run", if listens { "trap 'echo x >\"$$D/ended\"; exit 130' INT; echo los; while :; do sleep 0.01; done" } else { "trap '' INT; echo los; while :; do sleep 0.01; done" })
+            tell(mut s, mut jobs, .Download { id: "zwei" })
+            assert check_until(mut s, mut jobs, 1000) { s => row_of(s, "app-zwei").download_line == "los" }
+            tell(mut s, mut jobs, .CancelDownload)
+            assert row_of(s, "app-zwei").download_cancelling
+            if listens {
+                for _ in 0..1000 {
+                    step(mut s, mut jobs, .Tick)
+                    wait_really()
+                    if !row_of(s, "app-zwei").downloading { break }
+                }
+                assert got(d, "ended") == "x\n"
+            } else {
+                assert check_until(mut s, mut jobs, 100) { s => !row_of(s, "app-zwei").downloading }
+            }
+            assert row_of(s, "app-zwei").download_error == "Der Download wurde abgebrochen."
+            shutdown(move jobs)
+        }
+    }
+}
+
+test "a list longer than a pipe holds is read to its end" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.with_prefix("dash")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let d = dir.path()
+        let s = session_new()
+        let jobs = model_jobs(d)
+        let rows = "["
+        for i in 0..3000 { rows.push("${container_row("ta-x$i", "ap-other", "etwas-anderes")},") }
+        rows.push("${container_row("ta-1", "ap-1", "qwen4-35b")}]")
+        assert rows.len() > 200_000
+        put_in(d, "containers", rows)
+        assert check_until(mut s, mut jobs, 1000) { s => s.metrics.containers == 1 }
+        shutdown(move jobs)
+    }
+}
+
+test "the list is changed only where nothing gets out of sight" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.with_prefix("dash")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let d = dir.path()
+        let s = session_new()
+        let jobs = model_jobs(d)
+        put_in(d, "containers", "[${container_row("ta-2", "ap-2", "app-zwei")}]")
+        // Before the first container list nobody knows what runs.
+        tell(mut s, mut jobs, .Remove { id: "zwei" })
+        assert s.models.error.contains("noch nicht bekannt")
+        assert check_until(mut s, mut jobs, 1000) { s => row_of(s, "app-zwei").containers == 1 }
+        tell(mut s, mut jobs, .Remove { id: "zwei" })
+        assert s.models.error.contains("app-zwei")
+        let entry = model_copy(row_of(s, "app-zwei").entry)
+        entry.app = "app-neu"
+        tell(mut s, mut jobs, .Edit { id: "zwei", entry: model_copy(entry) })
+        assert s.models.error != "" && s.models.changes == 0
+        entry.app = "app-zwei"
+        entry.name = "Neuer Name"
+        tell(mut s, mut jobs, .Edit { id: "zwei", entry: model_copy(entry) })
+        assert s.models.error == "" && s.models.changes == 1 && row_of(s, "app-zwei").entry.name == "Neuer Name"
+        // Another program takes it out of the file: it stays in sight as long as it runs.
+        put_in(d, "models.json", got(d, "models.json").replace("app-zwei", "app-drei"))
+        assert check_until(mut s, mut jobs, 1000) { s => s.models.rows.len() == 3 }
+        assert !row_of(s, "app-zwei").listed && row_of(s, "app-zwei").containers == 1
+        tell(mut s, mut jobs, .Stop { app: "app-zwei" })
+        assert check_until(mut s, mut jobs, 1000) { s => row_of(s, "app-zwei").containers == 0 }
+        put_in(d, "models.json", "kaputt")
+        assert check_until(mut s, mut jobs, 1000) { s => s.models.list_error != "" }
+        assert s.models.list.models.len() == 2 && s.model.id == "qwen4-35b"
+        shutdown(move jobs)
+    }
+}
+
+test "words are searched, a pasted address opens the repo with its sizes" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.with_prefix("dash")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let d = dir.path()
+        let s = session_new()
+        let p = fakes("exit 1", "cfg=$$(cat); case \"$$*$$(env)\" in *vertraulich*) exit 90;; esac; case \"$$cfg\" in *vertraulich*) ;; *) exit 91;; esac; case \"$$cfg\" in *search=*) printf '[{\"id\":\"o/b\"}]\\n\\n200';; *) printf '{\"sha\":\"$HF_TEST_SHA\",\"id\":\"o/b\",\"siblings\":[{\"rfilename\":\"b-Q4_K_M.gguf\",\"size\":77}]}\\n\\n200';; esac")
+        write_project(d)
+        let jobs = jobs_with(p)
+        tell(mut s, mut jobs, .SetToken { text: HUB_TOKEN })
+        tell(mut s, mut jobs, .Search { text: "qwen klein" })
+        assert s.models.searching
+        assert check_until(mut s, mut jobs, 1000) { s => !s.models.searching }
+        assert s.models.search_error == "" && s.models.hits.len() == 1 && s.models.hits[0].repo == "o/b"
+        tell(mut s, mut jobs, .OpenRepo { repo: "o/b" })
+        assert check_until(mut s, mut jobs, 1000) { s => s.models.repo.is_some() }
+        assert s.models.hits.len() == 1
+        tell(mut s, mut jobs, .Search { text: "https://huggingface.co/o/b/blob/main/b-Q4_K_M.gguf" })
+        assert s.models.repo.is_none() && s.models.repo_path == "b-Q4_K_M.gguf"
+        assert check_until(mut s, mut jobs, 1000) { s => s.models.repo.is_some() }
+        if s.models.repo is .Some(repo) {
+            let entry = propose_entry(s.models, repo.repo, repo.revision, repo.files[0].files, repo.files[0].size)
+            tell(mut s, mut jobs, .Add { entry: model_copy(entry) })
+            assert s.models.error == "" && row_of(s, entry.app).file_bytes == 77
+        }
+        tell(mut s, mut jobs, .Search { text: "https://evil.example/o/b" })
+        assert !s.models.searching && s.models.search_error != ""
+        tell(mut s, mut jobs, .CloseSearch)
+        assert s.models.search_error == "" && s.models.hits.is_empty()
+        tell(mut s, mut jobs, .SetToken { text: "a b" })
+        assert s.models.error != "" && s.models.token is .Typed
+        tell(mut s, mut jobs, .SetToken { text: "" })
+        assert s.models.token is .Missing
+        shutdown(move jobs)
+    }
+}
+
+test "the list holds the containers of every app, and an ended one leaves it" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.with_prefix("dash")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let d = dir.path()
+        let s = session_new()
+        let jobs = model_jobs(d)
+        put_in(d, "containers", "[${container_row("ta-2", "ap-2", "app-zwei")},${container_row("ta-1", "ap-1", "qwen4-35b")},${container_row("ta-3", "ap-1", "qwen4-35b")}]")
+        assert check_until(mut s, mut jobs, 1000) { s => s.containers.len() == 3 }
+        // The active model's first.
+        assert s.containers[0].id == "ta-1" && s.containers[1].id == "ta-3" && s.containers[2].id == "ta-2"
+        assert s.containers[2].model == row_of(s, "app-zwei").entry.name
+        // The fake Modal names no rates.
+        assert s.containers[2].usd_per_hour.is_none() && s.containers[2].cost_usd.is_none()
+        assert !s.containers_stale
+        put_in(d, "containers", "[${container_row("ta-2", "ap-2", "app-zwei")}]")
+        assert check_until(mut s, mut jobs, 1000) { s => s.containers.len() == 1 }
+        assert s.containers[0].id == "ta-2" && s.metrics.containers == 0
+        shutdown(move jobs)
+    }
+}
+
+test "the list says when it is old or incomplete, and a stop ends both containers as before" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.with_prefix("dash")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let d = dir.path()
+        let s = session_new()
+        let jobs = model_jobs(d)
+        put_in(d, "lazy", "")
+        let two = "[${container_row("ta-1", "ap-1", "qwen4-35b")},${container_row("ta-3", "ap-1", "qwen4-35b")}]"
+        put_in(d, "containers", two)
+        assert check_until(mut s, mut jobs, 1000) { s => s.containers.len() == 2 }
+        put_in(d, "containers", "kaputt")
+        assert check_until(mut s, mut jobs, 1000) { s => s.containers_stale }
+        assert s.containers.len() == 2
+        put_in(d, "containers", two)
+        assert check_until(mut s, mut jobs, 1000) { s => !s.containers_stale }
+        put_in(d, "containers", "[${container_row("ta-9", "ap-neu", "app-zwei")}]")
+        assert check_until(mut s, mut jobs, 1000) { s => s.containers_unsure == 1 }
+        put_in(d, "containers", two)
+        assert check_until(mut s, mut jobs, 1000) { s => s.containers_unsure == 0 && s.containers.len() == 2 }
+        step(mut s, mut jobs, .Stop)
+        assert check_until(mut s, mut jobs, 1000) { _ => got(d, "stops").contains("ta-1") && got(d, "stops").contains("ta-3") }
+        assert s.stopping && s.containers.len() == 2
+        put_in(d, "containers", "[]")
+        assert check_until(mut s, mut jobs, 1000) { s => !s.stopping }
+        assert s.containers.is_empty() && !got(d, "app-stops").contains("app")
+        shutdown(move jobs)
+    }
+}
+
+priv fn one_of(s: Session, id: str) -> Option<RunningContainer> {
+    for c in s.containers {
+        if c.id == id { return .Some(c.clone()) }
+    }
+    .None
+}
+
+priv fn stop_state(s: Session, id: str) -> SingleStop { if one_of(s, id) is .Some(c) { c.stop } else { .Idle } }
+
+priv fn stop_failure(s: Session, id: str) -> str { if one_of(s, id) is .Some(c) { c.stop_error.clone() } else { "" } }
+
+/// Two containers of the active app and one of the other one.
+priv fn three_containers() -> str {
+    "[${container_row("ta-1", "ap-1", "qwen4-35b")},${container_row("ta-3", "ap-1", "qwen4-35b")},${container_row("ta-2", "ap-2", "app-zwei")}]"
+}
+
+/// Lets `seconds` pass with a Tick each.
+priv fn pass(mut s: Session, mut jobs: Jobs, seconds: u64) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random } {
+    for _ in 0..seconds {
+        step(mut s, mut jobs, .Tick)
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        wait_really()
+    }
+}
+
+test "one container is stopped by itself, once, then two more of both apps" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.with_prefix("dash")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let d = dir.path()
+        let s = session_new()
+        let jobs = model_jobs(d)
+        put_in(d, "one", "")
+        put_in(d, "containers", three_containers())
+        assert check_until(mut s, mut jobs, 1000) { s => s.containers.len() == 3 }
+        step(mut s, mut jobs, .StopContainer { id: "ta-1" })
+        step(mut s, mut jobs, .StopContainer { id: "ta-1" })
+        step(mut s, mut jobs, .StopContainer { id: "ta-nicht-da" })
+        assert stop_state(s, "ta-1") is .Queued && stop_state(s, "ta-3") is .Idle
+        assert !s.stopping
+        assert check_until(mut s, mut jobs, 1000) { s => s.containers.len() == 2 }
+        assert got(d, "stops") == "ta-1\n"
+        assert one_of(s, "ta-3").is_some() && one_of(s, "ta-2").is_some()
+        assert s.metrics.containers == 1 && !s.stopping
+        // The second is pressed while the first is still under way.
+        step(mut s, mut jobs, .StopContainer { id: "ta-2" })
+        step(mut s, mut jobs, .StopContainer { id: "ta-3" })
+        step(mut s, mut jobs, .Tick)
+        assert stop_state(s, "ta-3") is .Stopping && stop_state(s, "ta-2") is .Queued
+        assert check_until(mut s, mut jobs, 1000) { s => s.containers.is_empty() }
+        pass(mut s, mut jobs, 40)
+        assert got(d, "stops").lines().len() == 3
+        assert got(d, "stops").contains("ta-2") && got(d, "stops").contains("ta-3")
+        assert !s.stopping && !row_of(s, "app-zwei").stopping && s.stop_error == ""
+        assert got(d, "app-stops") == ""
+        shutdown(move jobs)
+    }
+}
+
+test "a container stop that fails says why, is not repeated and never stops the app" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.with_prefix("dash")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let d = dir.path()
+        let s = session_new()
+        let jobs = model_jobs(d)
+        put_in(d, "one", "")
+        put_in(d, "fail", "Error: nicht erlaubt")
+        put_in(d, "containers", "[${container_row("ta-1", "ap-1", "qwen4-35b")}]")
+        assert check_until(mut s, mut jobs, 1000) { s => s.containers.len() == 1 }
+        for tries in 1u64..4 {
+            step(mut s, mut jobs, .StopContainer { id: "ta-1" })
+            assert stop_state(s, "ta-1") is .Queued && stop_failure(s, "ta-1") == ""
+            assert check_until(mut s, mut jobs, 1000) { s => stop_state(s, "ta-1") is .Idle }
+            assert stop_failure(s, "ta-1").contains("nicht erlaubt")
+            assert got(d, "stops").lines().len() == tries
+        }
+        // Longer than a Stop of the app would keep trying.
+        pass(mut s, mut jobs, 90)
+        assert got(d, "stops").lines().len() == 3 && got(d, "app-stops") == ""
+        assert !s.stopping && s.stop_error == ""
+        put_in(d, "fail", "Error: Container ta-1 is already stopped.")
+        step(mut s, mut jobs, .StopContainer { id: "ta-1" })
+        pass(mut s, mut jobs, 5)
+        assert stop_state(s, "ta-1") is .Stopping && stop_failure(s, "ta-1") == ""
+        // Accepted, but still listed: the button comes back.
+        pass(mut s, mut jobs, SINGLE_STOP_PATIENCE_S)
+        assert stop_state(s, "ta-1") is .Idle && stop_failure(s, "ta-1") == SINGLE_STOP_NO_EFFECT
+        assert got(d, "stops").lines().len() == 4 && got(d, "app-stops") == ""
+        shutdown(move jobs)
+    }
+}
+
+test "containers that come back after single stops are marked, and nothing else happens" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.with_prefix("dash")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let d = dir.path()
+        let s = session_new()
+        let jobs = model_jobs(d)
+        put_in(d, "respawn", "")
+        put_in(d, "containers", "[${container_row("ta-1", "ap-1", "qwen4-35b")}]")
+        assert check_until(mut s, mut jobs, 1000) { s => s.containers.len() == 1 }
+        assert !s.containers[0].new_since_stop
+        for tries in 1u64..4 {
+            let old = s.containers[0].id.clone()
+            step(mut s, mut jobs, .StopContainer { id: old })
+            assert check_until(mut s, mut jobs, 1000) { s => s.containers.len() == 1 && s.containers[0].id == "ta-r$tries" }
+            assert s.containers[0].new_since_stop && s.containers[0].stop is .Idle
+        }
+        assert dashboard.container_text(s.containers[0]).contains("· neu ·")
+        pass(mut s, mut jobs, 90)
+        assert got(d, "stops").lines().len() == 3 && got(d, "app-stops") == ""
+        assert !s.stopping && s.notice != NOTICE_STOPPED_GUARDING
+        shutdown(move jobs)
+    }
+}
+
+test "Stoppen of the app takes over a single stop that is under way" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.with_prefix("dash")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let d = dir.path()
+        let s = session_new()
+        let jobs = model_jobs(d)
+        put_in(d, "lazy", "")
+        put_in(d, "slow", "")
+        put_in(d, "containers", three_containers())
+        assert check_until(mut s, mut jobs, 1000) { s => s.containers.len() == 3 }
+        step(mut s, mut jobs, .StopContainer { id: "ta-1" })
+        assert check_until(mut s, mut jobs, 1000) { _ => got(d, "stops") == "ta-1\n" }
+        step(mut s, mut jobs, .Stop)
+        assert s.stopping
+        assert stop_state(s, "ta-1") is .WithApp && stop_state(s, "ta-3") is .WithApp
+        assert stop_state(s, "ta-2") is .Idle
+        step(mut s, mut jobs, .StopContainer { id: "ta-3" })
+        assert stop_state(s, "ta-3") is .WithApp
+        // The command of the single stop hangs; the app's Stop does not wait for it.
+        assert check_until(mut s, mut jobs, 15) { _ => got(d, "stops").contains("ta-3") }
+        put_in(d, "containers", "[]")
+        assert check_until(mut s, mut jobs, 1000) { s => !s.stopping }
+        pass(mut s, mut jobs, 60)
+        assert s.containers.is_empty() && s.stop_error == "" && got(d, "app-stops") == ""
+        shutdown(move jobs)
+    }
+}
+
+test "a window that closes right after a single stop leaves its command running" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.with_prefix("dash")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let d = dir.path()
+        let s = session_new()
+        let jobs = model_jobs(d)
+        put_in(d, "one", "")
+        put_in(d, "containers", three_containers())
+        assert check_until(mut s, mut jobs, 1000) { s => s.containers.len() == 3 }
+        step(mut s, mut jobs, .StopContainer { id: "ta-2" })
+        shutdown(move jobs)
+        for _ in 0..600 {
+            if !got(d, "stops").is_empty() { break }
+            wait_really()
+        }
+        assert got(d, "stops") == "ta-2\n"
+    }
+}
+
+test "after an accepted command nothing is claimed that no list has shown" {
+    for breakage in ["kaputt", "unsure"] {
+        provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Random.Live } {
+            let dir = std.r#test.TempDir.with_prefix("dash")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let d = dir.path()
+            let s = session_new()
+            let jobs = model_jobs(d)
+            put_in(d, "lazy", "")
+            put_in(d, "containers", "[${container_row("ta-1", "ap-1", "qwen4-35b")}]")
+            assert check_until(mut s, mut jobs, 1000) { s => s.containers.len() == 1 }
+            step(mut s, mut jobs, .StopContainer { id: "ta-1" })
+            put_in(d, "containers", if breakage == "kaputt" { "kaputt" } else { "[${container_row("ta-9", "ap-neu", "qwen4-35b")}]" })
+            pass(mut s, mut jobs, SINGLE_STOP_PATIENCE_S + 5)
+            assert stop_state(s, "ta-1") is .Idle && stop_failure(s, "ta-1") == SINGLE_STOP_UNKNOWN
+            assert got(d, "stops") == "ta-1\n" && got(d, "app-stops") == ""
+            shutdown(move jobs)
+        }
+    }
+}
+
+test "the mark for a new container goes after a few minutes, and a failed stop sets none" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Random.Live } {
+        let t = Track { seen: [] }
+        on_list_of(mut t, ["ta-1"], 100)
+        ask_single_stop(mut t, "ta-1")
+        assert next_single_stop(mut t).is_some()
+        on_single_stop(mut t, "ta-1", .Exited { code: 1, stdout: "" }, 0, 100)
+        on_list_of(mut t, ["ta-1", "ta-2"], 110)
+        assert !running_containers(t, "M", 110)[1].new_since_stop
+        ask_single_stop(mut t, "ta-1")
+        assert next_single_stop(mut t).is_some()
+        on_single_stop(mut t, "ta-1", .Exited { code: 0, stdout: "" }, 0, 120)
+        on_list_of(mut t, ["ta-2", "ta-3"], 130)
+        assert running_containers(t, "M", 130)[1].new_since_stop
+        assert !running_containers(t, "M", 130)[0].new_since_stop
+        assert !running_containers(t, "M", 130 + NEW_MARK_S)[1].new_since_stop
+    }
+}
+
+priv fn on_list_of(mut t: Track, ids: [str], wall_s: i64) {
+    let rows: Vec<str> = []
+    for id in ids { rows.push(container_row(id, "ap-1", "qwen4-35b")) }
+    t.app_ids = ["ap-1"]
+    let s = session_with(30.0, .None)
+    on_list(mut s, mut t, .Exited { code: 0, stdout: "[${std.text.join(rows, ",")}]" }, 0, wall_s)
+}
+
+test "Stoppen of the app still ends the app after single stops whose containers came back" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.with_prefix("dash")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let d = dir.path()
+        let s = session_new()
+        let jobs = model_jobs(d)
+        put_in(d, "respawn", "")
+        put_in(d, "containers", "[${container_row("ta-1", "ap-1", "qwen4-35b")}]")
+        assert check_until(mut s, mut jobs, 1000) { s => s.containers.len() == 1 }
+        for tries in 1u64..3 {
+            let old = s.containers[0].id.clone()
+            step(mut s, mut jobs, .StopContainer { id: old })
+            assert check_until(mut s, mut jobs, 1000) { s => s.containers.len() == 1 && s.containers[0].id == "ta-r$tries" }
+        }
+        assert got(d, "app-stops") == ""
+        step(mut s, mut jobs, .Stop)
+        assert check_until(mut s, mut jobs, 1000) { s => !s.stopping }
+        assert got(d, "app-stops") == "app stop ap-1 --yes\n"
+        assert s.containers.is_empty()
+        shutdown(move jobs)
+    }
+}
+
+test "a window that closes while a single stop runs sends its command again" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.with_prefix("dash")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let d = dir.path()
+        let s = session_new()
+        let jobs = model_jobs(d)
+        put_in(d, "one", "")
+        put_in(d, "slow", "")
+        put_in(d, "containers", three_containers())
+        assert check_until(mut s, mut jobs, 1000) { s => s.containers.len() == 3 }
+        step(mut s, mut jobs, .StopContainer { id: "ta-2" })
+        assert check_until(mut s, mut jobs, 1000) { _ => got(d, "stops") == "ta-2\n" }
+        assert stop_state(s, "ta-2") is .Stopping
+        shutdown(move jobs)
+        for _ in 0..600 {
+            if got(d, "stops").lines().len() > 1 { break }
+            wait_really()
+        }
+        assert got(d, "stops") == "ta-2\nta-2\n"
+    }
+}

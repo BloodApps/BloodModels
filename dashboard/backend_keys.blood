@@ -1,0 +1,996 @@
+// The API key: where it is kept, how it is replaced, and how it gets to Modal.
+//
+// The key in use comes from VLLM_API_KEY, else the system keyring (`secret-tool`), else a file only
+// the user can read, for systems without a keyring. A new key is first kept as pending, next to the
+// old one. It takes the old one's place once Modal has it, or when the user says the server knows it;
+// the old one then joins the previous keys, which can be brought back.
+//
+// The rule for all of this: no key that is stored gets overwritten or cleared unless it is also
+// stored in another slot, or the user has said to remove exactly that one. The previous keys are a
+// list for that reason. As `secret-tool` says "not found" for a locked keyring too, the keyring is
+// only written to after a dummy entry could be stored and read back, and the slots read after that.
+//
+// Several windows share these places. A change takes a lock, reads everything again and is only
+// carried out if the keys are still the ones the window showed.
+//
+// Inside the app only `KeyStore` holds clear keys. The one exception is `Session.key`, on request:
+// `shown` while the key is revealed, and `copy` until the window has taken it.
+
+const SERVICE: str = "modal-dashboard"
+const SECRET_NAME: str = "vllm-key"
+/// The file for `modal secret create`; the process id follows.
+pub const SECRET_FILE: str = "modal-dashboard-secret-"
+/// An unlock prompt needs a person.
+const KEYRING_MAX_S: u64 = 60
+const WRITE_MAX_S: u64 = 60
+/// A revealed key is hidden again after this time.
+pub const SHOW_MAX_S: u64 = 60
+const KEY_MAX_LEN: u64 = 1024
+
+pub const NOTICE_KEY_LOADING: str = "Der API-Schlüssel wird noch aus dem Schlüsselbund gelesen. Bitte gleich nochmals versuchen."
+pub const KEY_REFUSED_UNCONFIRMED: str = "Beim letzten Schreiben blieb offen, ob Modal den vorgemerkten Schlüssel hat. Bitte zuerst nochmals schreiben, nur lokal übernehmen oder verwerfen."
+pub const KEY_UNCONFIRMED: str = "Es ist unklar, ob Modal den neuen Schlüssel hat. Beide Schlüssel bleiben gespeichert. Nochmals schreiben schafft Klarheit."
+pub const KEY_UNREADABLE: str = "Beim letzten Schreiben blieb offen, ob Modal den vorgemerkten Schlüssel hat, und dieser lässt sich gerade nicht lesen. Den Schlüsselbund entsperren und «Neu einlesen». Bis dahin wird kein neuer Schlüssel vorgemerkt, damit er nicht verloren geht."
+pub const KEY_OTHER_WINDOW: str = "Ein anderes Dashboard-Fenster arbeitet gerade mit den Schlüsseln. Es wurde nichts geändert. Bitte gleich nochmals versuchen."
+pub const KEY_NO_FOLDER: str = "Der Konfigurationsordner lässt sich nicht beschreiben. Es wurde nichts geändert."
+pub const KEY_CHANGED: str = "Die gespeicherten Schlüssel haben sich inzwischen geändert, etwa durch ein anderes Fenster. Sie wurden neu eingelesen, sonst wurde nichts ausgeführt."
+pub const KEY_IN_USE: str = "Dieser Schlüssel ist hier bereits in Gebrauch."
+pub const KEY_IS_PENDING: str = "Dieser Schlüssel ist bereits vorgemerkt."
+pub const KEY_LOCKED: str = "Der Schlüsselbund ist gesperrt."
+pub const KEY_FOUND_ANOTHER: str = "Im Schlüsselbund lag ein anderer Schlüssel. Er steht jetzt unter den vorherigen."
+const IN_A_FILE: str = "Der Schlüssel liegt in einer Datei, die nur du lesen kannst, weil der Schlüsselbund nicht erreichbar ist"
+pub const KEY_NOT_SWAPPED: str = "Der bisherige Schlüssel liess sich nicht aufheben und bleibt deshalb in Gebrauch. Der neue bleibt vorgemerkt."
+pub const KEY_NO_RUNTIME_DIR: str = "XDG_RUNTIME_DIR ist nicht gesetzt. Ohne diesen privaten Ordner wird der Schlüssel nicht an Modal übergeben."
+pub const KEY_WRITTEN: str = "Modal hat den Schlüssel übernommen."
+pub const KEY_OUTPUT_HIDDEN: str = "Die Meldung wird nicht gezeigt, weil sie Teile des Schlüssels enthält."
+pub const KEY_OVERRIDDEN: str = "VLLM_API_KEY ist gesetzt und hat Vorrang. Der gespeicherte Schlüssel wird hier erst benutzt, wenn die Variable entfernt und das Dashboard neu gestartet ist."
+
+/// Where something is stored. `Previous` holds one key per line.
+@derive(Copy, Eq)
+pub enum Place {
+    Active
+    Pending
+    Previous
+    /// The dummy entry that shows whether the keyring can be used. Never in a file.
+    Probe
+}
+
+@derive(Copy)
+pub enum KeyOp {
+    Lookup { place: Place }
+    Store { place: Place }
+    /// `asked`: for the user, who has to know if a copy may be left in the keyring.
+    Clear { place: Place, asked: bool }
+}
+
+/// What a place holds in its file and in the keyring; empty if nothing usable.
+pub struct Found {
+    pub file: str
+    pub ring: str
+}
+
+pub struct KeyStore {
+    pub active: str = ""
+    pub active_in: KeySource = .Missing
+    pub pending: str = ""
+    /// `.Missing` with a pending key: it is only in memory, so it must not go to Modal.
+    pub pending_in: KeySource = .Missing
+    pub previous: Vec<str> = []
+    pub previous_in: KeySource = .Missing
+    /// The previous keys as they are being stored, and what is stored once they are safe.
+    pub keep: Vec<str> = []
+    pub next: Vec<Place> = []
+    /// The pending key that a new one replaces, until it is among the previous ones.
+    pub old_pending: str = ""
+    pub old_pending_in: KeySource = .Missing
+    /// The pending key is a previous one on its way back.
+    pub restoring: bool = false
+    /// The current reading began with a test of the keyring, so an empty slot is really empty.
+    pub verified: bool = false
+    pub probe: str = ""
+    pub found: Vec<Found> = []
+    /// This window holds the lock and may change what is stored.
+    pub locked: bool = false
+    /// A change that waits for the keys to be read again, and what they were before.
+    pub waiting: Option<KeyCommand> = .None
+    pub before: str = ""
+    /// Counts the changes of the key in use and of the server's key.
+    pub count: u64 = 0
+    pub settled_count: u64 = 0
+    /// The first look at the keyring and the files has begun, and has ended.
+    pub asked: bool = false
+    pub loaded: bool = false
+    pub queue: Vec<KeyOp> = []
+    pub running: Option<KeyOp> = .None
+    pub keyring_down: bool = false
+    pub down_why: str = ""
+    /// The pending key takes the active one's place as soon as that is saved.
+    pub promoting: bool = false
+    /// Modal may or may not have the pending key. A mark on disk outlives the app.
+    pub unconfirmed: bool = false
+    /// There is a mark, but no pending key to be found.
+    pub unreadable: bool = false
+    /// The key that `modal secret create` is writing.
+    pub writing: Option<KeySlot> = .None
+    pub secret_file: str = ""
+    pub work_began_ns: u64 = 0
+    pub write_max_s: u64 = WRITE_MAX_S
+    /// Wall-clock time of the last successful write: older containers have the old key.
+    pub written_s: Option<i64> = .None
+    pub written_key: str = ""
+    /// The server may have had that key before.
+    pub written_unsure: bool = false
+    /// A container from after the write refused the key.
+    pub refused_new: bool = false
+    pub show: Option<KeySlot> = .None
+    pub show_until_ns: u64 = 0
+    pub notice: str = ""
+    pub error: str = ""
+}
+
+// ---- Rules ----
+
+/// Why a key cannot be used; empty if it can.
+pub fn key_problem(key: str) -> str {
+    if key.is_empty() { return "Der Schlüssel ist leer." }
+    if key.len() > KEY_MAX_LEN { return "Der Schlüssel ist zu lang." }
+    for i in 0..key.len() {
+        let c = key.byte(i)
+        if c <= 32 || c >= 127 { return "Der Schlüssel darf nur Buchstaben, Ziffern und Satzzeichen ohne Umlaute enthalten, keine Leer- oder Steuerzeichen." }
+        // llama-server reads a comma as the end of one key and the start of another.
+        if c == ',' { return "Der Schlüssel darf kein Komma enthalten." }
+    }
+    ""
+}
+
+/// Dots, and the end of a key that is long enough to spare it.
+pub fn masked_key(key: str) -> str {
+    if key.is_empty() { return "" }
+    if key.len() < 16 { "••••••••" } else { "••••••••${key[key.len() - 4..]}" }
+}
+
+/// `text` for the window, unless it holds the key or a piece of it, even wrapped or framed.
+pub fn without_key(text: str, key: str) -> str {
+    let bare = printable_only(text)
+    let piece = std.num.min(8, key.len())
+    if piece > 0 {
+        for i in 0..key.len() - piece + 1 {
+            if bare.contains(key[i..i + piece]) { return KEY_OUTPUT_HIDDEN }
+        }
+    }
+    text.clone()
+}
+
+priv fn printable_only(text: str) -> str {
+    let kept: Vec<u8> = []
+    for line in plain_lines(text) {
+        for i in 0..line.len() {
+            let c = line.byte(i)
+            if c > 32 && c < 127 { kept.push(c) }
+        }
+    }
+    std.text.from_utf8_lossy(kept)
+}
+
+/// The key as a word for bash, zsh and fish 3.4 or newer, to be put in double quotes.
+pub fn key_shell(source: KeySource, file: str) -> str {
+    match source {
+        .Keyring => "$$(secret-tool lookup service $SERVICE slot active)"
+        .File => "$$(cat '${file.replace("'", "'\\''")}')"
+        _ => "$$VLLM_API_KEY"
+    }
+}
+
+/// What the user should do about the key; empty if nothing.
+pub fn key_advice(k: KeyState) -> str {
+    if k.unreadable { return KEY_UNREADABLE }
+    if k.unconfirmed { return KEY_UNCONFIRMED }
+    if k.restart_needed { return "Der laufende Server benutzt noch den alten Schlüssel. «Stoppen»; der nächste Start nimmt den neuen." }
+    if k.server is .Differs {
+        if k.redeploy { return "Auch ein neuer Container lehnt den Schlüssel ab, den Modal übernommen hat. Die App neu bereitstellen, damit sie das neue Secret liest." }
+        let cure = "Der Schlüssel hier und der auf dem Server sind verschieden. Den Schlüssel des Servers eingeben und nur lokal übernehmen, oder den eigenen nach Modal schreiben."
+        return if k.overridden { "$cure $KEY_OVERRIDDEN" } else { cure }
+    }
+    if k.overridden { KEY_OVERRIDDEN } else { "" }
+}
+
+pub fn is_key_busy(ks: KeyStore) -> bool {
+    !ks.loaded || ks.running.is_some() || !ks.queue.is_empty() || ks.writing.is_some() || ks.waiting.is_some()
+}
+
+priv fn place_name(place: Place) -> str {
+    match place {
+        .Active => "active"
+        .Pending => "pending"
+        .Previous => "previous"
+        .Probe => "probe"
+    }
+}
+
+priv fn place_file(place: Place) -> str { if place is .Active { "key" } else { "key-${place_name(place)}" } }
+
+priv fn set_active(mut ks: KeyStore, key: str, kept_in: KeySource) {
+    if ks.active != key { ks.count += 1 }
+    ks.active = key.clone()
+    ks.active_in = kept_in
+}
+
+priv fn set_pending(mut ks: KeyStore, key: str, kept_in: KeySource) {
+    ks.pending = key.clone()
+    ks.pending_in = kept_in
+}
+
+/// What a Store of `place` saves.
+priv fn stored_text(ks: KeyStore, place: Place) -> str {
+    match place {
+        .Active => ks.active.clone()
+        .Pending => ks.pending.clone()
+        .Previous => std.text.join(ks.keep, "\n")
+        .Probe => ks.probe.clone()
+    }
+}
+
+/// The usable keys of a stored text, one per line.
+priv fn keys_in(text: str) -> Vec<str> {
+    let keys: Vec<str> = []
+    for raw in text.lines() {
+        let key = raw.trim()
+        if key_problem(key).is_empty() { add_key(mut keys, key) }
+    }
+    keys
+}
+
+priv fn add_key(mut keys: Vec<str>, key: str) {
+    if !key.is_empty() && !keys.contains(key) { keys.push(key.clone()) }
+}
+
+priv fn add_keys(mut keys: Vec<str>, more: Vec<str>) {
+    for key in more { add_key(mut keys, key) }
+}
+
+/// All that a change relies on.
+priv fn key_print(ks: KeyStore) -> str {
+    "${ks.active}\n${ks.pending}\n${std.text.join(ks.previous, " ")}\n${ks.unconfirmed}\n${ks.unreadable}"
+}
+
+/// Whether a failed `modal secret create` certainly ended before it sent the key: a usage error
+/// (click ends with 2), or no login. Everything else may have reached Modal.
+pub fn is_before_upload(r: JobResult) -> bool {
+    match r {
+        .Exited { code: 2, .. } => true
+        .Exited { stdout, stderr, .. } => printable_only("$stdout\n$stderr").contains("Tokenmissing.Couldnotauthenticateclient")
+        _ => false
+    }
+}
+
+/// What the keyring said, or why it cannot be used.
+priv enum Ring {
+    Has { key: str }
+    Empty
+    Down { why: str }
+}
+
+/// `secret-tool` ends with 1 both for "not found" and for errors; only errors have a message.
+priv fn ring_answer(r: JobResult, key: str) -> Ring {
+    match r {
+        .Exited { code: 0, stdout, .. } => .Has { key: stdout.trim() }
+        .Exited { stderr, .. } => {
+            let said = tail_text(stderr, 2)
+            if said.is_empty() { .Empty } else { .Down { why: without_key(said, key) } }
+        }
+        .NotFound => .Down { why: "secret-tool wurde nicht gefunden." }
+        .TimedOut => .Down { why: "Der Schlüsselbund hat nicht rechtzeitig geantwortet." }
+        .Broken => .Down { why: "secret-tool wurde unerwartet beendet." }
+    }
+}
+
+// ---- Files ----
+
+/// The app's folder below the user's configuration; `.None` without a home.
+pub fn key_folder() -> Option<str> needs { std.sys.Env } {
+    let config = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
+    if config.starts_with("/") { return .Some(std.path.join(config, SERVICE)) }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.starts_with("/") { .Some("$home/.config/$SERVICE") } else { .None }
+}
+
+pub fn in_folder(name: str) -> str needs { std.sys.Env } {
+    if key_folder() is .Some(dir) { std.path.join(dir, name) } else { "" }
+}
+
+/// Creates the folder, or closes it to others if it exists.
+priv fn private_folder() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let .Some(dir) = key_folder() else { return .None }
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(dir) ?? "/")?
+        if !std.sys.Fs.exists(dir)? { std.sys.Fs.create_dir_mode(dir, 0o700)? }
+        let fd = std.sys.Fs.open(dir, .Read)?
+        let closed = (try std.sys.set_file_mode(fd, 0o700)).is_ok()
+        std.sys.Fs.close(move fd)?
+        if !closed { return .None }
+        .Some(dir)
+    } catch { std.sys.IoError { .. } => .None }
+}
+
+/// Replaces `name` in the private folder in one go; nobody else can read it at any time.
+pub fn write_private(name: str, text: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let .Some(dir) = private_folder() else { return false }
+    try {
+        let f = std.sys.AtomicFile.create(std.path.join(dir, name), 0o600)?
+        try { f.write_all(std.bytes.of_str(text))? } catch {
+            std.sys.IoError { .. } => {
+                std.sys.AtomicFile.abort(move f)
+                return false
+            }
+        }
+        std.sys.AtomicFile.commit_durable(move f, .Stable)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// Takes the lock for the saved keys, or says why not.
+priv fn take_keys(mut jobs: Jobs) -> str needs { std.sys.Fs, std.sys.Env } {
+    if jobs.keys.locked { return "" }
+    let .Some(dir) = private_folder() else { return KEY_NO_FOLDER }
+    try {
+        let got = std.sys.Fs.try_lock_path(std.path.join(dir, "key"))?
+        jobs.keys.locked = got.is_some()
+        if move std.mem.replace(mut jobs.key_lock, move got) is .Some(old) { old.release() }
+    } catch { std.sys.IoError { .. } => return KEY_NO_FOLDER }
+    if jobs.keys.locked { "" } else { KEY_OTHER_WINDOW }
+}
+
+pub fn free_keys(mut jobs: Jobs) needs { std.sys.Fs } {
+    if move std.mem.replace(mut jobs.key_lock, .None) is .Some(lock) { lock.release() }
+    jobs.keys.locked = false
+}
+
+/// Whether nothing is left at `path`.
+priv fn remove_file(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return true }
+    let _ = (try std.sys.Fs.remove(path)).ok()
+    !(std.sys.Fs.exists(path) ?? false)
+}
+
+const MARK: str = "write-unconfirmed"
+
+priv fn is_marked() -> bool needs { std.sys.Fs, std.sys.Env } {
+    let path = in_folder(MARK)
+    !path.is_empty() && (std.sys.Fs.exists(path) ?? false)
+}
+
+priv fn set_confirmed(mut ks: KeyStore) needs { std.sys.Fs, std.sys.Env } {
+    let _ = remove_file(in_folder(MARK))
+    ks.unconfirmed = false
+    ks.unreadable = false
+}
+
+/// The JSON file for Modal: new, and only for the user from its first moment.
+priv fn write_secret_file(path: str, key: str) -> bool needs { std.sys.Fs } {
+    try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
+        let text = "{\"VLLM_API_KEY\":\"${curl_quote(key)}\"}"
+        let written = (try std.sys.Fs.write_all(fd, std.bytes.of_str(text))).is_ok()
+        std.sys.Fs.close(move fd)?
+        written
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// Removes secret files of apps that were killed. One that is still running keeps its own.
+pub fn remove_leftovers() needs { std.sys.Fs, std.sys.Env } {
+    let dir = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
+    if !dir.starts_with("/") { return }
+    let me = std.sys.Fs.read_link("/proc/self") ?? ""
+    let my_name = std.sys.Fs.read_text("/proc/self/comm") ?? ""
+    for entry in std.sys.Fs.list(dir) ?? [] {
+        if !entry.name.starts_with(SECRET_FILE) { continue }
+        let pid = entry.name.replace(SECRET_FILE, "").replace(".json", "")
+        let id: Option<u64> = try std.num.parse_u64(pid)
+        let name = if id.is_some() { std.sys.Fs.read_text("/proc/$pid/comm") ?? "" } else { "" }
+        let in_use = pid != me && !name.is_empty() && name == my_name
+        if !in_use { let _ = remove_file(std.path.join(dir, entry.name)) }
+    }
+}
+
+// ---- Commands ----
+
+/// The key in use.
+pub fn active_key(ks: KeyStore) -> Option<str> needs { std.sys.Env } {
+    let from_env = (std.sys.Env.var("VLLM_API_KEY") ?? "").trim()
+    if !from_env.is_empty() { return .Some(from_env) }
+    if ks.active.is_empty() { .None } else { .Some(ks.active.clone()) }
+}
+
+/// Why nothing can be sent, or "".
+pub fn key_refusal(ks: KeyStore) -> str needs { std.sys.Env } {
+    if active_key(ks).is_some() { "" } else if ks.loaded { NOTICE_NO_KEY } else { NOTICE_KEY_LOADING }
+}
+
+pub fn key_command(mut s: Session, mut jobs: Jobs, move ask: KeyCommand, now_ns: u64, wall_s: i64) needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    match ask {
+        .Show { slot } => {
+            jobs.keys.show = .Some(slot)
+            jobs.keys.show_until_ns = after(now_ns, SHOW_MAX_S)
+            return
+        }
+        .Hide => {
+            jobs.keys.show = .None
+            return
+        }
+        .Copy { slot } => {
+            s.key.copy = clear_key(jobs.keys, slot)
+            return
+        }
+        .CancelWrite => {
+            if jobs.keys.writing.is_some() {
+                drop_child(mut jobs.key_write)
+                end_write(s, mut jobs.keys, .Broken, true, wall_s)
+            }
+            return
+        }
+        _ => {}
+    }
+    if is_key_busy(jobs.keys) { return }
+    jobs.keys.error = ""
+    jobs.keys.notice = ""
+    jobs.keys.show = .None
+    jobs.keys.work_began_ns = now_ns
+    if ask is .Reload {
+        // Without the lock this only reads.
+        let _ = take_keys(mut jobs)
+        ask_store(mut jobs.keys, false)
+        return
+    }
+    if ask is .Enter { text } {
+        let problem = key_problem(text.trim())
+        if !problem.is_empty() {
+            jobs.keys.error = problem
+            return
+        }
+    }
+    let refusal = take_keys(mut jobs)
+    if !refusal.is_empty() {
+        jobs.keys.error = refusal
+        return
+    }
+    jobs.keys.before = key_print(jobs.keys)
+    jobs.keys.waiting = .Some(move ask)
+    ask_store(mut jobs.keys, true)
+}
+
+/// Carries out the waiting change once the keys have been read again.
+priv fn run_waiting(s: Session, mut jobs: Jobs, wall_s: i64) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Random } {
+    if jobs.keys.waiting.is_none() || jobs.keys.running.is_some() || !jobs.keys.queue.is_empty() { return }
+    let .Some(ask) = move std.mem.replace(mut jobs.keys.waiting, .None) else { return }
+    let before = std.mem.replace(mut jobs.keys.before, "")
+    if before != key_print(jobs.keys) {
+        jobs.keys.error = KEY_CHANGED
+        return
+    }
+    match move ask {
+        .Generate => {
+            let bytes = std.sys.Random.bytes(32) catch { std.os.Errno { .. } => {
+                jobs.keys.error = "Das System hat keine Zufallszahlen geliefert. Es wurde kein Schlüssel erzeugt."
+                return
+            } }
+            new_pending(mut jobs.keys, std.enc.hex_str(bytes))
+        }
+        .Enter { text } => new_pending(mut jobs.keys, text.trim())
+        .WriteToModal => begin_write(s, mut jobs, wall_s)
+        .KeepLocally => promote(mut jobs.keys)
+        .Discard => discard_pending(mut jobs.keys, true)
+        .Restore { index } => restore(mut jobs.keys, index)
+        .DropPrevious { index } => drop_previous(mut jobs.keys, index)
+        .Forget => {
+            discard_pending(mut jobs.keys, true)
+            for place in [Place.Active, Place.Previous] { jobs.keys.queue.push(.Clear { place, asked: true }) }
+            set_active(mut jobs.keys, "", .Missing)
+            jobs.keys.previous = []
+            jobs.keys.previous_in = .Missing
+        }
+        _ => {}
+    }
+}
+
+/// The key of a slot; the one in use counts as the active one.
+priv fn clear_key(ks: KeyStore, slot: KeySlot) -> str needs { std.sys.Env } {
+    match slot {
+        .Active => active_key(ks) ?? ""
+        .Pending => ks.pending.clone()
+        .Previous { index } => if index < ks.previous.len() { ks.previous[index].clone() } else { "" }
+    }
+}
+
+/// Reads all places again. `verify` tests the keyring first, which is needed before any change:
+/// it may ask the user to unlock it.
+priv fn ask_store(mut ks: KeyStore, verify: bool) {
+    ks.keyring_down = false
+    ks.verified = verify
+    ks.found = []
+    if verify {
+        ks.probe = "test-${ks.work_began_ns}-${ks.count}"
+        ks.queue.push(.Store { place: .Probe })
+        ks.queue.push(.Lookup { place: .Probe })
+        ks.queue.push(.Clear { place: .Probe, asked: false })
+    }
+    // `finish_read` relies on this order.
+    for place in [Place.Active, Place.Pending, Place.Previous] { ks.queue.push(.Lookup { place }) }
+}
+
+/// Modal may have the pending key: replacing it could lose the only copy.
+priv fn is_pending_safe(mut ks: KeyStore) -> bool {
+    if ks.unreadable { ks.error = KEY_UNREADABLE }
+    if ks.unconfirmed { ks.error = KEY_REFUSED_UNCONFIRMED }
+    !ks.unreadable && !ks.unconfirmed
+}
+
+priv fn new_pending(mut ks: KeyStore, key: str) {
+    if !is_pending_safe(mut ks) { return }
+    if key == ks.active || key == ks.pending {
+        ks.notice = if key == ks.active { KEY_IN_USE } else { KEY_IS_PENDING }
+        return
+    }
+    ks.old_pending = ks.pending.clone()
+    ks.old_pending_in = ks.pending_in
+    set_pending(mut ks, key, .Missing)
+    let keep: Vec<str> = []
+    add_key(mut keep, ks.old_pending)
+    add_keys(mut keep, ks.previous)
+    save_previous(mut ks, move keep, [.Pending])
+}
+
+/// Saves the previous keys if they have changed, and only after that `next`.
+priv fn save_previous(mut ks: KeyStore, move keep: Vec<str>, move next: Vec<Place>) {
+    if keep.is_empty() || keep == ks.previous {
+        // An empty list is not worth a change: what is still stored is also in another slot.
+        for place in next { ks.queue.push(.Store { place }) }
+        return
+    }
+    ks.keep = move keep
+    ks.next = move next
+    ks.queue.push(.Store { place: .Previous })
+}
+
+/// Swaps the key in use and a previous one, by way of the pending one.
+priv fn restore(mut ks: KeyStore, index: u64) {
+    if index >= ks.previous.len() || !is_pending_safe(mut ks) { return }
+    if !ks.pending.is_empty() {
+        ks.error = "Zuerst den vorgemerkten Schlüssel übernehmen oder verwerfen."
+        return
+    }
+    ks.restoring = true
+    new_pending(mut ks, ks.previous[index].clone())
+}
+
+priv fn drop_previous(mut ks: KeyStore, index: u64) {
+    if index >= ks.previous.len() { return }
+    let keep: Vec<str> = []
+    for i in 0..ks.previous.len() {
+        if i != index { keep.push(ks.previous[i].clone()) }
+    }
+    if ks.keyring_down { ks.error = may_return_text(ks) }
+    if keep.is_empty() {
+        ks.previous = []
+        ks.previous_in = .Missing
+        ks.queue.push(.Clear { place: .Previous, asked: true })
+    } else {
+        save_previous(mut ks, move keep, [])
+    }
+}
+
+priv fn may_return_text(ks: KeyStore) -> str {
+    "Der Schlüsselbund ist nicht erreichbar: ${ks.down_why}\nEin dort gespeicherter Schlüssel ist nicht entfernt und kann wieder auftauchen. Den Schlüsselbund entsperren, «Neu einlesen» und nochmals entfernen."
+}
+
+priv fn discard_pending(mut ks: KeyStore, asked: bool) needs { std.sys.Fs, std.sys.Env } {
+    set_confirmed(mut ks)
+    ks.promoting = false
+    ks.queue.push(.Clear { place: .Pending, asked })
+    set_pending(mut ks, "", .Missing)
+}
+
+/// The pending key takes the place of the active one, which joins the previous keys first.
+/// The pending one is only cleared once both are saved.
+priv fn promote(mut ks: KeyStore) {
+    if ks.pending.is_empty() { return }
+    ks.promoting = true
+    let keep: Vec<str> = []
+    add_key(mut keep, ks.active)
+    add_keys(mut keep, ks.previous)
+    keep.retain { key => key != ks.pending }
+    if keep.is_empty() || keep == ks.previous { use_pending(mut ks) } else { save_previous(mut ks, move keep, []) }
+}
+
+priv fn use_pending(mut ks: KeyStore) {
+    set_active(mut ks, ks.pending.clone(), .Missing)
+    ks.previous.retain { key => key != ks.active }
+    ks.queue.push(.Store { place: .Active })
+}
+
+/// A deployment that worked: what the server said about the key was the old one's word.
+pub fn note_deployed(mut ks: KeyStore, wall_s: i64) {
+    // Containers from before still refuse the key.
+    if ks.refused_new {
+        ks.written_s = .Some(wall_s)
+        ks.written_unsure = false
+    }
+    ks.count += 1
+}
+
+// ---- To Modal ----
+
+priv fn begin_write(s: Session, mut jobs: Jobs, wall_s: i64) needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let slot: KeySlot = if jobs.keys.pending.is_empty() { .Active } else { .Pending }
+    let key = clear_key(jobs.keys, slot)
+    let problem = key_problem(key)
+    if !problem.is_empty() {
+        jobs.keys.error = problem
+        return
+    }
+    if slot is .Pending && jobs.keys.pending_in is .Missing {
+        jobs.keys.error = "Der neue Schlüssel ist noch nirgends gespeichert und wird deshalb nicht nach Modal geschrieben."
+        return
+    }
+    let dir = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
+    if !dir.starts_with("/") {
+        jobs.keys.error = KEY_NO_RUNTIME_DIR
+        return
+    }
+    if slot is .Pending && !write_private(MARK, "") {
+        jobs.keys.error = "Der Konfigurationsordner lässt sich nicht beschreiben. Es wurde nichts an Modal gesendet."
+        return
+    }
+    let path = std.path.join(dir, "$SECRET_FILE${std.sys.Fs.read_link("/proc/self") ?? "0"}.json")
+    let _ = remove_file(path)
+    jobs.keys.secret_file = path.clone()
+    jobs.keys.writing = .Some(slot)
+    if !write_secret_file(path, key) {
+        end_write(s, mut jobs.keys, .Broken, false, wall_s)
+        return
+    }
+    let argv = modal_argv(jobs.programs, ["secret", "create", SECRET_NAME, "--from-json", path, "--force"])
+    let failed = launch(mut jobs.key_write, argv, "", jobs.keys.write_max_s, true)
+    if failed is .Some(.NotFound) && home_modal(jobs.programs) is .Some(program) {
+        argv[0] = program.clone()
+        failed = launch(mut jobs.key_write, argv, "", jobs.keys.write_max_s, true)
+    }
+    if failed is .Some(r) { end_write(s, mut jobs.keys, r, false, wall_s) }
+}
+
+/// `ran` is false if the command never started, so that Modal cannot have the key.
+priv fn end_write(s: Session, mut ks: KeyStore, r: JobResult, ran: bool, wall_s: i64) needs { std.sys.Fs, std.sys.Env } {
+    let .Some(slot) = std.mem.replace(mut ks.writing, .None) else { return }
+    let gone = remove_file(std.mem.replace(mut ks.secret_file, ""))
+    let pending = slot is .Pending
+    let key = clear_key(ks, slot)
+    if r is .Exited { code: 0, .. } {
+        ks.notice = KEY_WRITTEN
+        // Writing what the server already has makes no container outdated.
+        let known = s.key.server is .Matches && key == (active_key(ks) ?? "")
+        let again = key == ks.written_key && !(s.key.server is .Differs)
+        if !known && !again {
+            ks.written_s = .Some(wall_s)
+            // The key in use may be the server's already; only a refusal shows that it was not.
+            ks.written_unsure = key == (active_key(ks) ?? "") && !(s.key.server is .Differs)
+            ks.count += 1
+        }
+        ks.written_key = key
+        if pending { promote(mut ks) } else { set_confirmed(mut ks) }
+    } else if !ran || is_before_upload(r) {
+        // An earlier attempt with an open end stays open.
+        if pending && !ks.unconfirmed { set_confirmed(mut ks) }
+        let why = if !ran && r is .Broken { "Die Datei für Modal oder der Befehl liess sich nicht anlegen." } else { without_key(failure_text(r, 4), key) }
+        ks.error = "Modal hat den Schlüssel nicht übernommen: $why"
+        if pending { ks.error.push("\nDer bisherige Schlüssel bleibt in Gebrauch, der neue vorgemerkt.") }
+    } else {
+        // For the pending key the advice says what that means.
+        if pending { ks.unconfirmed = true }
+        let why = match r {
+            .Exited { .. } => without_key(failure_text(r, 4), key)
+            .TimedOut => "modal hat nicht rechtzeitig geantwortet."
+            _ => "Der Vorgang wurde abgebrochen."
+        }
+        ks.error = "Das Schreiben ist nicht bestätigt: $why"
+        if !pending { ks.error.push("\nEs ist unklar, ob Modal den Schlüssel hat. Bitte nochmals schreiben.") }
+    }
+    if !gone { ks.error = "${ks.error}\nDie Datei mit dem Schlüssel in XDG_RUNTIME_DIR liess sich nicht löschen.".trim() }
+}
+
+/// The window closes during a write: the mark on disk stays, so the next start knows of it.
+pub fn drop_secret_file(ks: KeyStore) needs { std.sys.Fs } { let _ = remove_file(ks.secret_file) }
+
+// ---- Keyring ----
+
+pub fn collect_keys(mut s: Session, mut jobs: Jobs, wall_s: i64) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Random } {
+    s.key.copy = ""
+    if poll_child(mut jobs.key_child) is .Some(r) { on_key_op(mut jobs.keys, r) }
+    if poll_child(mut jobs.key_write) is .Some(r) { end_write(s, mut jobs.keys, r, true, wall_s) }
+    run_waiting(s, mut jobs, wall_s)
+}
+
+pub fn launch_keys(mut jobs: Jobs, now_ns: u64) needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    if !jobs.keys.asked {
+        jobs.keys.asked = true
+        jobs.keys.work_began_ns = now_ns
+        remove_leftovers()
+        // While another window has the lock, this one only reads.
+        let _ = take_keys(mut jobs)
+        ask_store(mut jobs.keys, false)
+    }
+    if jobs.keys.running.is_some() || jobs.keys.queue.is_empty() { return }
+    let op = jobs.keys.queue.remove(0) ?? KeyOp.Lookup { place: .Active }
+    jobs.keys.running = .Some(op)
+    if jobs.keys.keyring_down {
+        // No second prompt, and nothing may be written there: only the files are left.
+        on_key_op(mut jobs.keys, .Broken)
+        return
+    }
+    let argv = jobs.programs.secret_tool.clone()
+    let input = ""
+    let place = match op {
+        .Lookup { place } => {
+            argv.push("lookup")
+            place
+        }
+        .Store { place } => {
+            argv.push("store")
+            argv.push("--label=Modal: API-Schlüssel")
+            input = stored_text(jobs.keys, place)
+            place
+        }
+        .Clear { place, .. } => {
+            argv.push("clear")
+            place
+        }
+    }
+    for a in ["service", SERVICE, "slot", place_name(place)] { argv.push(a.clone()) }
+    if launch(mut jobs.key_child, argv, input, KEYRING_MAX_S, true) is .Some(failed) { on_key_op(mut jobs.keys, failed) }
+}
+
+priv fn on_key_op(mut ks: KeyStore, r: JobResult) needs { std.sys.Fs, std.sys.Env } {
+    let .Some(op) = std.mem.replace(mut ks.running, .None) else { return }
+    match op {
+        .Store { place: .Probe } => {
+            match ring_answer(r, ks.probe) {
+                .Has { .. } => {}
+                .Empty => probe_failed(mut ks, KEY_LOCKED)
+                .Down { why } => probe_failed(mut ks, why)
+            }
+        }
+        .Lookup { place: .Probe } => {
+            let same = ring_answer(r, ks.probe) is .Has { key } && key == ks.probe
+            if !same { probe_failed(mut ks, KEY_LOCKED) }
+        }
+        .Clear { place: .Probe, .. } => {}
+        .Lookup { place } => on_lookup(mut ks, place, ring_answer(r, ""))
+        .Store { place } => on_store(mut ks, place, ring_answer(r, stored_text(ks, place)))
+        .Clear { place, asked } => {
+            let gone = remove_file(in_folder(place_file(place)))
+            if ring_answer(r, "") is .Down { why } { ring_failed(mut ks, why) }
+            if ks.keyring_down && asked { ks.error = may_return_text(ks) }
+            if !gone { ks.error = "Die Datei mit dem Schlüssel liess sich nicht löschen." }
+        }
+    }
+}
+
+/// Reading failed. A change that waits says more about it itself.
+priv fn probe_failed(mut ks: KeyStore, why: str) {
+    if !ks.keyring_down && ks.waiting.is_none() { ks.notice = "Der Schlüsselbund ist nicht erreichbar: $why" }
+    ring_failed(mut ks, why)
+}
+
+/// Only the first failure of a round says why.
+priv fn ring_failed(mut ks: KeyStore, why: str) {
+    if ks.keyring_down { return }
+    ks.keyring_down = true
+    ks.down_why = why.clone()
+}
+
+priv fn on_lookup(mut ks: KeyStore, place: Place, answer: Ring) needs { std.sys.Fs, std.sys.Env } {
+    let ring = ""
+    match answer {
+        .Has { key } => ring = std.text.join(keys_in(key), "\n")
+        .Empty => {}
+        .Down { why } => probe_failed(mut ks, why)
+    }
+    let path = in_folder(place_file(place))
+    let file = if path.is_empty() { "" } else { std.text.join(keys_in(std.sys.Fs.read_text(path) ?? ""), "\n") }
+    ks.found.push(Found { file, ring })
+    if place is .Previous { finish_read(mut ks) }
+}
+
+/// All places have been read: takes over what they hold, and moves files to the keyring.
+///
+/// Saving to the keyring removes the file, so a file is always newer than the entry of its slot.
+/// An entry that differs from its file was not readable when the file was written: it joins the
+/// previous keys before the file takes its place.
+priv fn finish_read(mut ks: KeyStore) needs { std.sys.Fs, std.sys.Env } {
+    let found = std.mem.replace(mut ks.found, [])
+    if found.len() != 3 { return }
+    let displaced: Vec<str> = []
+    for f in found[..2] {
+        if !f.file.is_empty() && f.ring != f.file { add_key(mut displaced, f.ring) }
+    }
+    if place_source(found[0], ks.keyring_down, ks.active_in) is .Some(kept_in) {
+        set_active(mut ks, newer(found[0]), kept_in)
+    }
+    if place_source(found[1], ks.keyring_down, ks.pending_in) is .Some(kept_in) {
+        set_pending(mut ks, newer(found[1]), kept_in)
+    }
+    let last = found[2].clone()
+    let previous = keys_in(last.file)
+    add_keys(mut previous, displaced)
+    add_keys(mut previous, keys_in(last.ring))
+    let kept_in = place_source(last, ks.keyring_down, ks.previous_in)
+    // Without an answer, what is known stays.
+    if kept_in.is_none() || ks.keyring_down { add_keys(mut previous, ks.previous.clone()) }
+    if kept_in is .Some(at) { ks.previous_in = at }
+    previous.retain { key => key != ks.active }
+    ks.previous = previous.clone()
+    ks.loaded = true
+
+    let starts_over = false
+    let twice = !ks.pending.is_empty() && ks.pending == ks.active
+    let in_ring = std.text.join(previous, "\n") == last.ring
+    let files = !found[0].file.is_empty() || !found[1].file.is_empty() || !last.file.is_empty()
+    if ks.locked && !ks.keyring_down && (files || twice || !in_ring) {
+        if !ks.verified {
+            starts_over = true
+            ask_store(mut ks, true)
+        } else {
+            let next: Vec<Place> = []
+            if !found[0].file.is_empty() { next.push(.Active) }
+            if !found[1].file.is_empty() && !twice { next.push(.Pending) }
+            if !displaced.is_empty() { ks.notice = KEY_FOUND_ANOTHER }
+            if previous.is_empty() && !(last.file.is_empty() && last.ring.is_empty()) {
+                // Only the key in use was in it.
+                ks.queue.push(.Clear { place: .Previous, asked: false })
+            }
+            // Compared with what the keyring has, not with what is known.
+            ks.previous = keys_in(last.ring)
+            save_previous(mut ks, previous.clone(), move next)
+            if last.file != "" && in_ring && !previous.is_empty() { let _ = remove_file(in_folder(place_file(.Previous))) }
+            ks.previous = move previous
+        }
+    }
+    if twice {
+        // A change of keys whose last step was cut off, or is under way in another window.
+        if ks.locked && (ks.verified && !starts_over || ks.keyring_down) { discard_pending(mut ks, false) }
+        return
+    }
+    let marked = is_marked()
+    ks.unconfirmed = marked && !ks.pending.is_empty()
+    // The mark is only set with a pending key and goes before it: that key exists somewhere.
+    ks.unreadable = marked && ks.pending.is_empty()
+}
+
+priv fn newer(f: Found) -> str { if f.file.is_empty() { f.ring.clone() } else { f.file.clone() } }
+
+/// Where a slot is kept after reading it; `.None` if what is known of it has to stay.
+priv fn place_source(f: Found, keyring_down: bool, was_in: KeySource) -> Option<KeySource> {
+    if !f.file.is_empty() { return .Some(.File) }
+    if !f.ring.is_empty() { return .Some(.Keyring) }
+    // A key that is only in memory is not expected anywhere.
+    if keyring_down || was_in is .Missing { .None } else { .Some(.Missing) }
+}
+
+priv fn on_store(mut ks: KeyStore, place: Place, answer: Ring) needs { std.sys.Fs, std.sys.Env } {
+    let kept_in: KeySource = .Keyring
+    if answer is .Has { .. } {
+        // An older file would win over the keyring at the next start.
+        if !remove_file(in_folder(place_file(place))) { ks.error = "Eine ältere Datei mit einem Schlüssel liess sich nicht löschen." }
+    } else {
+        ring_failed(mut ks, if answer is .Down { why } { why.clone() } else { KEY_LOCKED })
+        if write_private(place_file(place), stored_text(ks, place)) {
+            kept_in = .File
+            if !(place is .Previous) && !ks.notice.contains(IN_A_FILE) { ks.notice = "${ks.notice}\n$IN_A_FILE: ${ks.down_why}".trim() }
+        } else {
+            kept_in = .Missing
+            ks.error = "Der Schlüssel konnte nicht gespeichert werden, weder im Schlüsselbund noch als Datei: ${ks.down_why}"
+        }
+    }
+    let saved = !(kept_in is .Missing)
+    match place {
+        .Previous => {
+            let keep = std.mem.replace(mut ks.keep, [])
+            let next = std.mem.replace(mut ks.next, [])
+            if saved {
+                ks.previous = move keep
+                ks.previous_in = kept_in
+                for then in next { ks.queue.push(.Store { place: then }) }
+                if ks.promoting { use_pending(mut ks) }
+            } else if ks.promoting {
+                ks.promoting = false
+                ks.error = "${ks.error}\n$KEY_NOT_SWAPPED"
+                ks.unconfirmed = is_marked()
+            } else if !ks.old_pending.is_empty() {
+                // The new key goes, not the one that is stored.
+                let old = std.mem.replace(mut ks.old_pending, "")
+                set_pending(mut ks, old, ks.old_pending_in)
+                ks.restoring = false
+            }
+        }
+        .Active => {
+            ks.active_in = kept_in
+            if ks.promoting {
+                ks.promoting = false
+                // Without a saved active key the pending one is the only lasting copy.
+                if saved { discard_pending(mut ks, false) } else { ks.unconfirmed = is_marked() }
+            }
+        }
+        .Pending => {
+            ks.pending_in = kept_in
+            ks.old_pending = ""
+            if ks.restoring {
+                ks.restoring = false
+                if saved { promote(mut ks) } else { set_pending(mut ks, "", .Missing) }
+            }
+        }
+        .Probe => {}
+    }
+}
+
+// ---- What the window sees ----
+
+/// Another key is in use, here or there: an earlier 401 says nothing any more.
+priv fn forget_refusal(mut s: Session) {
+    s.key.server = .Unknown
+    if s.wake_error == NOTICE_BAD_KEY { s.wake_error = "" }
+}
+
+pub fn refresh_key(mut s: Session, mut ks: KeyStore, t: Track, now_ns: u64) needs { std.sys.Env } {
+    let from_env = (std.sys.Env.var("VLLM_API_KEY") ?? "").trim()
+    let used = active_key(ks) ?? ""
+    let file = in_folder(place_file(.Active))
+    if now_ns >= ks.show_until_ns { ks.show = .None }
+    if ks.count != ks.settled_count {
+        ks.settled_count = ks.count
+        forget_refusal(mut s)
+    }
+    let k = s.key.clone()
+    k.source = if !from_env.is_empty() { .Environment } else if !used.is_empty() { if ks.active_in is .Missing { .Memory } else { ks.active_in } } else if ks.loaded { .Missing } else { .Loading }
+    k.place = match k.source {
+        .Environment => "Umgebungsvariable VLLM_API_KEY"
+        .Keyring => "Schlüsselbund des Systems"
+        .File => "Datei $file"
+        .Memory => "Nur in diesem Fenster, noch nicht gespeichert"
+        .Missing => "Kein Schlüssel eingerichtet"
+        .Loading => "Wird gelesen …"
+    }
+    k.masked = masked_key(used)
+    k.pending_masked = masked_key(ks.pending)
+    k.previous_masked = []
+    for key in ks.previous { k.previous_masked.push(masked_key(key)) }
+    k.replaces_saved = !ks.pending.is_empty() && !ks.active.is_empty() && ks.active != ks.pending
+    k.unconfirmed = ks.unconfirmed
+    k.unreadable = ks.unreadable
+    k.overridden = !from_env.is_empty() && (!ks.pending.is_empty() || !ks.active.is_empty() && ks.active != from_env)
+    k.work = if ks.writing.is_some() { .Writing } else if !ks.loaded { .Loading } else if is_key_busy(ks) { .Saving } else { .Idle }
+    k.work_seconds = if k.work is .Idle { 0 } else { (now_ns - std.num.min(now_ns, ks.work_began_ns)) / SECOND_NS }
+    let was_old = k.restart_needed
+    k.restart_needed = false
+    let newer = false
+    // A running container that takes the written key is not outdated.
+    let taken = k.server is .Matches && used == ks.written_key
+    let unsure = ks.written_unsure && !(k.server is .Differs)
+    if ks.written_s is .Some(at) && !taken && !unsure {
+        for c in t.seen {
+            if c.present && c.begin_s <= at { k.restart_needed = true }
+            if c.present && c.begin_s > at { newer = true }
+        }
+    }
+    // What the old container said about the key went with it.
+    if was_old && !k.restart_needed && k.server is .Differs {
+        k.server = .Unknown
+        if s.wake_error == NOTICE_BAD_KEY { s.wake_error = "" }
+    }
+    if !(k.server is .Differs) { ks.refused_new = false } else if newer && !k.restart_needed { ks.refused_new = true }
+    k.redeploy = ks.refused_new && !k.restart_needed && !k.overridden
+    k.shown = if ks.show is .Some(slot) { clear_key(ks, slot) } else { "" }
+    k.shown_slot = ks.show
+    k.shell = key_shell(k.source, file)
+    k.notice = ks.notice.clone()
+    k.error = ks.error.clone()
+    k.advice = key_advice(k)
+    s.key = move k
+}

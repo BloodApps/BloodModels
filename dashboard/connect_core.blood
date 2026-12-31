@@ -1,0 +1,939 @@
+// What connecting a tool writes, and the rules for it: our entry in OpenCode's configuration, the
+// launch scripts and the menu entry of OpenCode Desktop. No file, environment or process access here; `backend_connect.blood` does that.
+//
+// The configuration belongs to the user. It is never written anew from its values: only the bytes of
+// our own entry are put in, exchanged or taken out, so comments, order and layout stay. Each change
+// is then checked by comparing all other values before and after.
+
+@derive(Copy, Eq)
+pub enum ConnectTool {
+    OpenCode
+    ClaudeCode
+    /// Any program that speaks the OpenAI interface.
+    OpenAi
+}
+
+/// `modal` is an id of OpenCode's own catalogue.
+pub const CONNECT_ID: str = "modal-dashboard"
+/// Tells our entry from one that somebody else has given the same id.
+const CONNECT_NAME: str = "Modal (dashboard)"
+/// The second line of each of our scripts; one without it is never changed or deleted.
+const CONNECT_MARK: str = "# Erstellt von der App Modal (modal-dashboard, #6). «Trennen» löscht diese Datei."
+pub const CONNECT_PROMPT: str = "Antworte nur mit OK"
+const JSON_DEPTH: u64 = 200
+
+/// What a script or our entry says about the model it is for. Empty or 0 where it does not say.
+pub struct ConnectModel {
+    pub id: str = ""
+    /// Without `/v1`.
+    pub url: str = ""
+    pub context: u64 = 0
+}
+
+pub struct ConnectRefused {
+    pub text: str
+}
+
+/// Why nothing can be written for this model, or "". What passes needs no quoting anywhere.
+pub fn connect_model_problem(m: ConnectModel) -> str {
+    if m.url.is_empty() { return "Die Adresse des Servers ist noch nicht bekannt. Modal nennt sie, sobald das Modell bereitgestellt ist." }
+    if !model_is_slug(m.id) { return "Die Kennung des Modells enthält unerlaubte Zeichen." }
+    // Over plain http the key could be read on the way; this computer is the exception, for tests.
+    let host = if m.url.starts_with("https://") { m.url[8..].clone() } else if m.url.starts_with("http://127.0.0.1:") { m.url[7..].clone() } else { "" }
+    if host.is_empty() || m.url.ends_with("/") { return "Die Adresse des Servers ist unbrauchbar." }
+    for i in 0..host.len() {
+        let c = host.byte(i)
+        let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+        if !plain && c != '.' && c != '-' && c != '_' && c != ':' && c != '/' { return "Die Adresse des Servers enthält unerlaubte Zeichen." }
+    }
+    ""
+}
+
+/// Whether `has` still fits. An address that is not known just now is no difference.
+pub fn is_same_model(has: ConnectModel, now: ConnectModel) -> bool {
+    has.id == now.id && has.context == now.context && (now.url.is_empty() || has.url == now.url)
+}
+
+// ---- Scripts ----
+
+pub fn script_name(t: ConnectTool) -> str {
+    match t {
+        .OpenCode => "opencode-modal"
+        .ClaudeCode => "claude-modal"
+        .OpenAi => "modal-openai"
+    }
+}
+
+/// `text` as one word for sh.
+priv fn sh_quote(text: str) -> str { "'${text.replace("'", "'\\''")}'" }
+
+/// The script for `t`. It fetches the key each time it runs; the key is never written into it and
+/// only gets into the environment of the program it starts. `m` must have no problem.
+pub fn script_text(t: ConnectTool, m: ConnectModel, key_file: str) -> str {
+    let lines: Vec<str> = [
+        "#!/bin/sh",
+        CONNECT_MARK.clone(),
+        "# Modell: ${m.id}",
+        "# Adresse: ${m.url}",
+        "# Kontext: ${m.context}",
+        "",
+    ]
+    for line in key_lines(key_file) { lines.push(line.clone()) }
+    let check: Vec<str> = [
+        "if [ -z \"$$key\" ]; then",
+        "    echo '${script_name(t)}: Kein API-Schlüssel gefunden. VLLM_API_KEY setzen oder im Dashboard unter «Einstellungen» einen Schlüssel speichern und den Schlüsselbund entsperren.' >&2",
+        "    exit 1",
+        "fi",
+        "case \":$$PATH:\" in",
+        "    *\":$$HOME/.local/bin:\"*) ;;",
+        "    *) PATH=\"$$PATH:$$HOME/.local/bin\" ;;",
+        "esac",
+        "",
+    ]
+    for line in check { lines.push(line.clone()) }
+    let own: Vec<str> = match t {
+        .OpenCode => [
+            "export VLLM_API_KEY=\"$$key\"",
+            "# Gilt nur für diesen Aufruf: das Standardmodell in der Konfiguration bleibt.",
+            "export OPENCODE_CONFIG_CONTENT='{\"model\":\"$CONNECT_ID/${m.id}\"}'",
+            "if [ \"$${1:-}\" = run ]; then",
+            "    shift",
+            "    exec opencode run --standalone \"$$@\"",
+            "fi",
+            "exec opencode --standalone \"$$@\"",
+        ]
+        .ClaudeCode => [
+            "unset ANTHROPIC_API_KEY CLAUDE_CODE_USE_BEDROCK CLAUDE_CODE_USE_VERTEX CLAUDE_CODE_USE_FOUNDRY",
+            "export CLAUDE_CONFIG_DIR=\"$$HOME/.config/modal-dashboard/claude\"",
+            "export ANTHROPIC_BASE_URL='${m.url}'",
+            "export ANTHROPIC_AUTH_TOKEN=\"$$key\"",
+            "export ANTHROPIC_MODEL='${m.id}'",
+            "export ANTHROPIC_DEFAULT_OPUS_MODEL='${m.id}'",
+            "export ANTHROPIC_DEFAULT_SONNET_MODEL='${m.id}'",
+            "export ANTHROPIC_DEFAULT_HAIKU_MODEL='${m.id}'",
+            "export ANTHROPIC_DEFAULT_FABLE_MODEL='${m.id}'",
+            "export CLAUDE_CODE_SUBAGENT_MODEL='${m.id}'",
+            "export CLAUDE_CODE_MAX_CONTEXT_TOKENS=${m.context}",
+            "export CLAUDE_CODE_MAX_OUTPUT_TOKENS=16384",
+            "export CLAUDE_CODE_EFFORT_LEVEL=high",
+            "export CLAUDE_CODE_ATTRIBUTION_HEADER=0",
+            "export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1",
+            "exec claude \"$$@\"",
+        ]
+        .OpenAi => [
+            "if [ $$# -eq 0 ]; then",
+            "    echo 'Aufruf: modal-openai PROGRAMM [ARGUMENTE]' >&2",
+            "    exit 2",
+            "fi",
+            "export OPENAI_BASE_URL='${m.url}/v1'",
+            "export OPENAI_API_KEY=\"$$key\"",
+            "export OPENAI_MODEL='${m.id}'",
+            "exec \"$$@\"",
+        ]
+    }
+    for line in own { lines.push(line.clone()) }
+    "${std.text.join(lines, "\n")}\n"
+}
+
+/// The lines of a script that leave the key in `$$key`, or nothing there.
+priv fn key_lines(key_file: str) -> Vec<str> {
+    [
+        "# Einer schon exportierten Variable gleichen Namens würde der Schlüssel sonst mitgegeben.",
+        "unset key",
+        "key=$${VLLM_API_KEY:-}",
+        "[ -n \"$$key\" ] || key=$$(secret-tool lookup service $SERVICE slot active 2>/dev/null)",
+        "[ -n \"$$key\" ] || key=$$(cat ${sh_quote(key_file)} 2>/dev/null)",
+    ]
+}
+
+pub fn is_our_script(text: str) -> bool {
+    let lines = text.lines()
+    lines.len() > 1 && lines[1] == CONNECT_MARK
+}
+
+/// What one of our scripts says about its model.
+pub fn script_model(text: str) -> ConnectModel {
+    let m = ConnectModel {}
+    for line in text.lines() {
+        if m.id.is_empty() && line.starts_with("# Modell: ") { m.id = line.replace("# Modell: ", "") }
+        if m.url.is_empty() && line.starts_with("# Adresse: ") { m.url = line.replace("# Adresse: ", "") }
+        if m.context == 0 && line.starts_with("# Kontext: ") { m.context = std.num.parse_u64(line.replace("# Kontext: ", "")) ?? 0 }
+    }
+    m
+}
+
+/// The arguments with which a script is tested.
+pub fn script_test_args(t: ConnectTool, id: str) -> Vec<str> {
+    match t {
+        .OpenCode => ["run", "-m", "$CONNECT_ID/$id", CONNECT_PROMPT.clone()]
+        .ClaudeCode => ["-p", CONNECT_PROMPT.clone()]
+        .OpenAi => ["sh", "-c", openai_test()]
+    }
+}
+
+/// One chat request. The key goes to curl through pipes only: `printf` is part of the shell, so
+/// nothing of this shows in a list of processes.
+priv fn openai_test() -> str {
+    let body = r#"'{\"model\":\"'"$OPENAI_MODEL"'\",\"messages\":[{\"role\":\"user\",\"content\":\"PROMPT\"}]}'"#.replace("PROMPT", CONNECT_PROMPT)
+    let lines: Vec<str> = [
+        r#"key=$(printf '%s' "$OPENAI_API_KEY" | sed 's/[\\"]/\\&/g')"#,
+        "body=$body",
+        r#"{"#,
+        r#"printf 'url = "%s/chat/completions"\n' "$OPENAI_BASE_URL""#,
+        r#"printf 'header = "Authorization: Bearer %s"\n' "$key""#,
+        r#"printf 'header = "Content-Type: application/json"\n'"#,
+        r#"printf 'data-binary = "%s"\n' "$body""#,
+        r#"printf 'silent\nshow-error\nfail-with-body\nconnect-timeout = 20\nmax-time = 590\n'"#,
+        r#"} | curl --disable --config -"#,
+    ]
+    std.text.join(lines, "\n")
+}
+
+// ---- OpenCode Desktop ----
+
+/// The script in front of the command in the menu entry.
+pub const DESKTOP_WRAPPER: str = "opencode-desktop-modal"
+/// The line above a changed `Exec` line; the rest of it is the line as it was.
+const DESKTOP_MARK: str = "# modal-dashboard, vorher: "
+
+/// The script that gives the desktop app the key: `opencode-desktop-modal PROGRAM [ARGUMENTS]`.
+/// It starts the program in every case. A background service of OpenCode that runs without the key
+/// is ended, but only if no other process of the user looks like OpenCode; when unsure it only says
+/// so. The key stays inside the shell and the environment: it is no argument of any program.
+pub fn desktop_wrapper_text(key_file: str) -> str {
+    let lines: Vec<str> = [
+        "#!/bin/sh",
+        CONNECT_MARK.clone(),
+        "# Gibt OpenCode Desktop beim Start den API-Schlüssel mit. Aufruf: opencode-desktop-modal PROGRAMM [ARGUMENTE]",
+        "",
+        r#"say() {"#,
+        r#"    echo "opencode-desktop-modal: $1" >&2"#,
+        r#"    if command -v notify-send >/dev/null 2>&1; then"#,
+        r#"        notify-send 'OpenCode Desktop' "$1" </dev/null >/dev/null 2>&1 &"#,
+        r#"    fi"#,
+        r#"}"#,
+        r#"# Setzt «state» und «parent» für den Prozess $1."#,
+        r#"look_at() {"#,
+        r#"    state="#,
+        r#"    parent="#,
+        r#"    while read -r field value rest; do"#,
+        r#"        case $field in"#,
+        r#"            State:) state=$value ;;"#,
+        r#"            PPid:) parent=$value ;;"#,
+        r#"        esac"#,
+        r#"    done 2>/dev/null <"/proc/$1/status""#,
+        r#"}"#,
+        r#"args_of() {"#,
+        r#"    tr '\0' ' ' 2>/dev/null <"/proc/$1/cmdline""#,
+        r#"}"#,
+        "",
+        "unset lines nl uid pid pids stale blocked busy app esc fd fuse i arg skip family field value rest state parent named mentioned own",
+        "# Ein Schlüsselbund, der nicht antwortet, darf den Start der App nicht aufhalten.",
+    ]
+    for line in key_lines(key_file) {
+        if line.contains("secret-tool") {
+            let lookup = "secret-tool lookup service $SERVICE slot active"
+            for bounded in [
+                "if [ -z \"$$key\" ] && command -v timeout >/dev/null 2>&1; then",
+                "    key=$$(timeout -k 5 60 $lookup 2>/dev/null)",
+                "elif [ -z \"$$key\" ]; then",
+                "    key=$$($lookup 2>/dev/null)",
+                "fi",
+            ] { lines.push(bounded.clone()) }
+        } else {
+            lines.push(line.clone())
+        }
+    }
+    let rest: Vec<str> = [
+        r#"if [ -z "$key" ]; then"#,
+        r#"    say 'Kein API-Schlüssel gefunden, das Modell von Modal antwortet so nicht. Im Dashboard unter «Einstellungen» einen Schlüssel speichern oder den Schlüsselbund entsperren, dann OpenCode vollständig beenden und neu starten.'"#,
+        r#"else"#,
+        r#"    export VLLM_API_KEY="$key""#,
+        r#"    # Der Hintergrunddienst überlebt das Fenster und behält die Umgebung, mit der er gestartet ist."#,
+        r#"    if command -v pgrep >/dev/null 2>&1; then"#,
+        r#"        uid=$(id -u)"#,
+        r#"        nl='"#,
+        r#"'"#,
+        r#"        for pid in $(pgrep -u "$uid" -f '^([^ ]*/)?opencode-cli serve --service( |$)' 2>/dev/null); do"#,
+        r#"            case $pid in *[!0-9]*) continue ;; esac"#,
+        r#"            if lines=$(tr '\0' '\n' 2>/dev/null <"/proc/$pid/environ"); then"#,
+        r#"                case "$nl$lines$nl" in"#,
+        r#"                    *"${nl}VLLM_API_KEY=$key$nl"*) ;;"#,
+        r#"                    *) stale="$stale $pid" ;;"#,
+        r#"                esac"#,
+        r#"            elif [ -d "/proc/$pid" ]; then"#,
+        r#"                blocked=1"#,
+        r#"            fi"#,
+        r#"        done"#,
+        r#"        unset lines"#,
+        r#"    fi"#,
+        r#"    if [ -n "$stale$blocked" ]; then"#,
+        r#"        # Das Programm der Menüzeile; bei Unklarem bleibt «app» leer."#,
+        r#"        for arg do"#,
+        r#"            if [ -n "$skip" ]; then"#,
+        r#"                skip="#,
+        r#"                continue"#,
+        r#"            fi"#,
+        r#"            case $arg in"#,
+        r#"                env|*/env|-i|-|--ignore-environment|*=*) ;;"#,
+        r#"                -u|-C|--unset|--chdir) skip=1 ;;"#,
+        r#"                -*) break ;;"#,
+        r#"                *) app=$arg; break ;;"#,
+        r#"            esac"#,
+        r#"        done"#,
+        r#"        esc=$(printf '%s' "$app" | sed 's/[][\.*^$+?(){}|]/\\&/g')"#,
+        r#"        if [ -z "$esc" ]; then"#,
+        r#"            busy=1"#,
+        r#"        else"#,
+        r#"            case $app in */*) ;; *) esc="([^ ]*/)?$esc" ;; esac"#,
+        r#"            pids=$(pgrep -u "$uid" -f "^$esc( |\$)" 2>/dev/null)"#,
+        r#"            [ $? -le 1 ] || busy=1"#,
+        r#"        fi"#,
+        r#"        # Alles, was nach OpenCode aussieht, gilt als offen, auch über einen anderen Pfad gestartet."#,
+        r#"        named=$(pgrep -u "$uid" -i opencode 2>/dev/null)"#,
+        r#"        [ $? -le 1 ] || busy=1"#,
+        r#"        mentioned=$(pgrep -u "$uid" -i -f opencode 2>/dev/null)"#,
+        r#"        [ $? -le 1 ] || busy=1"#,
+        r#"        # Nicht dazu gehören dieses Skript und Eltern, die es nur in ihrer Befehlszeile tragen."#,
+        r#"        family=" $$ ""#,
+        r#"        own=$$"#,
+        r#"        while [ "$own" -gt 1 ]; do"#,
+        r#"            look_at "$own""#,
+        r#"            case $parent in ''|*[!0-9]*) break ;; esac"#,
+        r#"            own=$parent"#,
+        r#"            case $(args_of "$own") in *opencode-desktop-modal*) family="$family$own " ;; esac"#,
+        r#"        done"#,
+        r#"        for pid in $pids $named $mentioned; do"#,
+        r#"            case $pid in *[!0-9]*) continue ;; esac"#,
+        r#"            case "$stale $family" in *" $pid "*) continue ;; esac"#,
+        r#"            [ -d "/proc/$pid" ] || continue"#,
+        r#"            look_at "$pid""#,
+        r#"            [ "$parent" = "$$" ] && continue"#,
+        r#"            [ "$state" = Z ] && continue"#,
+        r#"            # Der Einhänge-Prozess eines AppImage bleibt, solange der Dienst läuft: er ist nicht die App."#,
+        r#"            fuse="#,
+        r#"            for fd in /proc/"$pid"/fd/*; do"#,
+        r#"                [ "$fd" -ef /dev/fuse ] && fuse=1"#,
+        r#"            done"#,
+        r#"            [ -n "$fuse" ] || busy=1"#,
+        r#"        done"#,
+        r#"        if [ -n "$busy$blocked" ]; then"#,
+        r#"            say 'Ein Hintergrunddienst von OpenCode läuft noch ohne den aktuellen API-Schlüssel. OpenCode vollständig beenden (auch in Terminals) und neu starten.'"#,
+        r#"        else"#,
+        r#"            for pid in $stale; do"#,
+        r#"                # Unmittelbar vorher: ist unter dieser Nummer noch der Dienst?"#,
+        r#"                case $(args_of "$pid") in"#,
+        r#"                    "opencode-cli serve --service "*|*/"opencode-cli serve --service "*) ;;"#,
+        r#"                    *) [ -d "/proc/$pid" ] && busy=1; continue ;;"#,
+        r#"                esac"#,
+        r#"                kill "$pid" 2>/dev/null"#,
+        r#"                i=0"#,
+        r#"                while [ "$i" -lt 50 ] && kill -0 "$pid" 2>/dev/null; do"#,
+        r#"                    sleep 0.1"#,
+        r#"                    i=$((i + 1))"#,
+        r#"                done"#,
+        r#"                kill -0 "$pid" 2>/dev/null && busy=1"#,
+        r#"            done"#,
+        r#"            [ -n "$busy" ] && say 'Der alte Hintergrunddienst von OpenCode liess sich nicht beenden. OpenCode vollständig beenden (auch in Terminals) und neu starten.'"#,
+        r#"        fi"#,
+        r#"    fi"#,
+        r#"fi"#,
+        r#"exec "$@""#,
+    ]
+    for line in rest { lines.push(line.clone()) }
+    "${std.text.join(lines, "\n")}\n"
+}
+
+/// `path` as one word of an `Exec` line, or `.None` if it cannot be written there for sure.
+pub fn exec_word(path: str) -> Option<str> {
+    let quoted = false
+    for i in 0..path.len() {
+        let c = path.byte(i)
+        if c < 32 || c == 127 || c == '"' || c == '`' || c == '$' || c == '\\' || c == '%' || c == '=' { return .None }
+        if c == ' ' || c == '\'' || c == '>' || c == '<' || c == '~' || c == '|' || c == '&' || c == ';' || c == '*' || c == '?' || c == '#' || c == '(' || c == ')' { quoted = true }
+    }
+    .Some(if quoted { "\"$path\"" } else { path.clone() })
+}
+
+/// A changed menu entry, and the lines that the change is about.
+pub struct DesktopEdit {
+    pub text: str
+    pub removed: str = ""
+    pub added: str = ""
+}
+
+/// One line and its line break, which may be none at the end of the file.
+priv struct DesktopLine {
+    pub body: str
+    pub end: str
+}
+
+priv fn desktop_lines(text: str) -> Vec<DesktopLine> {
+    let parts = text.split("\n")
+    let out: Vec<DesktopLine> = []
+    for i in 0..parts.len() {
+        let part = parts[i].clone()
+        if i + 1 == parts.len() {
+            if !part.is_empty() { out.push(DesktopLine { body: part.clone(), end: "" }) }
+        } else if part.ends_with("\r") {
+            out.push(DesktopLine { body: part[..part.len() - 1].clone(), end: "\r\n" })
+        } else {
+            out.push(DesktopLine { body: part.clone(), end: "\n" })
+        }
+    }
+    out
+}
+
+/// Where the command begins in an `Exec` line.
+priv fn exec_command_at(body: str) -> Option<u64> {
+    if !body.starts_with("Exec") { return .None }
+    let i: u64 = 4
+    while i < body.len() && (body.byte(i) == ' ' || body.byte(i) == '\t') { i += 1 }
+    if i >= body.len() || body.byte(i) != '=' { return .None }
+    i += 1
+    while i < body.len() && (body.byte(i) == ' ' || body.byte(i) == '\t') { i += 1 }
+    if i >= body.len() { .None } else { .Some(i) }
+}
+
+/// The `Exec` line with `word` in front of its command, or "" for another line.
+priv fn exec_wrapped(body: str, word: str) -> str {
+    let .Some(at) = exec_command_at(body) else { return "" }
+    "${body[..at]}$word ${body[at..]}"
+}
+
+const DESKTOP_EDITED: str = "Die Exec-Zeile unter der Merkzeile «# modal-dashboard, vorher:» wurde von Hand geändert. Sie wird nicht überschrieben."
+const DESKTOP_UNMARKED: str = "Eine Exec-Zeile startet schon opencode-desktop-modal, aber die Merkzeile mit der bisherigen Zeile fehlt. Sie wird nicht angerührt."
+
+/// Where the command begins in an `Exec` line that starts with our script but may have no mark, as
+/// after KDE has written the file, which drops comments.
+priv fn exec_behind(body: str, word: str) -> Option<u64> {
+    let .Some(at) = exec_command_at(body) else { return .None }
+    let after = at + word.len() + 1
+    if !word.is_empty() && body.len() > after && body[at..].starts_with("$word ") { .Some(after) } else { .None }
+}
+
+/// The menu entry with the wrapper in front of each command; `word` is the wrapper's path from
+/// `exec_word`. Nothing else changes, and one that is already so stays as it is.
+pub fn desktop_with(text: str, word: str) -> DesktopEdit fails { ConnectRefused } {
+    let lines = desktop_lines(text)
+    let nl = line_break(text)
+    let edit = DesktopEdit { text: "" }
+    let in_entry = false
+    let commands: u64 = 0
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i]
+        if line.body.starts_with("[") { in_entry = line.body.trim() == "[Desktop Entry]" || line.body.starts_with("[Desktop Action ") }
+        if line.body.starts_with(DESKTOP_MARK) {
+            let was = line.body[DESKTOP_MARK.len()..].clone()
+            let next = if i + 1 < lines.len() { lines[i + 1].body.clone() } else { "" }
+            let ours = exec_wrapped(was, word)
+            if !ours.is_empty() && next == ours {
+                edit.text.push("${line.body}${line.end}${lines[i + 1].body}${lines[i + 1].end}")
+                commands += 1
+                i += 2
+                continue
+            }
+            // Somebody has put the line back and left the mark: that one is of no use any more.
+            if next != was { fail ConnectRefused { text: DESKTOP_EDITED.clone() } }
+            i += 1
+            continue
+        }
+        if in_entry && exec_behind(line.body, word).is_some() {
+            edit.text.push("${line.body}${line.end}")
+            commands += 1
+        } else if in_entry && exec_command_at(line.body).is_some() {
+            if line.body.contains(DESKTOP_WRAPPER) { fail ConnectRefused { text: DESKTOP_UNMARKED.clone() } }
+            let now = exec_wrapped(line.body, word)
+            let mark = "$DESKTOP_MARK${line.body}"
+            edit.text.push(mark)
+            edit.text.push(if line.end.is_empty() { nl } else { line.end })
+            edit.text.push("$now${line.end}")
+            edit.removed.push("${line.body}\n")
+            edit.added.push("$mark\n$now\n")
+            commands += 1
+        } else {
+            edit.text.push("${line.body}${line.end}")
+        }
+        i += 1
+    }
+    if commands == 0 { fail ConnectRefused { text: "Darin steht keine Exec-Zeile." } }
+    edit
+}
+
+/// The exact inverse of `desktop_with`. A changed line under the mark is a refusal.
+pub fn desktop_without(text: str, word: str) -> DesktopEdit fails { ConnectRefused } {
+    let lines = desktop_lines(text)
+    let edit = DesktopEdit { text: "" }
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i]
+        if line.body.starts_with(DESKTOP_MARK) {
+            let was = line.body[DESKTOP_MARK.len()..].clone()
+            let next = if i + 1 < lines.len() { lines[i + 1].body.clone() } else { "" }
+            let ours = exec_wrapped(was, word)
+            if !ours.is_empty() && next == ours {
+                edit.text.push("$was${lines[i + 1].end}")
+                edit.removed.push("${line.body}\n$next\n")
+                edit.added.push("$was\n")
+                i += 2
+                continue
+            }
+            if next != was { fail ConnectRefused { text: DESKTOP_EDITED.clone() } }
+            edit.removed.push("${line.body}\n")
+            i += 1
+            continue
+        }
+        if exec_behind(line.body, word) is .Some(after) && exec_command_at(line.body) is .Some(at) {
+            let now = "${line.body[..at]}${line.body[after..]}"
+            edit.text.push("$now${line.end}")
+            edit.removed.push("${line.body}\n")
+            edit.added.push("$now\n")
+        } else {
+            if exec_command_at(line.body).is_some() && line.body.contains(DESKTOP_WRAPPER) { fail ConnectRefused { text: DESKTOP_UNMARKED.clone() } }
+            edit.text.push("${line.body}${line.end}")
+        }
+        i += 1
+    }
+    edit
+}
+
+/// Whether a menu entry has been changed by us, or starts our script.
+pub fn is_desktop_touched(text: str) -> bool { text.contains(DESKTOP_MARK) || text.contains(DESKTOP_WRAPPER) }
+
+// ---- JSON with comments ----
+
+/// A text and the same text as plain JSON: comments and trailing commas are spaces there, so every
+/// position is the same in both.
+priv struct Jsonc {
+    pub text: str
+    pub plain: str
+    /// Where the trailing commas are.
+    pub trailing: Vec<u64>
+}
+
+/// One member of an object, by positions; each end is exclusive.
+priv struct Member {
+    pub key: str
+    pub key_at: u64
+    pub value_at: u64
+    pub value_end: u64
+    /// The comma after it, also a trailing one.
+    pub comma: Option<u64>
+}
+
+priv struct Members {
+    /// The braces.
+    pub open: u64
+    pub close: u64
+    pub list: Vec<Member>
+}
+
+priv fn is_space(c: u8) -> bool { c == ' ' || c == '\n' || c == '\r' || c == '\t' }
+
+/// The position after the string that starts at `at`.
+priv fn after_string(text: str, at: u64) -> u64 {
+    let i = at + 1
+    while i < text.len() {
+        let c = text.byte(i)
+        if c == '"' { return i + 1 }
+        i += if c == '\\' { 2 } else { 1 }
+    }
+    text.len()
+}
+
+priv fn jsonc_read(text: str) -> Jsonc fails { ConnectRefused } {
+    let out: Vec<u8> = []
+    let trailing: Vec<u64> = []
+    // The last byte that means something, and where the last comma is while nothing has followed it.
+    let last: u8 = 0
+    let before_comma: u8 = 0
+    let comma: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        let next: u8 = if i + 1 < text.len() { text.byte(i + 1) } else { 0 }
+        if c == '"' {
+            let end = after_string(text, i)
+            for k in i..end { out.push(text.byte(k)) }
+            last = c
+            i = end
+            continue
+        }
+        if c == '/' && next == '/' {
+            while i < text.len() && text.byte(i) != '\n' {
+                out.push(' ')
+                i += 1
+            }
+            continue
+        }
+        if c == '/' && next == '*' {
+            let end = text.find_from("*/", i + 2) catch { NotFound { .. } => fail ConnectRefused { text: "Ein Kommentar ist nicht abgeschlossen." } }
+            while i < end + 2 {
+                out.push(if is_space(text.byte(i)) { text.byte(i) } else { ' ' })
+                i += 1
+            }
+            continue
+        }
+        if (c == '}' || c == ']') && last == ',' && before_comma != ',' && before_comma != '{' && before_comma != '[' && before_comma != ':' && before_comma != 0 {
+            out[comma] = ' '
+            trailing.push(comma)
+        }
+        if c == ',' {
+            before_comma = last
+            comma = i
+        }
+        if !is_space(c) { last = c }
+        out.push(c)
+        i += 1
+    }
+    let plain = std.text.from_utf8(out) catch { std.Malformed { .. } => fail ConnectRefused { text: "Die Datei ist kein gültiger Text." } }
+    let _ = json_value(plain)?
+    Jsonc { text: text.clone(), plain, trailing }
+}
+
+priv fn json_value(plain: str) -> std.json.Value fails { ConnectRefused } {
+    std.json.decode_value_bytes(std.bytes.of_str(plain), JSON_DEPTH) catch { std.json.Bad { .. } => fail ConnectRefused { text: "Die Datei ist kein gültiges JSON." } }
+}
+
+/// The members of the object whose brace is at `open`; the text has been checked.
+priv fn members_of(j: Jsonc, open: u64) -> Members fails { ConnectRefused } {
+    let list: Vec<Member> = []
+    let p = j.plain
+    let at = after_space(p, open + 1)
+    while at < p.len() && p.byte(at) == '"' {
+        let key_at = at
+        let key_end = after_string(p, at)
+        let key: str = std.json.decode<str>(p[key_at..key_end]) catch { std.json.Bad { .. } => fail ConnectRefused { text: "Die Datei ist kein gültiges JSON." } }
+        let value_at = after_space(p, after_space(p, key_end) + 1)
+        let value_end = after_value(p, value_at)
+        at = after_space(p, value_end)
+        let comma: Option<u64> = .None
+        if at < p.len() && p.byte(at) == ',' {
+            comma = .Some(at)
+            at = after_space(p, at + 1)
+        } else {
+            for t in j.trailing {
+                if t >= value_end && t < at { comma = .Some(t) }
+            }
+        }
+        list.push(Member { key, key_at, value_at, value_end, comma })
+    }
+    Members { open, close: at, list }
+}
+
+priv fn after_space(text: str, at: u64) -> u64 {
+    let i = at
+    while i < text.len() && is_space(text.byte(i)) { i += 1 }
+    i
+}
+
+priv fn after_value(p: str, at: u64) -> u64 {
+    let depth: u64 = 0
+    let i = at
+    while i < p.len() {
+        let c = p.byte(i)
+        if c == '"' {
+            i = after_string(p, i)
+            if depth == 0 { return i }
+            continue
+        }
+        if c == '{' || c == '[' { depth += 1 }
+        if c == '}' || c == ']' {
+            if depth <= 1 { return if depth == 0 { i } else { i + 1 } }
+            depth -= 1
+        }
+        if depth == 0 && (c == ',' || is_space(c)) { return i }
+        i += 1
+    }
+    i
+}
+
+/// The only member with this name; two of them are a refusal, as nobody can tell which one counts.
+priv fn only_member(ms: Members, key: str) -> Option<u64> fails { ConnectRefused } {
+    let found: Option<u64> = .None
+    for i in 0..ms.list.len() {
+        if ms.list[i].key == key {
+            if found.is_some() { fail ConnectRefused { text: "«$key» kommt darin doppelt vor." } }
+            found = .Some(i)
+        }
+    }
+    found
+}
+
+// ---- Editing ----
+
+priv fn line_break(text: str) -> str { if text.contains("\r\n") { "\r\n" } else { "\n" } }
+
+/// The white space at the start of the line that `at` is on.
+priv fn indent_at(text: str, at: u64) -> str {
+    let start = at
+    while start > 0 && text.byte(start - 1) != '\n' { start -= 1 }
+    let end = start
+    while end < text.len() && (text.byte(end) == ' ' || text.byte(end) == '\t') { end += 1 }
+    text[start..end].clone()
+}
+
+/// What the file uses for one level.
+priv fn indent_unit(text: str, root: Members) -> str {
+    if root.list.is_empty() { return "  " }
+    let unit = indent_at(text, root.list[0].key_at)
+    if unit.is_empty() || !text[..root.list[0].key_at].contains("\n") { "  " } else { unit }
+}
+
+/// `compact` over several lines, all but the first with `indent` in front.
+priv fn laid_out(compact: str, indent: str, unit: str, nl: str) -> str {
+    let out = ""
+    for line in (std.json.format_pretty(compact) ?? compact.clone()).lines() {
+        let depth = after_space(line, 0) / 2
+        if !out.is_empty() {
+            out.push(nl)
+            out.push(indent)
+        }
+        for _ in 0..depth { out.push(unit) }
+        out.push(line.trim())
+    }
+    out
+}
+
+/// The text with a new last member in the object `ms`.
+priv fn with_member(j: Jsonc, ms: Members, key: str, compact: str, unit: str) -> str {
+    let t = j.text
+    let nl = line_break(t)
+    let empty = ms.list.is_empty()
+    let lines = empty || t[ms.open..ms.close].contains("\n")
+    // After the last byte that is not white space, which may be the end of a comment.
+    let at = ms.close
+    while is_space(t.byte(at - 1)) { at -= 1 }
+    let out = ""
+    let trailing = false
+    if empty {
+        out.push(t[..at])
+    } else {
+        let last = ms.list[ms.list.len() - 1]
+        trailing = last.comma.is_some()
+        out.push(t[..last.value_end])
+        if !trailing { out.push(",") }
+        out.push(t[last.value_end..at])
+    }
+    if lines {
+        let outer = indent_at(t, ms.open)
+        let indent = if empty { "$outer$unit" } else { indent_at(t, ms.list[ms.list.len() - 1].key_at) }
+        out.push("$nl$indent\"$key\": ${laid_out(compact, indent, unit, nl)}")
+        if trailing { out.push(",") }
+        if !t[at..ms.close].contains("\n") { out.push("$nl$outer") }
+    } else {
+        out.push(" \"$key\": $compact")
+        if trailing { out.push(",") }
+    }
+    out.push(t[at..])
+    out
+}
+
+/// The text without member `index` of `ms`, its comma and the line it leaves empty.
+priv fn without_member(j: Jsonc, ms: Members, index: u64) -> str {
+    let t = j.text
+    let m = ms.list[index]
+    let from = m.key_at
+    let lead = from
+    while is_space(t.byte(lead - 1)) { lead -= 1 }
+    let to = m.value_end
+    let skipped = ""
+    if m.comma is .Some(c) {
+        // What stands between the value and its comma can only be a comment.
+        skipped = t[to..c].trim()
+        to = c + 1
+    }
+    let rest = to
+    while rest < t.len() && (t.byte(rest) == ' ' || t.byte(rest) == '\t') { rest += 1 }
+    let line_ends = rest < t.len() && (t.byte(rest) == '\n' || t.byte(rest) == '\r')
+    let before = ""
+    let head = t[..from].clone()
+    // A break in front may end a comment, so it only goes if another one follows.
+    if line_ends || !t[lead..from].contains("\n") {
+        head = t[..lead].clone()
+        if !line_ends && m.comma.is_some() && lead < from { before = " " }
+    }
+    if m.comma.is_none() && index > 0 && ms.list[index - 1].comma is .Some(c) { head = "${t[..c]}${head[c + 1..]}" }
+    let tail = if line_ends || m.comma.is_none() { t[to..].clone() } else { t[rest..].clone() }
+    "$head$before$skipped$tail"
+}
+
+/// The same, and an object that holds nothing afterwards becomes `{}`.
+priv fn taken_out(j: Jsonc, ms: Members, index: u64) -> str {
+    let out = without_member(j, ms, index)
+    let end = ms.open + 1
+    while end < out.len() && is_space(out.byte(end)) { end += 1 }
+    if end < out.len() && out.byte(end) == '}' { "${out[..ms.open + 1]}${out[end..]}" } else { out }
+}
+
+// ---- Our entry ----
+
+// Without its own variants OpenCode offers low, medium and high, and the chat template rejects
+// medium. The name stays because a remembered level that is missing is an error; it sends high.
+const VARIANTS: str = r#","variants":[{"id":"low","settings":{"reasoningEffort":"low"}},{"id":"medium","settings":{"reasoningEffort":"high"}},{"id":"high","settings":{"reasoningEffort":"high"}},{"id":"xhigh","settings":{"reasoningEffort":"xhigh"}}]"#
+
+priv fn entry_json(m: ConnectModel) -> str { entry_form(m, VARIANTS) }
+
+priv fn entry_form(m: ConnectModel, variants: str) -> str {
+    let e = r#"{"name":"NAME","env":["VLLM_API_KEY"],"package":"@opencode/ai/providers/openai-compatible","settings":{"baseURL":"URL/v1"},"models":{"ID":{"name":"ID","capabilities":{"tools":true,"input":["text"],"output":["text"]},"limit":{"context":CONTEXT,"output":16384},"compatibility":{"reasoningField":"reasoning_content"}VARIANTS}}}"#
+    // The values come last, so that none of them is taken for a placeholder.
+    e.replace("VARIANTS", variants).replace("CONTEXT", "${m.context}").replace("NAME", CONNECT_NAME).replace("\"URL/v1", "\"${m.url}/v1").replace("\"ID\"", "\"${m.id}\"")
+}
+
+/// What a configuration says about our entry.
+pub struct ConfigLook {
+    /// Why the file cannot be changed safely; the rest is unknown then.
+    pub problem: str = ""
+    /// There is an entry with our id, and it is ours.
+    pub found: bool = false
+    pub ours: bool = false
+    pub model: ConnectModel = ConnectModel {}
+    /// Our entry is not as this dashboard would write it: changed by hand, or from another version.
+    pub changed: bool = false
+    /// Our entry is exactly what an earlier version wrote, without the reasoning levels.
+    pub old: bool = false
+    pub entry: str = ""
+    pub comments: bool = false
+}
+
+pub fn config_look(text: str) -> ConfigLook {
+    try { look_into(text)? } catch { ConnectRefused { text: why } => ConfigLook { problem: why.clone() } }
+}
+
+/// The parts of a configuration that a change is about.
+priv struct ConfigParts {
+    pub j: Jsonc
+    pub root: Members
+    pub providers_at: Option<u64>
+    pub providers: Option<Members>
+    pub entry_at: Option<u64>
+}
+
+priv fn config_parts(text: str) -> ConfigParts fails { ConnectRefused } {
+    // An empty file holds nothing that could be lost.
+    let j = jsonc_read(if text.trim().is_empty() { "{}\n" } else { text })?
+    let open = after_space(j.plain, 0)
+    if j.plain.byte(open) != '{' { fail ConnectRefused { text: "Die Datei enthält kein JSON-Objekt." } }
+    let root = members_of(j, open)?
+    let parts = ConfigParts { j, root, providers_at: .None, providers: .None, entry_at: .None }
+    parts.providers_at = only_member(parts.root, "providers")?
+    if parts.providers_at is .Some(i) {
+        let at = parts.root.list[i].value_at
+        if parts.j.plain.byte(at) != '{' { fail ConnectRefused { text: "«providers» ist darin kein Objekt." } }
+        let providers = members_of(parts.j, at)?
+        parts.entry_at = only_member(providers, CONNECT_ID)?
+        parts.providers = .Some(providers)
+    }
+    parts
+}
+
+priv fn look_into(text: str) -> ConfigLook fails { ConnectRefused } {
+    let parts = config_parts(text)?
+    let look = ConfigLook { comments: parts.j.plain != parts.j.text }
+    if parts.providers is .Some(ps) && parts.entry_at is .Some(i) {
+        let m = ps.list[i]
+        look.found = true
+        look.entry = parts.j.text[m.key_at..m.value_end].clone()
+        let plain = parts.j.plain[m.value_at..m.value_end].clone()
+        let name: Option<str> = .None
+        try { name = std.json.Cursor.new(plain).opt_str("name")? } catch { std.json.Bad { .. } => name = .None }
+        look.ours = name is .Some(n) && n == CONNECT_NAME
+        look.model = entry_model(plain)
+        look.changed = plain != parts.j.text[m.value_at..m.value_end] || json_value(plain)? != json_value(entry_json(look.model))?
+        look.old = look.changed && json_value(plain)? == json_value(entry_form(look.model, ""))?
+    }
+    look
+}
+
+/// The model of an entry; what cannot be read stays empty.
+priv fn entry_model(plain: str) -> ConnectModel {
+    let m = ConnectModel {}
+    let entry = std.json.Cursor.new(plain)
+    try {
+        let url = entry.field("settings")?.field("baseURL")?.as_str()?
+        if url.ends_with("/v1") { m.url = url[..url.len() - 3].clone() }
+        let models = entry.field("models")?
+        if models.next_field()? is .Some(f) {
+            m.id = f.key_str()?
+            m.context = f.value.field("limit")?.field("context")?.as_u64()?
+        }
+    } catch { std.json.Bad { .. } => return m }
+    m
+}
+
+/// The configuration with our entry for `m`. An entry that is not ours is a refusal.
+pub fn config_with(text: str, m: ConnectModel) -> str fails { ConnectRefused } {
+    let parts = config_parts(text)?
+    let entry = entry_json(m)
+    let j = parts.j
+    let unit = indent_unit(j.text, parts.root)
+    let out = ""
+    if parts.providers is .Some(ps) {
+        if parts.entry_at is .Some(i) {
+            check_ours(text)?
+            let old = ps.list[i]
+            let lines = j.text[ps.open..ps.close].contains("\n")
+            let shown = if lines { laid_out(entry, indent_at(j.text, old.key_at), unit, line_break(j.text)) } else { entry }
+            out = "${j.text[..old.value_at]}$shown${j.text[old.value_end..]}"
+        } else {
+            out = with_member(j, ps, CONNECT_ID, entry, unit)
+        }
+    } else {
+        out = with_member(j, parts.root, "providers", "{\"$CONNECT_ID\":$entry}", unit)
+    }
+    check_rest(j.plain, out)?
+    out
+}
+
+/// The configuration without our entry, and without `providers` if nothing else is in there.
+pub fn config_without(text: str) -> str fails { ConnectRefused } {
+    let parts = config_parts(text)?
+    let .Some(ps) = parts.providers else { return text.clone() }
+    let .Some(i) = parts.entry_at else { return text.clone() }
+    check_ours(text)?
+    let out = taken_out(parts.j, ps, i)
+    let left = config_parts(out)?
+    if left.providers is .Some(rest) && left.providers_at is .Some(at) {
+        if left.j.text[rest.open..rest.close + 1] == "{}" { out = taken_out(left.j, left.root, at) }
+    }
+    check_rest(parts.j.plain, out)?
+    out
+}
+
+priv fn check_ours(text: str) fails { ConnectRefused } {
+    if !look_into(text)?.ours { fail ConnectRefused { text: "Der Eintrag «$CONNECT_ID» stammt nicht von diesem Dashboard und wird nicht angerührt." } }
+}
+
+/// Whether a configuration holds nothing at all, not even a comment.
+pub fn is_config_empty(text: str) -> bool { text.trim() == "{}" || text.trim().is_empty() }
+
+/// Refuses a change that would touch anything but our entry.
+priv fn check_rest(plain: str, after: str) fails { ConnectRefused } {
+    if without_ours(json_value(plain)?) != without_ours(json_value(jsonc_read(after)?.plain)?) {
+        fail ConnectRefused { text: "Die Datei lässt sich nicht ändern, ohne anderes darin zu verändern." }
+    }
+}
+
+/// All values but our entry, and but `providers` if it is empty without it.
+priv fn without_ours(root: std.json.Value) -> std.json.Value {
+    let kept = std.json.object()
+    if root is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys.get(i) == "providers" && values.get(i) is .Object { keys: ids, values: entries } {
+                let others = std.json.object()
+                let n: u64 = 0
+                for k in 0..ids.len() {
+                    if ids.get(k) != CONNECT_ID {
+                        others.push(ids.get(k), entries.get(k))
+                        n += 1
+                    }
+                }
+                if n > 0 { kept.push("providers", others.finish()) }
+            } else {
+                kept.push(keys.get(i), values.get(i))
+            }
+        }
+    }
+    kept.finish()
+}

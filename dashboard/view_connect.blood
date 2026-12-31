@@ -1,0 +1,227 @@
+// The page «Verbindungen»: one card for each program, with «Verbinden», «Testen» and «Trennen».
+// What they do is in backend_connect.blood; here a click only becomes a `ConnectAsk`.
+namespace dashboard
+
+pub const TEST_COSTS: str = "«Testen» schickt eine echte Anfrage: Sie weckt den Server und kostet Geld."
+const BUTTON_W: f32 = 120.0
+/// How high the text of a file or of a reply may get before it scrolls.
+const BLOCK_H: f32 = 200.0
+
+pub fn tool_title(t: ConnectTool) -> str {
+    match t {
+        .OpenCode => "OpenCode"
+        .ClaudeCode => "Claude Code (inoffiziell)"
+        .OpenAi => "OpenAI-kompatibel"
+    }
+}
+
+pub fn tool_key(t: ConnectTool) -> str {
+    match t {
+        .OpenCode => "opencode"
+        .ClaudeCode => "claude"
+        .OpenAi => "openai"
+    }
+}
+
+/// `id` is the model the program is or will be connected to.
+pub fn tool_note(t: ConnectTool, id: str) -> str {
+    match t {
+        .OpenCode => "«opencode-modal» startet mit «$CONNECT_ID/$id»; das Standardmodell von OpenCode wird nicht geändert. «Testen» benutzt deine OpenCode-Einstellungen (auch MCP-Server), speichert eine Sitzung in deinem Verlauf und kann Anfragen wiederholen."
+        .ClaudeCode => "Inoffiziell: Anthropic unterstützt keine anderen Modelle als Claude, und gegen diesen Server ist es nicht getestet. «claude-modal» hat ein eigenes Konfigurationsverzeichnis; ~/.claude bleibt unberührt."
+        .OpenAi => "Für jedes Programm, das die OpenAI-Schnittstelle spricht: «modal-openai PROGRAMM» setzt OPENAI_BASE_URL, OPENAI_API_KEY und OPENAI_MODEL und startet es."
+    }
+}
+
+pub fn link_text(c: ConnectCard) -> str {
+    let link = match c.link {
+        .NotConnected => "Nicht verbunden"
+        .Connected => "Verbunden mit ${c.model}"
+        .Outdated => if c.model.is_empty() { "Veraltet" } else { "Veraltet (${c.model})" }
+        .Foreign => "Fremde Datei im Weg"
+    }
+    if c.installed { return link }
+    let missing = if c.tool is .OpenAi { "curl ist nicht installiert" } else { "Nicht installiert" }
+    if c.link is .NotConnected { missing.clone() } else { "$missing · $link" }
+}
+
+fn link_color(c: ConnectCard) -> ui.Color {
+    match c.link {
+        .Connected => if c.installed { accent() } else { amber() }
+        .Outdated => amber()
+        .Foreign => danger_ink()
+        .NotConnected => faint()
+    }
+}
+
+fn draw_connections(app: App, mut v: ui.View<Msg>) {
+    let state = app.connect
+    v.scroll("connections", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
+        card("intro", mut v) { mut v =>
+            colored("cost", "Agent-Werkzeuge halten den Server wach und kosten Geld, solange sie arbeiten.", amber(), mut v)
+            caption("files", "«Verbinden» legt ein Startskript in ~/.local/bin an, bei OpenCode dazu einen Eintrag in dessen Konfiguration und, falls OpenCode Desktop einen Menüeintrag hat, ein Startskript davor. Vorher siehst du eine Vorschau. Der Schlüssel selbst wird nie hineingeschrieben.", mut v)
+            if app.connect_at.is_none() { draw_outcome(state, mut v) }
+        }
+        if state.cards.is_empty() { caption("wait", "Wird geprüft …", mut v) }
+        for c in state.cards { draw_tool(c, app, mut v) }
+    }
+}
+
+// What the last preview, confirm or click ended with.
+fn draw_outcome(state: Connect, mut v: ui.View<Msg>) {
+    if !state.error.is_empty() { colored("error", state.error, danger_ink(), mut v) }
+    if !state.notice.is_empty() { colored("notice", state.notice, accent(), mut v) }
+}
+
+fn draw_tool(c: ConnectCard, app: App, mut v: ui.View<Msg>) {
+    let state = app.connect
+    card(tool_key(c.tool), mut v) { mut v =>
+        heading("title", tool_title(c.tool), 15.0, mut v)
+        colored("state", link_text(c), link_color(c), mut v)
+        if !c.detail.is_empty() { line("detail", c.detail, mut v) }
+        if !c.installed && c.tool is .ClaudeCode {
+            caption("install-label", "Installieren:", mut v)
+            mono("install", "paru -S claude-code", ink(), mut v)
+        }
+        let program = if c.tool is .OpenAi { " PROGRAMM [ARGUMENTE]" } else { "" }
+        caption("command-label", "Eigener Befehl (nach «Verbinden»):", mut v)
+        mono("command", "${c.command}$program", ink(), mut v)
+        caption("note", tool_note(c.tool, if c.model.is_empty() { app.session.model.id.clone() } else { c.model.clone() }), mut v)
+        if !c.path_warning.is_empty() { colored("path", c.path_warning, amber(), mut v) }
+        if !c.key_note.is_empty() { caption("key", c.key_note, mut v) }
+        if !c.desktop_note.is_empty() { caption("desktop", c.desktop_note, mut v) }
+        if app.connect_at is .Some(at) && at == c.tool { draw_outcome(state, mut v) }
+        let shown = false
+        if state.plan is .Some(plan) && plan.tool == c.tool {
+            draw_plan(plan, mut v)
+            shown = true
+        }
+        if !shown { draw_buttons(c, is_testing(state), mut v) }
+        if state.trial.tool == c.tool && !(state.trial.phase is .Idle) { draw_trial(state.trial, app.session, mut v) }
+    }
+}
+
+fn draw_buttons(c: ConnectCard, testing: bool, mut v: ui.View<Msg>) {
+    let test_refusal = if testing && c.test_refusal.is_empty() { "Es läuft schon ein Test." } else { c.test_refusal.clone() }
+    v.row("buttons", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        let look: Look = if c.link is .Connected { .Secondary } else { .Primary }
+        tool_button("connect", "Verbinden", look, c.connect_refusal.is_empty(), .Connect { ask: .PreviewConnect { tool: c.tool } }, mut v)
+        tool_button("test", "Testen", .Secondary, test_refusal.is_empty(), .Connect { ask: .Test { tool: c.tool } }, mut v)
+        tool_button("disconnect", "Trennen", .Secondary, c.disconnect_refusal.is_empty(), .Connect { ask: .PreviewDisconnect { tool: c.tool } }, mut v)
+        colored("costs", TEST_COSTS, amber(), mut v)
+    }
+    let reasons = refusals(c.connect_refusal, test_refusal, c.disconnect_refusal)
+    for i in 0..reasons.len() {
+        if reasons.get_view(i) is .Some(reason) {
+            v.col_ix(i, ui.Box {}) { mut v => caption("why", reason, mut v) }
+        }
+    }
+}
+
+/// Why buttons are off, one line for each reason.
+pub fn refusals(connect: str, trial: str, disconnect: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if !connect.is_empty() {
+        let names = if trial == connect { "Verbinden und Testen" } else { "Verbinden" }
+        out.push("$names: $connect")
+    }
+    if !trial.is_empty() && trial != connect { out.push("Testen: $trial") }
+    if !disconnect.is_empty() { out.push("Trennen: $disconnect") }
+    out
+}
+
+// A button, or only its place while it cannot be used.
+fn tool_button(key: str, label: str, look: Look, usable: bool, move msg: Msg, mut v: ui.View<Msg>) {
+    if usable {
+        button(key, label, look, .Fixed { pt: BUTTON_W }, move msg, mut v)
+    } else {
+        let off = v.style(ui.Style { color: .Some(faint()), border: .Some(raised()), border_w: 2.0, radius: 8.0, pad: pad(12.0, 6.0), font: ui.Font.aligned(13.0, ui.FACE_BOLD, .Center) })
+        v.text_box("$key-off", label, .Fixed { pt: BUTTON_W }, .Fixed { pt: 36.0 }, off)
+    }
+}
+
+fn mono(key: str, text: str, color: ui.Color, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { color: .Some(color), font: ui.Font.sized(12.0, ui.FACE_MONO) })
+    v.text_box(key, text, .Fill, .Hug, st)
+}
+
+// Text of any length on the window's ground, scrolling beyond `BLOCK_H`.
+fn block(key: str, text: str, color: ui.Color, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { bg: .Some(ground()), pad: ui.Insets.all(10.0), radius: 8.0 })
+    v.scroll(key, ui.Box { max_h: BLOCK_H, style: st }) { mut v => mono("text", text, color, mut v) }
+}
+
+fn kind_text(k: ChangeKind) -> str {
+    match k {
+        .Create => "Neu anlegen"
+        .Change => "Ändern"
+        .Delete => "Löschen"
+    }
+}
+
+// Everything that will be written, before anything is.
+fn draw_plan(plan: ConnectPlan, mut v: ui.View<Msg>) {
+    v.col("plan", ui.Box { gap: 8.0 }) { mut v =>
+        let what = if plan.disconnect { "Trennen" } else { "Verbinden" }
+        heading("title", "Vorschau: $what", 14.0, mut v)
+        caption("nothing", "Noch ist nichts geschrieben.", mut v)
+        for i in 0..plan.changes.len() {
+            if plan.changes.get_view(i) is .Some(change) {
+                v.col_ix(i, ui.Box { gap: 4.0 }) { mut v =>
+                    line("file", "${kind_text(change.kind)}: ${change.path}", mut v)
+                    if !change.removed.is_empty() {
+                        caption("removed-label", "Geht weg:", mut v)
+                        block("removed", change.removed, danger_ink(), mut v)
+                    }
+                    if !change.added.is_empty() {
+                        caption("added-label", "Kommt dazu:", mut v)
+                        block("added", change.added, ink(), mut v)
+                    }
+                    if !change.backup.is_empty() { caption("backup", "Sicherung der bisherigen Datei: ${change.backup}", mut v) }
+                    if !change.warnings.is_empty() { colored("warnings", std.text.join(change.warnings.clone(), "\n"), amber(), mut v) }
+                }
+            }
+        }
+        if !plan.warnings.is_empty() { colored("warnings", std.text.join(plan.warnings.clone(), "\n"), amber(), mut v) }
+        v.row("buttons", ui.Box { gap: 8.0 }) { mut v =>
+            button("confirm", "Jetzt ändern", .Primary, .Fixed { pt: 140.0 }, .Connect { ask: .Confirm }, mut v)
+            button("back", "Abbrechen", .Secondary, .Fixed { pt: BUTTON_W }, .Connect { ask: .Back }, mut v)
+        }
+    }
+}
+
+/// The line above the reply or the failure; empty while the test is under way.
+pub fn trial_text(t: ConnectTest) -> str {
+    let how = match t.phase {
+        .Passed => "bestanden"
+        .Failed => "fehlgeschlagen"
+        .Cancelled => "abgebrochen"
+        _ => return ""
+    }
+    "Test mit ${t.model} $how (${duration_text(t.seconds)})."
+}
+
+fn draw_trial(t: ConnectTest, s: Session, mut v: ui.View<Msg>) {
+    v.col("trial", ui.Box { gap: 8.0 }) { mut v =>
+        if t.phase is .Waiting | .Running {
+            let text = if t.phase is .Waiting {
+                "Warte auf den Server … seit ${duration_text(t.seconds)}. ${s.start_detail}".trim().clone()
+            } else {
+                "Test läuft … seit ${duration_text(t.seconds)}"
+            }
+            v.row("progress", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                ui.kit.spinner(mut v, "spin", 16.0, amber())
+                colored("text", text, amber(), mut v)
+                button("cancel", "Abbrechen", .Secondary, .Fixed { pt: BUTTON_W }, .Connect { ask: .CancelTest }, mut v)
+            }
+            caption("running-note", "«Abbrechen» beendet nur den Test. Ein gestarteter Server läuft weiter, bis du ihn stoppst oder er sich selbst abschaltet.", mut v)
+        } else {
+            let color = match t.phase {
+                .Passed => accent()
+                .Failed => danger_ink()
+                _ => faint()
+            }
+            colored("result", trial_text(t), color, mut v)
+            if !t.text.is_empty() { block("reply", t.text, ink(), mut v) }
+        }
+    }
+}

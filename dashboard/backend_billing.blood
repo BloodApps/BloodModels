@@ -1,0 +1,180 @@
+// Reads the output of `modal billing ...`. Like backend_core.blood: no processes in here.
+
+pub const DEFAULT_USD_PER_HOUR: f64 = 2.0
+pub const DEFAULT_CREDITS_USD: f64 = 30.0
+pub const BILLING_EVERY_S: u64 = 60
+/// What serve.py reserves per container, next to the GPU. The CPU share is Modal's default.
+const MEMORY_GIB: f64 = 32.0
+const CPU_CORES: f64 = 0.125
+
+pub const BILLING_NO_MODAL: str = "Das Programm modal wurde nicht gefunden."
+pub const BILLING_FAILED: str = "Die Abrechnungsdaten konnten nicht vollständig bei Modal abgefragt werden."
+
+@derive(Copy)
+pub enum BillingQuery {
+    Summary
+    Month
+    Today
+    Rates
+}
+
+pub fn billing_args(q: BillingQuery) -> Vec<str> {
+    match q {
+        .Summary => ["billing", "summary", "--json"]
+        .Month => ["billing", "report", "--for", "this month", "--json"]
+        .Today => ["billing", "report", "--for", "today", "--resolution", "h", "--tz", "local", "--show-resources", "--json"]
+        .Rates => ["billing", "rates", "--json"]
+    }
+}
+
+pub fn billing_new(credits_included_usd: f64) -> Billing {
+    Billing {
+        loaded: false,
+        loading: false,
+        age_seconds: 0,
+        month_metered_usd: 0.0,
+        month_billed_usd: 0.0,
+        credits_used_usd: 0.0,
+        credits_included_usd,
+        credits_left_usd: credits_included_usd,
+        today_loaded: false,
+        today_usd: 0.0,
+        month_by_app: [],
+        today_by_resource: [],
+        error: "",
+    }
+}
+
+/// Queues one round of queries unless a round is under way.
+pub fn begin_billing(mut s: Session, mut t: Track, now_ns: u64) {
+    if !t.billing_queue.is_empty() { return }
+    t.billing_queue = [.Summary, .Month, .Today]
+    if !s.models.rates.known { t.billing_queue.push(.Rates) }
+    t.billing_problem = ""
+    t.next_billing_ns = after(now_ns, BILLING_EVERY_S)
+    s.billing.loading = true
+}
+
+/// Takes in the result of the first query in the queue. A failure keeps the older figures.
+pub fn on_billing(mut s: Session, mut t: Track, r: JobResult, now_ns: u64) {
+    let query = t.billing_queue.remove(0) catch { NotFound { .. } => return }
+    let ok = false
+    if r is .Exited { code, stdout } && code == 0 {
+        ok = try {
+            apply_billing(mut s, mut t, query, stdout, now_ns)?
+            true
+        } catch { std.json.Bad { .. } | std.Malformed { .. } => false }
+    }
+    if !ok {
+        t.billing_problem = if r is .NotFound { BILLING_NO_MODAL } else { BILLING_FAILED }
+        // The other queries would fail, or wait, the same way.
+        if r is .NotFound | .TimedOut { t.billing_queue = [] }
+    }
+    if t.billing_queue.is_empty() {
+        s.billing.loading = false
+        s.billing.error = t.billing_problem.clone()
+    }
+}
+
+priv fn apply_billing(mut s: Session, mut t: Track, query: BillingQuery, json: str, now_ns: u64) fails { std.json.Bad, std.Malformed } {
+    match query {
+        .Summary => {
+            let root = std.json.Cursor.new(json)
+            let metered = amount_of(root.field("metered_cost")?)?
+            let billed = amount_of(root.field("billed_cost")?)?
+            let credits = amount_of(root.field("adjustments")?.field("credits")?)?
+            // Credits are an adjustment, so using them makes the amount negative.
+            let used = if credits < 0.0 { 0.0 - credits } else { 0.0 }
+            let left = s.billing.credits_included_usd - used
+            s.billing.month_metered_usd = metered
+            s.billing.month_billed_usd = billed
+            s.billing.credits_used_usd = used
+            s.billing.credits_left_usd = if left > 0.0 { left } else { 0.0 }
+            s.billing.loaded = true
+            t.summary_ns = .Some(now_ns)
+        }
+        .Month => s.billing.month_by_app = sum_by(json, "description")?
+        .Today => {
+            let rows = sum_by(json, "resource")?
+            let total: f64 = 0.0
+            for row in rows { total += row.cost_usd }
+            s.billing.today_usd = total
+            s.billing.today_loaded = true
+            s.billing.today_by_resource = rows
+        }
+        .Rates => {
+            s.models.rates = parse_rates(json)?
+            apply_rate(mut s)
+        }
+    }
+}
+
+/// Modal's names for the GPUs in `gpu_hour_cost_<…>`; the others are the name in lower case.
+priv fn rate_key(gpu: str) -> str {
+    match gpu {
+        "A10" => "a10g"
+        "A100" | "A100-40GB" => "a100_40gb"
+        "A100-80GB" => "a100_80gb"
+        "RTX-PRO-6000" => "rtx6000"
+        "H100!" => "h100"
+        _ => std.text.ascii_lower_str(gpu)
+    }
+}
+
+/// A price that is missing only leaves that GPU without one.
+pub fn parse_rates(json: str) -> GpuRates fails { std.json.Bad, std.Malformed } {
+    let root = std.json.Cursor.new(json)
+    let rates = GpuRates { known: true, memory_gib: amount_of(root.field("mem_gib_hour_cost")?)?, cpu_core: amount_of(root.field("cpu_hour_cost")?)? }
+    let seen: Vec<str> = []
+    for gpu in model_gpu_names() {
+        let key = rate_key(gpu)
+        if seen.contains(key) { continue }
+        seen.push(key.clone())
+        if root.opt_field("gpu_hour_cost_$key")? is .Some(price) { rates.gpus.push(GpuPrice { key, usd: amount_of(price)? }) }
+    }
+    rates
+}
+
+/// What one container of serve.py costs per hour on `gpu` (`L40S`, `H100:2`): GPUs, memory, CPU.
+/// `.None` for an unknown GPU and until Modal has told its prices.
+pub fn gpu_usd_per_hour(rates: GpuRates, gpu: str) -> Option<f64> {
+    let .Some(g) = model_gpu_of(gpu) else { return .None }
+    let key = rate_key(gpu.split(":")[0])
+    for price in rates.gpus {
+        if price.key == key { return .Some(price.usd * g.count.to_f64() + MEMORY_GIB * rates.memory_gib + CPU_CORES * rates.cpu_core) }
+    }
+    .None
+}
+
+/// Brings the hourly rate in line with the active model's GPU, unless it is configured by hand.
+pub fn apply_rate(mut s: Session) {
+    if s.rate_from_env { return }
+    let rate = gpu_usd_per_hour(s.models.rates, s.model.gpu)
+    s.usd_per_hour = rate ?? DEFAULT_USD_PER_HOUR
+    s.rate_from_modal = rate.is_some()
+}
+
+/// The report's costs added up per value of `key`, largest first.
+pub fn sum_by(json: str, key: str) -> Vec<Usage> fails { std.json.Bad, std.Malformed } {
+    let sums: Vec<Usage> = []
+    let rows = std.json.Cursor.new(json)
+    while rows.next_elem()? is .Some(row) {
+        let label = row.field(key)?.as_str()?
+        let cost = amount_of(row.field("cost")?)?
+        let is_new = true
+        for sum in mut sums {
+            if sum.label == label {
+                sum.cost_usd += cost
+                is_new = false
+            }
+        }
+        if is_new { sums.push(Usage { label, cost_usd: cost }) }
+    }
+    sums.sort_by { a, b => if a.cost_usd > b.cost_usd { .Less } else if a.cost_usd < b.cost_usd { .Greater } else { .Equal } }
+    sums
+}
+
+/// Modal writes amounts as text, such as "0.525" or "0E-8".
+priv fn amount_of(c: std.json.Cursor) -> f64 fails { std.json.Bad, std.Malformed } {
+    if c.kind()? is .Str { std.num.parse_f64(c.as_str()?)? } else { c.as_f64()? }
+}

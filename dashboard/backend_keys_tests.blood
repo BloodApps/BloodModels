@@ -1,0 +1,877 @@
+// The key against fake programs and temporary folders: never the real keyring, Modal or ~/.config.
+
+const OLD: str = "alter-dummy-schluessel-0001"
+const NEW: str = "neuer-dummy-schluessel-0002"
+
+/// Folders for one test, below `dir`: `ring` is the fake keyring, `run` XDG_RUNTIME_DIR.
+priv fn key_world(dir: str) needs { std.sys.Fs, std.sys.Env.TestControl } {
+    for name in ["ring", "run"] { let _ = try std.sys.Fs.make_dir_all("$dir/$name") }
+    std.sys.Env.Test.set("PATH", "/usr/bin:/bin")
+    std.sys.Env.Test.set("XDG_CONFIG_HOME", "$dir/config")
+    std.sys.Env.Test.set("XDG_RUNTIME_DIR", "$dir/run")
+}
+
+/// A keyring that is a folder; what it is asked goes to the log.
+priv fn key_jobs_ring(dir: str) -> Vec<str> {
+    let log = "echo \"$$*\" >>'$dir/log'; env >>'$dir/log'"
+    ["sh", "-c", "$log\nfor a; do slot=$$a; done\ncase \"$$1\" in lookup) [ -e '$dir/ring/'$$slot ] || exit 1; cat '$dir/ring/'$$slot;; store) cat >'$dir/ring/'$$slot;; clear) rm -f '$dir/ring/'$$slot;; esac", "fake-ring"]
+}
+
+/// `secret` is what the fake `modal secret create` does; everything it and the keyring see is logged.
+priv fn key_jobs(dir: str, secret: str) -> Jobs needs { std.sys.Env, std.sys.Env.TestControl } {
+    let log = "echo \"$$*\" >>'$dir/log'; env >>'$dir/log'"
+    let p = fakes("if [ \"$$1\" = secret ]; then\n$log\n$secret\nexit\nfi\n[ \"$$2\" = list ] && echo '[]'", "exit 99")
+    p.secret_tool = key_jobs_ring(dir)
+    jobs_with(move p)
+}
+
+const TAKES_IT: str = "stat -c %a \"$$5\" >>\"$$XDG_RUNTIME_DIR/../mode\"; cat \"$$5\" >\"$$XDG_RUNTIME_DIR/../server\"; echo Created"
+
+priv fn is_idle(s: Session) -> bool { s.key.work is .Idle }
+
+priv fn is_writing(s: Session) -> bool { s.key.work is .Writing }
+
+priv fn ask(mut s: Session, mut jobs: Jobs, move what: KeyCommand) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    step(mut s, mut jobs, .Key { ask: move what })
+}
+
+priv fn text_of(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) ?? "" }
+
+priv fn mode_of(path: str) -> u16 needs { std.sys.Fs } {
+    let stat: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+    if stat is .Some(st) { st.mode & 0o777 } else { 0 }
+}
+
+priv fn put(path: str, text: str) needs { std.sys.Fs } { let _ = try std.sys.write_text(path, text) }
+
+/// What lies in the private folder about keys, without the lock.
+priv fn key_files(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let names: Vec<str> = []
+    for entry in std.sys.Fs.list("$dir/config/modal-dashboard") ?? [] {
+        if entry.name != ".key.lock" && entry.name != "apps.json" { names.push(entry.name.clone()) }
+    }
+    names
+}
+
+priv fn leftovers(dir: str) -> u64 needs { std.sys.Fs } { (std.sys.Fs.list("$dir/run") ?? []).len() }
+
+priv fn key_texts(s: Session) -> str {
+    let k = s.key
+    "${session_text(s)}|${k.place}|${k.masked}|${k.pending_masked}|${k.advice}|${k.notice}|${k.error}|${k.shown}|${k.copy}|${k.shell}"
+}
+
+test "a key must be printable ASCII without spaces or commas" {
+    for bad in ["", "a b", "a\tb", "a\nb", "a\u{7f}", "schlüssel", "a,b"] { assert !key_problem(bad).is_empty() }
+    assert key_problem("sk-Ab9_\"'\\$$!").is_empty()
+    let long = ""
+    for _ in 0..2000 { long.push("a") }
+    assert !key_problem(long).is_empty()
+}
+
+test "the masked key shows its end only if it is long" {
+    assert masked_key("") == ""
+    assert masked_key("kurz-123") == "••••••••"
+    assert masked_key(OLD) == "••••••••0001"
+}
+
+test "output with the key, or with a piece of it, is not shown" {
+    assert without_key("Token missing", OLD) == "Token missing"
+    for text in ["key $OLD", "│ alter-dummy-   │\n│ schluessel-00  │", "alter-du…"] { assert without_key(text, OLD) == KEY_OUTPUT_HIDDEN }
+    assert without_key("x abc y", "abc") == KEY_OUTPUT_HIDDEN
+}
+
+test "the shell word quotes the path" {
+    assert key_shell(.Environment, "/f") == "$$VLLM_API_KEY"
+    assert key_shell(.Keyring, "/f") == "$$(secret-tool lookup service modal-dashboard slot active)"
+    assert key_shell(.File, "/a b/it's") == "$$(cat '/a b/it'\\''s')"
+}
+
+test "the environment wins over the keyring, and the keyring over nothing" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.with_prefix("dash")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let d = dir.path()
+        key_world(d)
+        let s = session_new()
+        let jobs = key_jobs(d, "exit 1")
+        // Nothing is refused for good before the keyring has answered.
+        step(mut s, mut jobs, .Send { text: "Hallo" })
+        assert s.wake_error == NOTICE_KEY_LOADING && s.chat.is_empty() && !s.sending
+        assert check_until(mut s, mut jobs, 1000, is_idle)
+        assert s.key.source is .Missing
+        put("$d/ring/active", OLD)
+        ask(mut s, mut jobs, .Reload)
+        assert check_until(mut s, mut jobs, 1000, is_idle)
+        assert s.key.source is .Keyring
+        assert s.key.masked == masked_key(OLD)
+        assert s.key.shell.contains("secret-tool lookup")
+        std.sys.Env.Test.set("VLLM_API_KEY", " $NEW\n")
+        step(mut s, mut jobs, .Tick)
+        assert s.key.source is .Environment
+        assert s.key.overridden
+        assert s.key.advice == KEY_OVERRIDDEN
+        assert s.key.masked == masked_key(NEW)
+        shutdown(move jobs)
+        assert !key_texts(s).contains("dummy")
+    }
+}
+
+test "a key in a file moves to the keyring once there is one" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.with_prefix("dash")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let d = dir.path()
+        key_world(d)
+        let _ = try std.sys.Fs.make_dir_all("$d/config/modal-dashboard")
+        put("$d/config/modal-dashboard/key", "$NEW\n")
+        put("$d/ring/active", OLD)
+        let s = session_new()
+        let jobs = key_jobs(d, "exit 1")
+        assert check_until(mut s, mut jobs, 1000, is_idle)
+        shutdown(move jobs)
+        assert s.key.source is .Keyring
+        assert s.key.masked == masked_key(NEW)
+        assert text_of("$d/ring/active") == NEW
+        assert !(std.sys.Fs.exists("$d/config/modal-dashboard/key") ?? true)
+    }
+}
+
+test "without a keyring the key is in a private file, even in a folder that was open" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.with_prefix("dash")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let d = dir.path()
+        key_world(d)
+        let folder = "$d/config/modal-dashboard"
+        let _ = try std.sys.Fs.make_dir_all(folder)
+        assert mode_of(folder) != 0o700
+        let s = session_new()
+        let jobs = key_jobs(d, "exit 1")
+        jobs.programs.secret_tool = ["sh", "-c", "cat >/dev/null; echo 'Could not connect' >&2; exit 1"]
+        assert check_until(mut s, mut jobs, 1000, is_idle)
+        assert s.key.source is .Missing
+        assert s.key.notice.contains("Could not connect")
+        ask(mut s, mut jobs, .Enter { text: " $NEW\n" })
+        assert check_until(mut s, mut jobs, 1000, is_idle)
+        assert s.key.source is .Missing
+        assert mode_of("$folder/key-pending") == 0o600
+        ask(mut s, mut jobs, .KeepLocally)
+        assert check_until(mut s, mut jobs, 1000, is_idle)
+        assert s.key.source is .File
+        assert s.key.place == "Datei $folder/key"
+        assert s.key.shell == "$$(cat '$folder/key')"
+        assert s.key.pending_masked == ""
+        assert text_of("$folder/key") == NEW
+        assert mode_of("$folder/key") == 0o600
+        assert mode_of(folder) == 0o700
+        assert key_files(d) == ["key"]
+        // The next start finds it.
+        shutdown(move jobs)
+        let again = session_new()
+        let later = key_jobs(d, "exit 1")
+        later.programs.secret_tool = ["/nonexistent/secret-tool"]
+        assert check_until(mut again, mut later, 1000, is_idle)
+        shutdown(move later)
+        assert again.key.source is .File
+        assert again.key.masked == masked_key(NEW)
+    }
+}
+
+test "a new key replaces the old one only after Modal took it, and shows up nowhere" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.with_prefix("dash")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let d = dir.path()
+        key_world(d)
+        put("$d/ring/active", OLD)
+        let s = session_new()
+        let jobs = key_jobs(d, TAKES_IT)
+        assert check_until(mut s, mut jobs, 1000, is_idle)
+        s.key.server = .Differs
+        s.wake_error = NOTICE_BAD_KEY
+        ask(mut s, mut jobs, .Generate)
+        assert s.key.work is .Saving
+        // Not before it is saved.
+        ask(mut s, mut jobs, .WriteToModal)
+        assert check_until(mut s, mut jobs, 1000, is_idle)
+        let fresh = text_of("$d/ring/pending")
+        assert fresh.len() == 64
+        assert s.key.masked == masked_key(OLD)
+        assert s.key.pending_masked == masked_key(fresh)
+        assert !(std.sys.Fs.exists("$d/server") ?? true)
+        ask(mut s, mut jobs, .WriteToModal)
+        assert check_until(mut s, mut jobs, 1000, is_writing)
+        assert check_until(mut s, mut jobs, 1000, is_idle)
+        assert s.key.error == ""
+        assert s.key.notice == KEY_WRITTEN
+        assert text_of("$d/server") == "{\"VLLM_API_KEY\":\"$fresh\"}"
+        assert text_of("$d/mode") == "600\n"
+        assert text_of("$d/ring/active") == fresh
+        assert !(std.sys.Fs.exists("$d/ring/pending") ?? true)
+        assert s.key.masked == masked_key(fresh) && s.key.pending_masked == ""
+        assert s.key.server is .Unknown && s.wake_error == ""
+        assert !s.key.unconfirmed
+        assert leftovers(d) == 0
+        let log = text_of("$d/log")
+        assert log.contains("secret create vllm-key --from-json $d/run/$SECRET_FILE")
+        assert log.contains(" --force")
+        for secret in [OLD, fresh.clone()] { assert !log.contains(secret) && !key_texts(s).contains(secret) }
+        // Another one is different.
+        ask(mut s, mut jobs, .Generate)
+        assert check_until(mut s, mut jobs, 1000, is_idle)
+        assert text_of("$d/ring/pending") != fresh
+        shutdown(move jobs)
+    }
+}
+
+test "a write that fails keeps the old key and does not show the new one" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.with_prefix("dash")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let d = dir.path()
+        key_world(d)
+        put("$d/ring/active", OLD)
+        put("$d/ring/pending", NEW)
+        for c in [("echo 'Token missing. Could not authenticate client. If' >&2; exit 1", "Token missing"), ("cat \"$$5\"; exit 2", KEY_OUTPUT_HIDDEN)] {
+            let s = session_new()
+            let jobs = key_jobs(d, c.0)
+            assert check_until(mut s, mut jobs, 1000, is_idle)
+            ask(mut s, mut jobs, .WriteToModal)
+            assert check_until(mut s, mut jobs, 1000, is_idle)
+            shutdown(move jobs)
+            assert s.key.error.contains(c.1)
+            assert !key_texts(s).contains("dummy")
+            assert !s.key.unconfirmed
+            assert s.key.masked == masked_key(OLD) && s.key.pending_masked == masked_key(NEW)
+            assert text_of("$d/ring/active") == OLD && text_of("$d/ring/pending") == NEW
+            assert leftovers(d) == 0
+        }
+    }
+}
+
+test "a write that is killed or takes too long is not taken for a failure" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Random.Live } {
+        for script in ["kill -9 $$$$", "sleep 60", "echo 'Connection lost' >&2; exit 1"] {
+            let dir = std.r#test.TempDir.with_prefix("dash")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let d = dir.path()
+            key_world(d)
+            put("$d/ring/active", OLD)
+            put("$d/ring/pending", NEW)
+            let s = session_new()
+            let jobs = key_jobs(d, script)
+            jobs.keys.write_max_s = 1
+            assert check_until(mut s, mut jobs, 1000, is_idle)
+            ask(mut s, mut jobs, .WriteToModal)
+            assert check_until(mut s, mut jobs, 1000, is_writing)
+            assert check_until(mut s, mut jobs, 1000, is_idle)
+            assert s.key.unconfirmed && s.key.advice == KEY_UNCONFIRMED && !s.key.error.contains("unklar")
+            assert leftovers(d) == 0
+            assert text_of("$d/ring/active") == OLD && text_of("$d/ring/pending") == NEW
+            assert s.key.masked == masked_key(OLD)
+            shutdown(move jobs)
+        }
+    }
+}
+
+test "a write with an open end keeps both keys, also across a restart, until it is settled" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Random.Live } {
+        for closed in [false, true] {
+            let dir = std.r#test.TempDir.with_prefix("dash")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let d = dir.path()
+            key_world(d)
+            put("$d/ring/active", OLD)
+            put("$d/ring/pending", NEW)
+            let s = session_new()
+            let jobs = key_jobs(d, "sleep 60")
+            assert check_until(mut s, mut jobs, 1000, is_idle)
+            ask(mut s, mut jobs, .WriteToModal)
+            assert check_until(mut s, mut jobs, 1000, is_writing)
+            assert leftovers(d) == 1
+            if !closed {
+                ask(mut s, mut jobs, .CancelWrite)
+                assert s.key.unconfirmed && s.key.advice == KEY_UNCONFIRMED && !s.key.error.contains("unklar")
+                ask(mut s, mut jobs, .Generate)
+                assert check_until(mut s, mut jobs, 1000, is_idle)
+                assert s.key.error == KEY_REFUSED_UNCONFIRMED
+            }
+            shutdown(move jobs)
+            assert leftovers(d) == 0
+            assert text_of("$d/ring/active") == OLD && text_of("$d/ring/pending") == NEW
+            let again = session_new()
+            let failing = key_jobs(d, "exit 2")
+            assert check_until(mut again, mut failing, 1000, is_idle)
+            assert again.key.unconfirmed && again.key.advice == KEY_UNCONFIRMED
+            // A later failure does not say how the first attempt ended, not even a sure one.
+            ask(mut again, mut failing, .WriteToModal)
+            assert check_until(mut again, mut failing, 1000, is_idle)
+            assert again.key.unconfirmed
+            shutdown(move failing)
+            let last = session_new()
+            let working = key_jobs(d, TAKES_IT)
+            assert check_until(mut last, mut working, 1000, is_idle)
+            ask(mut last, mut working, .WriteToModal)
+            assert check_until(mut last, mut working, 1000, is_idle)
+            shutdown(move working)
+            assert !last.key.unconfirmed && last.key.masked == masked_key(NEW)
+            assert key_files(d).is_empty()
+        }
+    }
+}
+
+test "without XDG_RUNTIME_DIR nothing is written to Modal" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.with_prefix("dash")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let d = dir.path()
+        key_world(d)
+        std.sys.Env.Test.unset("XDG_RUNTIME_DIR")
+        put("$d/ring/pending", NEW)
+        let s = session_new()
+        let jobs = key_jobs(d, "exit 0")
+        assert check_until(mut s, mut jobs, 1000, is_idle)
+        ask(mut s, mut jobs, .WriteToModal)
+        assert check_until(mut s, mut jobs, 1000, is_idle)
+        shutdown(move jobs)
+        assert s.key.error == KEY_NO_RUNTIME_DIR
+        assert !text_of("$d/log").contains("secret create")
+        assert s.key.pending_masked == masked_key(NEW)
+    }
+}
+
+test "secret files of dead apps are removed at the start" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.with_prefix("dash")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let d = dir.path()
+        key_world(d)
+        // Process 1 runs, but it is another program.
+        for name in ["${SECRET_FILE}999999999.json", "${SECRET_FILE}1.json", "${SECRET_FILE}x.json", "etwas-anderes"] { put("$d/run/$name", "x") }
+        let s = session_new()
+        let jobs = key_jobs(d, "exit 1")
+        step(mut s, mut jobs, .Tick)
+        shutdown(move jobs)
+        assert leftovers(d) == 1
+        assert text_of("$d/run/etwas-anderes") == "x"
+    }
+}
+
+test "the clear key is there only while revealed, or once for a copy" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.with_prefix("dash")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let d = dir.path()
+        key_world(d)
+        put("$d/ring/active", OLD)
+        put("$d/ring/pending", NEW)
+        let s = session_new()
+        let jobs = key_jobs(d, "exit 1")
+        assert check_until(mut s, mut jobs, 1000, is_idle)
+        ask(mut s, mut jobs, .Show { slot: .Pending })
+        assert s.key.shown == NEW && s.key.shown_slot is .Some(.Pending)
+        ask(mut s, mut jobs, .Show { slot: .Active })
+        assert s.key.shown == OLD
+        ask(mut s, mut jobs, .Hide)
+        assert !key_texts(s).contains("dummy")
+        ask(mut s, mut jobs, .Show { slot: .Active })
+        std.sys.Clock.Test.advance(std.time.seconds(60))
+        step(mut s, mut jobs, .Tick)
+        assert s.key.shown == "" && s.key.shown_slot.is_none()
+        ask(mut s, mut jobs, .Copy { slot: .Active })
+        assert s.key.copy == OLD
+        step(mut s, mut jobs, .Tick)
+        shutdown(move jobs)
+        assert !key_texts(s).contains("dummy")
+    }
+}
+
+test "discard drops the new key, forget all saved ones" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.with_prefix("dash")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let d = dir.path()
+        key_world(d)
+        put("$d/ring/active", OLD)
+        put("$d/ring/pending", NEW)
+        let s = session_new()
+        let jobs = key_jobs(d, "exit 1")
+        assert check_until(mut s, mut jobs, 1000, is_idle)
+        ask(mut s, mut jobs, .Discard)
+        assert check_until(mut s, mut jobs, 1000, is_idle)
+        assert s.key.pending_masked == "" && text_of("$d/ring/active") == OLD
+        ask(mut s, mut jobs, .Enter { text: "zu kurz, falsch" })
+        assert !s.key.error.is_empty() && s.key.pending_masked == ""
+        ask(mut s, mut jobs, .Forget)
+        assert check_until(mut s, mut jobs, 1000, is_idle)
+        shutdown(move jobs)
+        assert s.key.source is .Missing && s.key.error == ""
+        assert (std.sys.Fs.list("$d/ring") ?? []).is_empty()
+    }
+}
+
+test "a running container from before the write has to go, a newer one does not" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/nonexistent")
+        let s = session_new()
+        let ks = KeyStore { active: OLD, active_in: .Keyring, loaded: true, written_s: .Some(1000) }
+        let old = Seen { id: "ta-1", begin_s: 990, last_seen_s: 1001, started: true, present: true, ready: true }
+        let t = Track { seen: [old.clone()] }
+        s.key.server = .Differs
+        refresh_key(mut s, mut ks, t, 0)
+        assert s.key.restart_needed && !s.key.redeploy
+        assert s.key.advice.contains("«Stoppen»")
+        t.seen[0].present = false
+        t.seen.push(Seen { begin_s: 1010, ..old })
+        refresh_key(mut s, mut ks, t, 0)
+        // The refusal came from the old container, so the new one has not been heard yet.
+        assert !s.key.restart_needed && !s.key.redeploy && s.key.server is .Unknown
+        s.key.server = .Differs
+        refresh_key(mut s, mut ks, t, 0)
+        assert s.key.redeploy && s.key.advice.contains("neu bereitstellen")
+        s.key.server = .Matches
+        refresh_key(mut s, mut ks, t, 0)
+        assert !s.key.redeploy && s.key.advice == ""
+    }
+}
+
+test "only a chat answer says that the key matches" {
+    provide { std.sys.Env.Empty } {
+        let s = session_new()
+        let t = Track {}
+        begin_chat(mut s, mut t, 0)
+        on_chat(mut s, mut t, .Exited { code: 0, stdout: "{}\n401" }, 1)
+        assert s.key.server is .Differs
+        assert s.wake_error == NOTICE_BAD_KEY
+        begin_start(mut s, mut t, 2)
+        on_health(mut s, mut t, .Exited { code: 0, stdout: "{}\n200" }, 3)
+        assert s.key.server is .Differs
+        on_chat(mut s, mut t, .Exited { code: 0, stdout: "data: {\"choices\":[{\"delta\":{\"content\":\"ja\"},\"finish_reason\":\"stop\"}]}\n\n\n200" }, 4)
+        assert s.key.server is .Matches
+        on_health(mut s, mut t, .Exited { code: 0, stdout: "\n401" }, 5)
+        assert s.key.server is .Differs
+    }
+    assert context_size(" 65536 ", 7) == 65536
+    assert context_size("viel", 7) == 7 && context_size("", 7) == 7
+}
+
+priv fn settled(mut s: Session, mut jobs: Jobs, move what: KeyCommand) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random } {
+    ask(mut s, mut jobs, move what)
+    check_until(mut s, mut jobs, 1000, is_idle)
+}
+
+const NO_RING: str = "cat >/dev/null; echo 'Could not connect' >&2; exit 1"
+
+test "taking a key over keeps the old one, which can be brought back and swapped again" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Random.Live } {
+        for with_ring in [true, false] {
+            let dir = std.r#test.TempDir.with_prefix("dash")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let d = dir.path()
+            key_world(d)
+            let s = session_new()
+            let jobs = key_jobs(d, "sleep 60")
+            if !with_ring { jobs.programs.secret_tool = ["sh", "-c", NO_RING] }
+            let place = if with_ring { "$d/ring/" } else { "$d/config/modal-dashboard/key-" }
+            let active = if with_ring { "$d/ring/active" } else { "$d/config/modal-dashboard/key" }
+            assert check_until(mut s, mut jobs, 1000, is_idle)
+            assert settled(mut s, mut jobs, .Enter { text: OLD }) && !s.key.replaces_saved
+            assert settled(mut s, mut jobs, .KeepLocally) && s.key.previous_masked.is_empty()
+            assert settled(mut s, mut jobs, .Enter { text: NEW }) && s.key.replaces_saved
+            // A cancelled write, then the wrong click: the old key may be the server's.
+            ask(mut s, mut jobs, .WriteToModal)
+            assert check_until(mut s, mut jobs, 1000, is_writing)
+            ask(mut s, mut jobs, .CancelWrite)
+            assert s.key.unconfirmed
+            assert settled(mut s, mut jobs, .KeepLocally)
+            assert text_of(active) == NEW && text_of("${place}previous") == OLD
+            assert s.key.masked == masked_key(NEW) && s.key.previous_masked == [masked_key(OLD)]
+            assert settled(mut s, mut jobs, .Restore { index: 0 })
+            assert text_of(active) == OLD && text_of("${place}previous") == NEW
+            assert s.key.pending_masked == "" && s.key.error == ""
+            assert text_of("${place}pending") == ""
+            // The next start still knows it.
+            shutdown(move jobs)
+            let again = session_new()
+            let later = key_jobs(d, "exit 1")
+            if !with_ring { later.programs.secret_tool = ["sh", "-c", NO_RING] }
+            assert check_until(mut again, mut later, 1000, is_idle)
+            assert again.key.previous_masked == [masked_key(NEW)]
+            assert settled(mut again, mut later, .Forget)
+            shutdown(move later)
+            assert again.key.previous_masked.is_empty() && text_of("${place}previous") == ""
+            // Entries of a keyring that is down may come back.
+            assert again.key.error.contains("wieder auftauchen") == !with_ring
+        }
+    }
+}
+
+test "an old key that cannot be saved as the previous one stays in use" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.with_prefix("dash")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let d = dir.path()
+        key_world(d)
+        put("$d/ring/active", OLD)
+        put("$d/ring/pending", NEW)
+        // Neither the keyring nor the folder takes it.
+        let _ = try std.sys.Fs.make_dir_all("$d/ring/previous")
+        let _ = try std.sys.Fs.make_dir_all("$d/config/modal-dashboard/key-previous/x")
+        let s = session_new()
+        let jobs = key_jobs(d, "exit 1")
+        assert check_until(mut s, mut jobs, 1000, is_idle)
+        assert settled(mut s, mut jobs, .KeepLocally)
+        shutdown(move jobs)
+        assert s.key.error.contains(KEY_NOT_SWAPPED)
+        assert text_of("$d/ring/active") == OLD && text_of("$d/ring/pending") == NEW
+    }
+}
+
+test "only a usage error or a missing login proves that Modal does not have the key" {
+    assert is_before_upload(.Exited { code: 2, stdout: "", stderr: "Usage: modal" })
+    assert is_before_upload(.Exited { code: 1, stdout: "", stderr: "│ Token missing. Could not authenticate   │\n│ client. If you │" })
+    for said in ["", "Connection lost", "Internal error"] { assert !is_before_upload(.Exited { code: 1, stdout: "", stderr: said.clone() }) }
+    assert !is_before_upload(.TimedOut)
+}
+
+test "after an open write nothing replaces a pending key that cannot be read" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.with_prefix("dash")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let d = dir.path()
+        key_world(d)
+        put("$d/ring/active", OLD)
+        put("$d/ring/pending", NEW)
+        let _ = try std.sys.Fs.make_dir_all("$d/config/modal-dashboard")
+        put("$d/config/modal-dashboard/write-unconfirmed", "")
+        let s = session_new()
+        let jobs = key_jobs(d, "exit 1")
+        let ring = jobs.programs.secret_tool.clone()
+        jobs.programs.secret_tool = ["sh", "-c", NO_RING]
+        assert check_until(mut s, mut jobs, 1000, is_idle)
+        assert s.key.unreadable && s.key.advice == KEY_UNREADABLE
+        assert settled(mut s, mut jobs, .Generate)
+        assert s.key.error == KEY_UNREADABLE && s.key.pending_masked == ""
+        assert key_files(d) == ["write-unconfirmed"]
+        // The keyring is back.
+        jobs.programs.secret_tool = move ring
+        assert settled(mut s, mut jobs, .Enter { text: "dritter-dummy-schluessel" })
+        assert s.key.error == KEY_CHANGED
+        assert s.key.unconfirmed && !s.key.unreadable
+        assert s.key.pending_masked == masked_key(NEW)
+        shutdown(move jobs)
+        assert text_of("$d/ring/pending") == NEW && text_of("$d/ring/active") == OLD
+    }
+}
+
+test "two windows do not overwrite each other's keys" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.with_prefix("dash")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let d = dir.path()
+        key_world(d)
+        put("$d/ring/active", OLD)
+        let one = session_new()
+        let jobs_one = key_jobs(d, "sleep 60")
+        assert check_until(mut one, mut jobs_one, 1000, is_idle)
+        let two = session_new()
+        let jobs_two = key_jobs(d, "exit 1")
+        assert check_until(mut two, mut jobs_two, 1000, is_idle)
+        assert settled(mut one, mut jobs_one, .Enter { text: NEW })
+        ask(mut one, mut jobs_one, .WriteToModal)
+        assert check_until(mut one, mut jobs_one, 1000, is_writing)
+        // While the first one is at it.
+        ask(mut two, mut jobs_two, .Generate)
+        assert two.key.error == KEY_OTHER_WINDOW && is_idle(two)
+        ask(mut one, mut jobs_one, .CancelWrite)
+        assert one.key.unconfirmed
+        step(mut one, mut jobs_one, .Tick)
+        // Afterwards: the second one has not seen the pending key yet.
+        assert settled(mut two, mut jobs_two, .Generate)
+        assert two.key.error == KEY_CHANGED
+        assert two.key.unconfirmed && two.key.pending_masked == masked_key(NEW)
+        assert settled(mut two, mut jobs_two, .Generate)
+        assert two.key.error == KEY_REFUSED_UNCONFIRMED
+        assert text_of("$d/ring/pending") == NEW
+        shutdown(move jobs_one)
+        shutdown(move jobs_two)
+    }
+}
+
+test "a keyring key that could not be read is kept as the previous one" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.with_prefix("dash")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let d = dir.path()
+        key_world(d)
+        put("$d/ring/active", OLD)
+        let s = session_new()
+        let jobs = key_jobs(d, "exit 1")
+        let ring = jobs.programs.secret_tool.clone()
+        jobs.programs.secret_tool = ["sh", "-c", NO_RING]
+        assert check_until(mut s, mut jobs, 1000, is_idle)
+        assert settled(mut s, mut jobs, .Enter { text: NEW })
+        assert settled(mut s, mut jobs, .KeepLocally)
+        jobs.programs.secret_tool = move ring
+        assert settled(mut s, mut jobs, .Reload)
+        shutdown(move jobs)
+        assert text_of("$d/ring/active") == NEW && text_of("$d/ring/previous") == OLD
+        assert key_files(d).is_empty()
+    }
+}
+
+test "an answer to a request with the old key says nothing about the new one" {
+    provide { std.sys.Env.Empty } {
+        let s = session_new()
+        let t = Track {}
+        for status in ["200", "401"] {
+            s.key.server = .Unknown
+            begin_chat(mut s, mut t, 0)
+            t.key_count += 1
+            on_chat(mut s, mut t, .Exited { code: 0, stdout: "data: {\"choices\":[{\"delta\":{\"content\":\"ja\"},\"finish_reason\":\"stop\"}]}\n\n\n$status" }, 1)
+            assert s.key.server is .Unknown
+        }
+        assert s.wake_error == OLD_KEY_ANSWER
+        begin_start(mut s, mut t, 2)
+        on_health(mut s, mut t, .Exited { code: 0, stdout: "\n401" }, 3)
+        assert s.key.server is .Unknown && s.starting
+    }
+}
+
+test "a key change during a request is noticed" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.with_prefix("dash")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let d = dir.path()
+        key_world(d)
+        put("$d/ring/active", OLD)
+        put("$d/ring/pending", NEW)
+        let s = session_new()
+        let jobs = key_jobs(d, "exit 1")
+        jobs.programs.curl = ["sh", "-c", "cat >/dev/null; while [ ! -e '$d/go' ]; do sleep 0.01; done; printf '\\n401'"]
+        assert check_until(mut s, mut jobs, 1000, is_idle)
+        step(mut s, mut jobs, .Send { text: "Hallo" })
+        assert check_until(mut s, mut jobs, 1000) { s => s.metrics.requests == 1 }
+        assert settled(mut s, mut jobs, .KeepLocally)
+        assert s.key.masked == masked_key(NEW) && s.sending
+        put("$d/go", "x")
+        assert check_until(mut s, mut jobs, 1000) { s => !s.sending }
+        assert s.key.server is .Unknown && !s.key.redeploy
+        // Removing the key ends a start.
+        let _ = try std.sys.Fs.remove("$d/go")
+        step(mut s, mut jobs, .Start)
+        assert s.starting
+        assert settled(mut s, mut jobs, .Forget)
+        step(mut s, mut jobs, .Tick)
+        shutdown(move jobs)
+        assert !s.starting && s.wake_error == NOTICE_NO_KEY
+    }
+}
+
+test "writing the same key again makes no container outdated, and a deploy ends its offer" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/nonexistent")
+        let s = session_new()
+        let ks = KeyStore { active: OLD, active_in: .Keyring, loaded: true }
+        let t = Track { seen: [Seen { id: "ta-1", begin_s: 990, last_seen_s: 1001, started: true, present: true, ready: true }] }
+        s.key.server = .Matches
+        ks.writing = .Some(.Active)
+        end_write(s, mut ks, .Exited { code: 0, stdout: "" }, true, 1000)
+        refresh_key(mut s, mut ks, t, 0)
+        assert !s.key.restart_needed && s.key.server is .Matches
+        // Unknown whether the server had it: the first write counts, the second does not.
+        ks.written_key = ""
+        s.key.server = .Unknown
+        for at in [980i64, 1000] {
+            ks.writing = .Some(.Active)
+            end_write(s, mut ks, .Exited { code: 0, stdout: "" }, true, at)
+        }
+        refresh_key(mut s, mut ks, t, 0)
+        assert !s.key.restart_needed
+        // Nor does the first one claim an old key for a container that never refused this one.
+        ks.written_key = ""
+        ks.writing = .Some(.Active)
+        end_write(s, mut ks, .Exited { code: 0, stdout: "" }, true, 1000)
+        refresh_key(mut s, mut ks, t, 0)
+        assert !s.key.restart_needed && !s.key.advice.contains("alten Schlüssel")
+        s.key.server = .Differs
+        refresh_key(mut s, mut ks, t, 0)
+        assert s.key.restart_needed
+        ks.written_s = .Some(980)
+        refresh_key(mut s, mut ks, t, 0)
+        s.key.server = .Differs
+        s.wake_error = NOTICE_BAD_KEY
+        refresh_key(mut s, mut ks, t, 0)
+        assert s.key.redeploy
+        note_deployed(mut ks, 1010)
+        refresh_key(mut s, mut ks, t, 0)
+        assert !s.key.redeploy && s.key.server is .Unknown && s.wake_error == ""
+        assert s.key.restart_needed
+    }
+}
+
+/// Makes the fake keyring answer like one that is `down`, or whose unlock prompt is `dismissed`:
+/// then everything ends with 1 and says nothing.
+priv fn set_ring(mut jobs: Jobs, dir: str, mode: str) {
+    if mode == "up" { jobs.programs.secret_tool = key_jobs_ring(dir) }
+    if mode == "down" { jobs.programs.secret_tool = ["sh", "-c", NO_RING] }
+    if mode == "dismissed" { jobs.programs.secret_tool = ["false"] }
+}
+
+/// Every key that is stored anywhere.
+priv fn all_stored(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let keys: Vec<str> = []
+    for name in ["active", "pending", "previous"] { add_keys(mut keys, keys_in(text_of("$dir/ring/$name"))) }
+    for name in ["key", "key-pending", "key-previous"] { add_keys(mut keys, keys_in(text_of("$dir/config/modal-dashboard/$name"))) }
+    keys
+}
+
+/// The rule that no stored key gets lost: every one of `before` is still stored.
+priv fn none_lost(dir: str, before: Vec<str>) -> bool needs { std.sys.Fs } {
+    let now = all_stored(dir)
+    for key in before {
+        if !now.contains(key) { return false }
+    }
+    true
+}
+
+test "no order of keyring failures and clicks loses a stored key" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Random.Live } {
+        let modes = ["up", "down", "dismissed"]
+        for order in 0u64..27 {
+            let dir = std.r#test.TempDir.with_prefix("dash")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let d = dir.path()
+            key_world(d)
+            put("$d/ring/active", OLD)
+            let digits = order
+            for round in 0u64..4 {
+                // The last start has a working keyring, which then holds everything.
+                let mode = if round == 3 { "up" } else { modes[digits % 3].clone() }
+                digits = digits / 3
+                let s = session_new()
+                let jobs = key_jobs(d, "exit 1")
+                set_ring(mut jobs, d, mode)
+                let before = all_stored(d)
+                assert check_until(mut s, mut jobs, 1000, is_idle)
+                assert none_lost(d, before)
+                if round < 3 {
+                    let asks: Vec<KeyCommand> = [.Enter { text: "dummy-round-$round-first-key" }, .Enter { text: "dummy-round-$round-second-key" }, .KeepLocally, .Restore { index: 0 }, .KeepLocally]
+                    for what in move asks {
+                        before = all_stored(d)
+                        assert settled(mut s, mut jobs, move what)
+                        assert none_lost(d, before)
+                        // The prompt is answered in the middle of it.
+                        if mode == "dismissed" && order % 2 == 0 { set_ring(mut jobs, d, "up") }
+                    }
+                } else {
+                    assert key_files(d).is_empty()
+                    let shown: Vec<str> = [s.key.masked.clone()]
+                    if s.key.pending_masked != "" { shown.push(s.key.pending_masked.clone()) }
+                    for key in s.key.previous_masked { shown.push(key.clone()) }
+                    // Nothing is hidden from the user either.
+                    assert shown.len() == all_stored(d).len()
+                    assert all_stored(d).contains(OLD)
+                }
+                shutdown(move jobs)
+            }
+        }
+    }
+}
+
+test "a dismissed keyring prompt does not let a new key replace the hidden one" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.with_prefix("dash")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let d = dir.path()
+        key_world(d)
+        put("$d/ring/active", OLD)
+        let s = session_new()
+        let jobs = key_jobs(d, "exit 1")
+        // Lookups say "not found", but storing works, as if it had unlocked the keyring.
+        jobs.programs.secret_tool = ["sh", "-c", "for a; do case \"$$a\" in store) touch '$d/open';; esac; done; [ -e '$d/open' ] || exit 1; exec \"$$@\"", "prompt"]
+        for a in key_jobs_ring(d) { jobs.programs.secret_tool.push(a.clone()) }
+        assert check_until(mut s, mut jobs, 1000, is_idle)
+        assert s.key.source is .Missing
+        assert settled(mut s, mut jobs, .Enter { text: NEW })
+        // Now the old key can be seen, so nothing was done.
+        assert s.key.error == KEY_CHANGED && s.key.masked == masked_key(OLD)
+        assert settled(mut s, mut jobs, .Enter { text: NEW })
+        assert s.key.replaces_saved
+        shutdown(move jobs)
+        assert text_of("$d/ring/active") == OLD && text_of("$d/ring/pending") == NEW
+    }
+}
+
+test "a keyring key joins the previous ones even if files hold two newer keys" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.with_prefix("dash")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let d = dir.path()
+        key_world(d)
+        let _ = try std.sys.Fs.make_dir_all("$d/config/modal-dashboard")
+        put("$d/ring/active", "dummy-key-a-0001")
+        put("$d/config/modal-dashboard/key", "dummy-key-c-0003")
+        put("$d/config/modal-dashboard/key-previous", "dummy-key-b-0002")
+        let s = session_new()
+        let jobs = key_jobs(d, "exit 1")
+        assert check_until(mut s, mut jobs, 1000, is_idle)
+        assert s.key.notice == KEY_FOUND_ANOTHER
+        assert text_of("$d/ring/active") == "dummy-key-c-0003"
+        assert text_of("$d/ring/previous") == "dummy-key-b-0002\ndummy-key-a-0001"
+        // The older one can be used again, and one can be removed on its own.
+        assert settled(mut s, mut jobs, .Restore { index: 1 })
+        assert text_of("$d/ring/active") == "dummy-key-a-0001"
+        assert text_of("$d/ring/previous") == "dummy-key-c-0003\ndummy-key-b-0002"
+        assert settled(mut s, mut jobs, .DropPrevious { index: 1 })
+        assert text_of("$d/ring/previous") == "dummy-key-c-0003"
+        assert settled(mut s, mut jobs, .DropPrevious { index: 0 })
+        shutdown(move jobs)
+        assert text_of("$d/ring/previous") == "" && s.key.previous_masked.is_empty()
+        assert text_of("$d/ring/active") == "dummy-key-a-0001" && text_of("$d/ring/probe") == ""
+    }
+}
+
+test "a key that is already in use or pending is not taken over again" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.with_prefix("dash")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let d = dir.path()
+        key_world(d)
+        put("$d/ring/active", OLD)
+        let s = session_new()
+        let jobs = key_jobs(d, TAKES_IT)
+        assert check_until(mut s, mut jobs, 1000, is_idle)
+        assert settled(mut s, mut jobs, .Enter { text: OLD })
+        assert s.key.notice == KEY_IN_USE && s.key.pending_masked == "" && s.key.error == ""
+        // Writing it is still possible.
+        assert settled(mut s, mut jobs, .WriteToModal)
+        assert s.key.notice == KEY_WRITTEN && s.key.error == ""
+        assert settled(mut s, mut jobs, .Enter { text: NEW })
+        assert settled(mut s, mut jobs, .Enter { text: NEW })
+        assert s.key.notice == KEY_IS_PENDING && s.key.previous_masked.is_empty()
+        // One sentence about the file, however many are written.
+        set_ring(mut jobs, d, "down")
+        assert settled(mut s, mut jobs, .KeepLocally)
+        assert settled(mut s, mut jobs, .Restore { index: 0 })
+        shutdown(move jobs)
+        assert s.key.notice.starts_with(IN_A_FILE) && s.key.notice.lines().len() == 1
+    }
+}
+
+test "a keyring that only claims to have stored something is not relied on" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.with_prefix("dash")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let d = dir.path()
+        key_world(d)
+        let s = session_new()
+        let jobs = key_jobs(d, "exit 1")
+        jobs.programs.secret_tool = ["sh", "-c", "[ \"$$1\" = store ] && cat >/dev/null", "fake-ring"]
+        assert check_until(mut s, mut jobs, 1000, is_idle)
+        assert settled(mut s, mut jobs, .Enter { text: NEW })
+        shutdown(move jobs)
+        assert key_files(d) == ["key-pending"]
+        assert s.key.notice.contains(KEY_LOCKED)
+    }
+}

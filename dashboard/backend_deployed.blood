@@ -1,0 +1,93 @@
+// With which settings each app was deployed last, and which apps this dashboard has to do with. Kept
+// in the config folder, so that a restart neither forgets that the deployed app differs from its
+// entry nor loses sight of an app whose entry was removed. Names and sizes only, no secrets.
+
+const RECORDS_FILE: str = "apps.json"
+
+pub struct DeployRecord {
+    pub app: str
+    /// Whether the rest is what is deployed. False for an app that was deployed elsewhere or by a
+    /// deploy whose end nobody has seen.
+    pub known: bool = false
+    pub gpu: str = ""
+    pub context: u64 = 0
+    pub scaledown: u64 = 0
+    pub files: Vec<str> = []
+    /// When a deploy made here ended, in Unix seconds. Containers that started before it may be of
+    /// another version. 0 for a record saved without it: it counts for every container.
+    pub at_s: i64 = 0
+}
+
+/// What a deploy of `m` leads to; `context` is LLM_CONTEXT or the entry's own.
+pub fn deploy_record(m: ModelEntry, context: u64) -> DeployRecord {
+    DeployRecord { app: m.app.clone(), known: true, gpu: m.gpu.clone(), context, scaledown: m.scaledown, files: m.files.clone() }
+}
+
+pub fn record_of(records: Vec<DeployRecord>, app: str) -> Option<DeployRecord> {
+    for r in records {
+        if r.app == app { return .Some(r.clone()) }
+    }
+    .None
+}
+
+/// Whether another `modal deploy` would change the app.
+pub fn record_differs(r: DeployRecord, m: ModelEntry, context: u64) -> bool {
+    r.gpu != m.gpu || r.context != context || r.scaledown != m.scaledown || r.files != m.files
+}
+
+pub fn encode_records(records: Vec<DeployRecord>) -> str {
+    let rows: Vec<str> = []
+    for r in records {
+        let files: Vec<str> = []
+        for f in r.files { files.push(std.json.encode(f)) }
+        rows.push("{\"app\":${std.json.encode(r.app)},\"known\":${r.known},\"gpu\":${std.json.encode(r.gpu)},\"context\":${r.context},\"scaledown\":${r.scaledown},\"files\":[${std.text.join(files, ",")}],\"at\":${r.at_s}}")
+    }
+    "[${std.text.join(rows, ",\n")}]\n"
+}
+
+/// Rows with a name that is no app name are left out: it goes into commands.
+pub fn parse_records(json: str) -> Vec<DeployRecord> fails { std.json.Bad } {
+    let records: Vec<DeployRecord> = []
+    let rows = std.json.Cursor.new(json)
+    while rows.next_elem()? is .Some(row) {
+        let app = row.field("app")?.as_str()?
+        if !model_is_slug(app) || record_of(records, app).is_some() { continue }
+        let files: Vec<str> = []
+        let list = row.field("files")?
+        while list.next_elem()? is .Some(f) { files.push(f.as_str()?) }
+        let gpu = row.field("gpu")?.as_str()?
+        records.push(DeployRecord {
+            app,
+            known: row.field("known")?.as_bool()? && model_gpu_of(gpu).is_some(),
+            gpu,
+            context: row.u64_or("context", 0)?,
+            scaledown: row.u64_or("scaledown", 0)?,
+            files,
+            at_s: row.u64_or("at", 0)?.to_i64(),
+        })
+    }
+    records
+}
+
+/// Reads the file again, as another window may have changed it. An unreadable one changes nothing.
+pub fn load_records(mut shelf: Shelf) needs { std.sys.Fs, std.sys.Env } {
+    let path = in_folder(RECORDS_FILE)
+    if path.is_empty() || shelf.records_local { return }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { shelf.records = [] }
+            return
+        }
+        std.Malformed { .. } => return
+    }
+    if (try parse_records(text)).ok() is .Some(records) { shelf.records = records.clone() }
+}
+
+/// Puts `record` in place of what is known about `app`, or drops that.
+pub fn change_record(mut shelf: Shelf, app: str, record: Option<DeployRecord>) needs { std.sys.Fs, std.sys.Env } {
+    load_records(mut shelf)
+    shelf.records.retain { r => r.app != app }
+    if record is .Some(r) { shelf.records.push(r.clone()) }
+    // Without a file to rely on, what this window knows is all there is.
+    if !write_private(RECORDS_FILE, encode_records(shelf.records)) { shelf.records_local = true }
+}

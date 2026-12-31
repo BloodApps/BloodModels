@@ -1,0 +1,281 @@
+// The API key card on «Einstellungen», and what its buttons do. Clear keys are shown only from
+// `Session.key.shown`, and copied only through `Session.key.copy`.
+namespace dashboard
+
+// What is carried out only after a second click.
+@derive(Copy, Eq)
+pub enum Risk {
+    Write    // replaces the server's key
+    Keep     // replaces a different saved key here
+    Forget   // removes the saved keys here
+    Discard  // while unconfirmed: maybe the only copy of the server's key
+    DropPrevious { index: u64 }
+}
+
+// An open confirmation, and the key state it was opened for.
+pub struct Asked {
+    pub risk: Risk
+    pub state: str
+}
+
+pub const KEY_STALE: str = "Der Schlüssel hat sich inzwischen geändert. Es wurde nichts ausgeführt."
+
+fn key_state_mark(k: KeyState) -> str {
+    "${k.place}|${k.masked}|${k.pending_masked}|${std.text.join(k.previous_masked, " ")}|${k.replaces_saved}|${k.unconfirmed}|${k.unreadable}|${k.overridden}"
+}
+
+pub fn key_idle(k: KeyState) -> bool { k.work is .Idle }
+
+// A new key would replace the pending one, which Modal may already have.
+pub fn can_take_key(k: KeyState) -> bool { !k.unconfirmed && !k.unreadable }
+
+pub fn can_restore(k: KeyState) -> bool {
+    !k.previous_masked.is_empty() && k.pending_masked.is_empty() && can_take_key(k)
+}
+
+fn ask(mut app: App, risk: Risk) {
+    if !key_idle(app.session.key) { return }
+    app.asked = .Some(Asked { risk, state: key_state_mark(app.session.key) })
+    app.key_stale = false
+}
+
+// Drops a confirmation whose key state is gone.
+fn check_asked(mut app: App) {
+    let gone = if app.asked is .Some(a) { a.state != key_state_mark(app.session.key) || !key_idle(app.session.key) } else { false }
+    if gone {
+        app.asked = .None
+        app.key_stale = true
+    }
+}
+
+// A key command that waits for `work` to be idle.
+fn key_act(mut app: App, move ask: KeyCommand, run: |mut Session, move Command| -> ()) {
+    if !key_idle(app.session.key) { return }
+    app.asked = .None
+    app.key_stale = false
+    app.key_copied = .None
+    run(mut app.session, .Key { ask: move ask })
+}
+
+fn enter_key(mut app: App, run: |mut Session, move Command| -> ()) {
+    if app.key_draft.trim().is_empty() || !key_idle(app.session.key) || !can_take_key(app.session.key) { return }
+    let text = std.mem.replace(mut app.key_draft, "")
+    key_act(mut app, .Enter { text: move text }, run)
+}
+
+fn confirm(mut app: App, run: |mut Session, move Command| -> ()) {
+    check_asked(mut app)
+    let .Some(a) = app.asked else { return }
+    let command: KeyCommand = match a.risk {
+        .Write => .WriteToModal
+        .Keep => .KeepLocally
+        .Forget => .Forget
+        .Discard => .Discard
+        .DropPrevious { index } => .DropPrevious { index }
+    }
+    key_act(mut app, move command, run)
+}
+
+fn copy_key(mut app: App, slot: KeySlot, run: |mut Session, move Command| -> ()) {
+    run(mut app.session, .Key { ask: .Copy { slot } })
+    let clear = std.mem.replace(mut app.session.key.copy, "")
+    if clear.is_empty() { return }
+    app.clipboard = move clear
+    app.key_copied = .Some(slot)
+    app.copy_failed = false
+}
+
+// What the banner says on the other pages; empty if the key is no problem.
+pub fn key_hint(k: KeyState) -> str {
+    if k.source is .Missing { return "Es ist kein API-Schlüssel eingerichtet." }
+    if k.server is .Differs { "Der API-Schlüssel passt nicht zum Server." } else { "" }
+}
+
+pub fn server_key_text(m: KeyMatch) -> str {
+    match m {
+        .Unknown => "Server: noch unbekannt (zeigt erst eine Chat-Antwort)"
+        .Matches => "Server: Schlüssel passt"
+        .Differs => "Server: Schlüssel passt nicht"
+    }
+}
+
+pub fn has_saved_key(k: KeyState) -> bool {
+    k.source is .Keyring | .File | .Memory || k.overridden || !k.pending_masked.is_empty() || !k.previous_masked.is_empty() || k.unreadable
+}
+
+fn confirm_text(risk: Risk, k: KeyState) -> str {
+    match risk {
+        .Write => {
+            let which = if k.pending_masked.is_empty() { "den Schlüssel in Gebrauch ${k.masked}" } else { "den neuen Schlüssel ${k.pending_masked}" }
+            "Der Schlüssel auf dem Server wird durch $which ersetzt. Andere Programme mit dem alten Schlüssel funktionieren danach nicht mehr."
+        }
+        .Keep => {
+            "Der hier gespeicherte Schlüssel wird durch ${k.pending_masked} ersetzt. Der Server bekommt ihn nicht: Hat er den neuen nicht schon, lehnt er Anfragen ab. Der ersetzte Schlüssel bleibt unter den vorherigen erhalten."
+        }
+        .Forget => "Die hier gespeicherten Schlüssel werden gelöscht, auch ein vorgemerkter und alle vorherigen. Der Schlüssel bei Modal bleibt. Ohne eigene Kopie kommst du nicht mehr an ihn heran."
+        .Discard => if k.unconfirmed { "Das ist vielleicht die einzige Kopie des Schlüssels, den der Server jetzt hat. Trotzdem verwerfen?" } else { "Der vorgemerkte Schlüssel ${k.pending_masked} wird gelöscht." }
+        .DropPrevious { index } => {
+            let which = if index < k.previous_masked.len() { k.previous_masked[index].clone() } else { "" }
+            "Der vorherige Schlüssel $which wird hier gelöscht. Ohne eigene Kopie kommst du nicht mehr an ihn heran."
+        }
+    }
+}
+
+fn confirm_label(risk: Risk) -> str {
+    match risk {
+        .Write | .Keep => "Ja, ersetzen"
+        .Forget | .DropPrevious { .. } => "Ja, entfernen"
+        .Discard => "Ja, verwerfen"
+    }
+}
+
+// The masked key with «Anzeigen»/«Verbergen» and «Kopieren», and the clear key while revealed.
+fn key_row(key: str, clear_id: str, label: str, slot: KeySlot, app: App, mut v: ui.View<Msg>) {
+    let k = app.session.key
+    let open = if k.shown_slot is .Some(s) { s == slot } else { false }
+    v.row(key, ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        line("text", label, mut v)
+        if app.key_copied is .Some(done) && done == slot {
+            let st = v.style(ui.Style { color: .Some(if app.copy_failed { danger_ink() } else { accent() }) })
+            v.text("result", if app.copy_failed { "Kopieren nicht möglich" } else { "Kopiert" }, st)
+        }
+        if key_idle(k) {
+            if open {
+                button("hide", "Verbergen", .Secondary, .Fixed { pt: 100.0 }, .KeyHide, mut v)
+            } else {
+                button("show", "Anzeigen", .Secondary, .Fixed { pt: 100.0 }, .KeyShow { slot }, mut v)
+            }
+            button("copy", "Kopieren", .Secondary, .Fixed { pt: 100.0 }, .KeyCopy { slot }, mut v)
+        }
+    }
+    if open && !k.shown.is_empty() {
+        let code = code_style(pad(10.0, 8.0), mut v)
+        v.col(clear_id, ui.Box { style: code }) { mut v =>
+            let mono = v.style(ui.Style { color: .Some(ink()), font: ui.Font.sized(12.0, ui.FACE_MONO) })
+            v.text_box("text", k.shown, .Fill, .Hug, mono)
+        }
+    }
+}
+
+fn busy_row(k: KeyState, mut v: ui.View<Msg>) {
+    let text = match k.work {
+        .Idle => ""
+        .Loading => "Der Schlüsselbund wird gelesen. Er fragt vielleicht zuerst nach deinem Passwort, um sich zu entsperren."
+        .Saving => "Wird gespeichert …"
+        .Writing => "Wird nach Modal geschrieben … seit ${duration_text(k.work_seconds)}"
+    }
+    if text.is_empty() { return }
+    v.row("work", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        ui.kit.spinner(mut v, "spin", 16.0, amber())
+        colored("text", text, amber(), mut v)
+        if k.work is .Writing { button("cancel", "Abbrechen", .Secondary, .Fixed { pt: 110.0 }, .KeyCancelWrite, mut v) }
+    }
+}
+
+// Restart or redeploy, offered below the advice that explains it. While `unconfirmed` the advice
+// speaks of that instead, so the button brings its own sentence.
+fn follow_up(s: Session, mut v: ui.View<Msg>) {
+    let k = s.key
+    if k.restart_needed && !s.stopping {
+        v.row("restart", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            button("stop", "Stoppen", .Destructive, .Fixed { pt: 130.0 }, .Stop, mut v)
+            if k.unconfirmed { colored("text", "Der laufende Server benutzt noch einen alten Schlüssel.", amber(), mut v) }
+        }
+    }
+    if k.redeploy && key_idle(k) && can_deploy(s) {
+        v.row("redeploy", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            button("deploy", "Bereitstellen", .Primary, .Fixed { pt: 130.0 }, .Deploy, mut v)
+            if k.unconfirmed { colored("text", "Der Server lehnt den Schlüssel ab.", amber(), mut v) }
+        }
+    }
+}
+
+fn confirm_box(risk: Risk, k: KeyState, mut v: ui.View<Msg>) {
+    let st = alarm(pad(12.0, 10.0), mut v)
+    v.col("confirm", ui.Box { gap: 8.0, style: st }) { mut v =>
+        line("text", confirm_text(risk, k), mut v)
+        v.row("answer", ui.Box { gap: 8.0 }) { mut v =>
+            button("yes", confirm_label(risk), .Destructive, .Fixed { pt: 140.0 }, .KeyConfirm, mut v)
+            button("back", "Nicht ausführen", .Secondary, .Fixed { pt: 140.0 }, .KeyBack, mut v)
+        }
+    }
+}
+
+fn key_actions(k: KeyState, mut v: ui.View<Msg>) {
+    let pending = !k.pending_masked.is_empty()
+    if !pending && k.source is .Missing | .Loading { return }
+    v.row("actions", ui.Box { gap: 8.0 }) { mut v =>
+        button("write", "Nach Modal schreiben", if pending { .Primary } else { .Secondary }, .Fixed { pt: 180.0 }, .KeyWrite, mut v)
+        if pending {
+            button("keep", "Nur lokal übernehmen", .Secondary, .Fixed { pt: 180.0 }, .KeyKeepLocally, mut v)
+            button("discard", "Verwerfen", .Secondary, .Fixed { pt: 110.0 }, .KeyDiscard, mut v)
+        }
+    }
+    let help = if pending {
+        "«Nach Modal schreiben» gibt dem Server den neuen Schlüssel. «Nur lokal übernehmen» ändert nur dieses Dashboard und passt, wenn der Server den neuen Schlüssel schon hat."
+    } else {
+        "«Nach Modal schreiben» gibt dem Server den Schlüssel, den dieses Dashboard gerade benutzt."
+    }
+    caption("help", help, mut v)
+}
+
+fn key_entry(app: App, mut v: ui.View<Msg>) {
+    let k = app.session.key
+    if !key_idle(k) { return }
+    if can_take_key(k) {
+        v.row("entry", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            let boxed = field_style(ground(), mut v)
+            v.field("draft", "Eigenen Schlüssel eingeben", app.key_draft, ui.FieldSpec { h: .Fixed { pt: 36.0 }, style: boxed }) { move text => Msg.KeyDraft { text } }
+            v.on_key(ui.KeyIn.Enter, ui.Mods {}, Msg.KeyEnter)
+            button("enter", "Übernehmen", .Secondary, .Fixed { pt: 120.0 }, .KeyEnter, mut v)
+        }
+        caption("visible", "Die Eingabe ist beim Tippen lesbar.", mut v)
+    }
+    v.row("more", ui.Box { gap: 8.0 }) { mut v =>
+        if can_take_key(k) { button("generate", "Neuen Schlüssel erzeugen", .Secondary, .Fixed { pt: 210.0 }, .KeyGenerate, mut v) }
+        button("reload", "Neu einlesen", .Secondary, .Fixed { pt: 130.0 }, .KeyReload, mut v)
+        if has_saved_key(k) { button("forget", "Schlüssel hier entfernen", .Secondary, .Fixed { pt: 200.0 }, .KeyForget, mut v) }
+    }
+}
+
+fn draw_key_card(app: App, mut v: ui.View<Msg>) {
+    let s = app.session
+    let k = s.key
+    card("key", mut v) { mut v =>
+        heading("title", "API-Schlüssel", 15.0, mut v)
+        caption("place", "Quelle: ${k.place}", mut v)
+        if !k.masked.is_empty() { key_row("active", "clear", "In Gebrauch: ${k.masked}", .Active, app, mut v) }
+        if !k.pending_masked.is_empty() { key_row("pending", "clear-pending", "Neu, vorgemerkt: ${k.pending_masked}", .Pending, app, mut v) }
+        for index in 0..k.previous_masked.len() {
+            key_row("previous-$index", "clear-previous-$index", "Vorheriger: ${k.previous_masked[index]}", .Previous { index }, app, mut v)
+            if key_idle(k) && app.asked.is_none() {
+                v.row("restore-$index", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    if can_restore(k) { button("swap", "Wieder verwenden", .Secondary, .Fixed { pt: 160.0 }, .KeyRestore { index }, mut v) }
+                    button("drop", "Entfernen", .Secondary, .Fixed { pt: 110.0 }, .KeyDropPrevious { index }, mut v)
+                }
+            }
+        }
+        if can_restore(k) { caption("previous-help", "«Wieder verwenden» tauscht den Schlüssel nur hier im Dashboard; der Server bleibt unverändert.", mut v) }
+        let server_ink = match k.server {
+            .Unknown => faint()
+            .Matches => accent()
+            .Differs => danger_ink()
+        }
+        colored("server", server_key_text(k.server), server_ink, mut v)
+        if !k.error.is_empty() {
+            let bad = alarm(pad(12.0, 10.0), mut v)
+            v.col("error", ui.Box { style: bad }) { mut v => line("text", k.error, mut v) }
+        }
+        if !k.advice.is_empty() { colored("advice", k.advice, amber(), mut v) }
+        if !k.notice.is_empty() { line("notice", k.notice, mut v) }
+        if app.key_stale { colored("stale", KEY_STALE, amber(), mut v) }
+        busy_row(k, mut v)
+        follow_up(s, mut v)
+        if app.asked is .Some(a) {
+            confirm_box(a.risk, k, mut v)
+        } else {
+            if key_idle(k) { key_actions(k, mut v) }
+            key_entry(app, mut v)
+        }
+    }
+}

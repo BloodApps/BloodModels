@@ -1,0 +1,616 @@
+// A model's answer as Markdown: parsed by `pkg/md` into a flat list of blocks, then broken into
+// lines here. `ui` draws one font and colour per text and has no rich text, so a line with mixed
+// styles becomes a row of texts, and the line breaks have to be found by us.
+// The text is untrusted: nesting stays flat (no recursion), and links are only shown, never opened.
+namespace dashboard
+
+@derive(Copy, Eq, Show)
+pub enum Tone {
+    Plain
+    Bold
+    Italic
+    BoldItalic
+    Code
+    Aside // where a link leads, and struck-out text: `ui` cannot strike through
+}
+
+@derive(Copy, Eq, Show)
+pub enum BlockKind {
+    Text
+    Heading { level: u64 }
+    Code
+    Rule
+    Row { header: bool } // of a table
+}
+
+/// A stretch of text in one style.
+pub struct Piece {
+    pub text: str
+    pub tone: Tone
+}
+
+pub struct MdBlock {
+    pub kind: BlockKind
+    pub depth: u64 = 0          // of the list it is in
+    pub quote: u64 = 0
+    pub marker: str = ""        // "•" or "3." before the first block of a list item
+    pub pieces: Vec<Piece> = []
+    pub cells: Vec<Vec<Piece>> = []
+}
+
+// Where the parser stands: inside how many quotes and lists, and whether an item still waits for
+// its first block.
+struct Walk {
+    out: Vec<MdBlock> = []
+    depth: u64 = 0
+    quote: u64 = 0
+    marker: str = ""
+}
+
+fn Walk.add(mut w: Walk, kind: BlockKind, move pieces: Vec<Piece>, move cells: Vec<Vec<Piece>>) {
+    let marker = std.mem.replace(mut w.marker, "")
+    w.out.push(MdBlock { kind, depth: w.depth, quote: w.quote, marker, pieces, cells })
+}
+
+// An item with nothing in it yet (an answer may have got no further than "- ").
+fn Walk.flush_marker(mut w: Walk) {
+    if !w.marker.is_empty() { w.add(.Text, [], []) }
+}
+
+/// The blocks of `text`. Any prefix of a document gives some list of blocks.
+pub fn markdown_blocks(text: str) -> Vec<MdBlock> {
+    let w = Walk {}
+    md.parse_events(keep_definitions(text), .Gfm, { batch, mut inlines =>
+        for i in 0..batch.events.len {
+            match batch.events[i] {
+                .Quote { count } => {
+                    w.flush_marker()
+                    w.quote += count
+                }
+                .EndQuote { count } => w.quote -= std.num.min(count, w.quote)
+                .Item { kind, position, task } => {
+                    w.flush_marker()
+                    if position is .First { .. } { w.depth += 1 }
+                    w.marker = match task {
+                        .Checked => "☑"
+                        .Unchecked => "☐"
+                        .None => match kind {
+                            .Bullet => "•"
+                            .Ordered { start } => "$start."
+                        }
+                    }
+                }
+                .EndItem => w.flush_marker()
+                .EndList { count, .. } => {
+                    w.flush_marker()
+                    w.depth -= std.num.min(count, w.depth)
+                }
+                .Heading { level, text: span } => {
+                    let pieces = inline_pieces(mut inlines, span.slice(batch.text))
+                    w.add(.Heading { level }, pieces, [])
+                }
+                .Para { text: span, .. } => {
+                    let pieces = inline_pieces(mut inlines, span.slice(batch.text))
+                    w.add(.Text, pieces, [])
+                }
+                .Rule => w.add(.Rule, [], [])
+                .Code { text: span, .. } => w.add(.Code, code_pieces(span.slice(batch.text)), [])
+                // Raw HTML is shown as what it is.
+                .Raw { text: span } => w.add(.Code, code_pieces(span.slice(batch.text)), [])
+                .Table { text: span, layout } => {
+                    let table = span.slice(batch.text)
+                    let head: Vec<Vec<Piece>> = []
+                    for c in layout.start..layout.end {
+                        head.push(cell_pieces(mut inlines, batch.columns[c].cell.slice(table)))
+                    }
+                    w.add(.Row { header: true }, [], head)
+                    let body = std.text.from_utf8_lossy(table[std.num.min(layout.body, table.len)..table.len])
+                    for row in body.lines() {
+                        let bytes = std.bytes.of_str(row)
+                        let spans: Vec<md.Span> = []
+                        md.split_table_row(bytes, mut spans)
+                        let cells: Vec<Vec<Piece>> = []
+                        for c in 0..(layout.end - layout.start) {
+                            if spans.get_view(c) is .Some(s) {
+                                cells.push(cell_pieces(mut inlines, s.slice(bytes)))
+                            } else {
+                                cells.push([])
+                            }
+                        }
+                        w.add(.Row { header: false }, [], cells)
+                    }
+                }
+            }
+        }
+    })
+    w.flush_marker()
+    let Walk { out, .. } = move w
+    out
+}
+
+// Tabs become spaces and other control characters are dropped.
+fn printable(bytes: [u8]) -> str {
+    let text = std.text.from_utf8_lossy(bytes)
+    let out = ""
+    for c in text.chars() {
+        let n: u32 = c
+        if n == 9 { out.push("    ") }
+        else if n == 10 || (n >= 32 && n != 127) { out.push_char(c) }
+    }
+    out
+}
+
+fn push_piece(mut out: Vec<Piece>, move text: str, tone: Tone) {
+    if !text.is_empty() { out.push(Piece { text, tone }) }
+}
+
+fn code_pieces(bytes: [u8]) -> Vec<Piece> {
+    let text = printable(bytes)
+    let end = if text.ends_with("\n") { text.len() - 1 } else { text.len() }
+    [Piece { text: text[0..end].clone(), tone: .Code }]
+}
+
+// How deep the inline parser is in emphasis, and where the open links lead.
+struct Marks {
+    out: Vec<Piece> = []
+    bold: u64 = 0
+    italic: u64 = 0
+    gone: u64 = 0
+    links: Vec<str> = []
+    labels: Vec<u64> = []
+}
+
+fn Marks.tone(m: Marks) -> Tone {
+    if m.gone > 0 { .Aside }
+    else if m.bold > 0 && m.italic > 0 { .BoldItalic }
+    else if m.bold > 0 { .Bold }
+    else if m.italic > 0 { .Italic }
+    else { .Plain }
+}
+
+fn Marks.take(mut m: Marks, ev: md.Inline) {
+    match ev {
+        .Text { text } | .Html { text } => push_piece(mut m.out, printable(text), m.tone())
+        .Autolink { text, .. } => push_piece(mut m.out, printable(text), m.tone())
+        .Code { text } => push_piece(mut m.out, printable(text), .Code)
+        .Open { tag } => match tag {
+            .Strong => m.bold += 1
+            .Em => m.italic += 1
+            .Del => m.gone += 1
+        }
+        .Close { tag } => match tag {
+            .Strong => m.bold -= std.num.min(1, m.bold)
+            .Em => m.italic -= std.num.min(1, m.italic)
+            .Del => m.gone -= std.num.min(1, m.gone)
+        }
+        .Link { dest, .. } | .Image { dest, .. } => {
+            m.links.push(printable(dest))
+            m.labels.push(m.out.len())
+        }
+        .EndLink | .EndImage => {
+            let dest = (try m.links.pop()).ok() ?? ""
+            let from = (try m.labels.pop()).ok() ?? 0
+            // Where it leads, unless the label already says so.
+            let said = m.out.len() == from + 1 && m.out.get_view(from) is .Some(label) && label.text == dest
+            if !said && !dest.is_empty() { push_piece(mut m.out, " ($dest)", .Aside) }
+        }
+        .Break { .. } => push_piece(mut m.out, "\n", m.tone())
+    }
+}
+
+fn inline_pieces(mut inlines: md.Inlines, bytes: [u8]) -> Vec<Piece> {
+    let m = Marks {}
+    inlines.parse(bytes) { ev => m.take(ev) }
+    let Marks { out, .. } = move m
+    out
+}
+
+fn cell_pieces(mut inlines: md.Inlines, bytes: [u8]) -> Vec<Piece> {
+    let m = Marks {}
+    inlines.parse_cell(bytes) { ev => m.take(ev) }
+    let Marks { out, .. } = move m
+    out
+}
+
+// Lines, as far as they matter before parsing.
+
+// Where the content of a line starts: behind its quote and list markers.
+priv fn content_at(line: str) -> u64 {
+    let i: u64 = 0
+    loop () {
+        let at = i
+        while at < line.len() && at - i < 3 && line.byte(at) == ' ' { at += 1 }
+        if at >= line.len() { return at }
+        let b = line.byte(at)
+        if b == '>' {
+            i = at + 1
+            continue()
+        }
+        if (b == '-' || b == '*' || b == '+') && at + 1 < line.len() && line.byte(at + 1) == ' ' {
+            i = at + 2
+            continue()
+        }
+        let end = at
+        while end < line.len() && line.byte(end) >= '0' && line.byte(end) <= '9' { end += 1 }
+        if end > at && end + 1 < line.len() && (line.byte(end) == '.' || line.byte(end) == ')') && line.byte(end + 1) == ' ' {
+            i = end + 2
+            continue()
+        }
+        return at
+    }
+}
+
+// The fenced code block a line is in, if any.
+@derive(Copy)
+struct Fence {
+    mark: u8 = 0
+    width: u64 = 0
+}
+
+// Takes one line. True for a line of a fenced block, its fences included.
+fn Fence.take(mut f: Fence, line: str) -> bool {
+    let t = line[content_at(line)..].trim()
+    let b: u8 = if t.is_empty() { 0 } else { t.byte(0) }
+    let n = if b == '`' || b == '~' { run_of(t, 0, b) } else { 0 }
+    if f.mark != 0 {
+        if b == f.mark && n >= f.width && n == t.len() { f.mark = 0 }
+        return true
+    }
+    // Backticks further along make it inline code, not a fence.
+    if n < 3 || (b == '`' && t[n..].contains("`")) { return false }
+    f.mark = b
+    f.width = n
+    true
+}
+
+// The label of a line that `pkg/md` would take for a link reference definition, in lower case.
+priv fn defined_label(line: str) -> Option<str> {
+    let from = content_at(line)
+    if from >= line.len() || line.byte(from) != '[' { return .None }
+    let rest = line[from + 1..]
+    // The label ends at the first "]" that is not escaped, and only ":" may follow it.
+    let i: u64 = 0
+    while i < rest.len() && rest.byte(i) != ']' {
+        i += if rest.byte(i) == '\\' { 2 } else { 1 }
+    }
+    if i + 1 >= rest.len() || rest.byte(i + 1) != ':' { return .None }
+    .Some(std.text.lower(rest[0..i]))
+}
+
+// The labels in brackets of a line, those in inline code aside.
+priv fn note_labels(line: str, mut used: Vec<str>) {
+    let code: u64 = 0
+    let from: u64 = 0 // behind the last "[", 0 if there is none
+    let i: u64 = 0
+    while i < line.len() {
+        let b = line.byte(i)
+        if b == '`' {
+            let n = run_of(line, i, '`')
+            if code == 0 { code = n } else if code == n { code = 0 }
+            i += n
+            continue
+        }
+        if code == 0 {
+            if b == '[' { from = i + 1 }
+            else if b == ']' && from > 0 {
+                used.push(std.text.lower(line[from..i]))
+                from = 0
+            }
+        }
+        i += 1
+    }
+}
+
+// Where `name` stands in the sorted `names`. A search, as a hash set of the model's words could be
+// made to collide.
+priv fn place_of(names: Vec<str>, name: str) -> Option<u64> {
+    let low: u64 = 0
+    let high = names.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        let .Some(at) = names.get_view(mid) else { break }
+        if at == name { return .Some(mid) }
+        if at < name { low = mid + 1 } else { high = mid }
+    }
+    .None
+}
+
+// A definition that nothing refers to would vanish with its address: it is escaped, so that it
+// is shown as written.
+priv fn keep_definitions(text: str) -> str {
+    if !text.contains("]:") { return text.clone() }
+    let used: Vec<str> = []
+    let fence = Fence {}
+    for line in text.lines() {
+        if !fence.take(line) && defined_label(line) is .None { note_labels(line, mut used) }
+    }
+    used.sort()
+    let taken = Vec.filled(used.len(), false)
+    let out = ""
+    let again = Fence {}
+    let escaped = false // the line before is one that was escaped
+    let first = true
+    for line in text.lines() {
+        if !first { out.push("\n") }
+        first = false
+        let label: Option<str> = if again.take(line) { .None } else { defined_label(line) }
+        if label is .Some(name) {
+            // Only the first definition of a label counts.
+            let at = place_of(used, name)
+            if at is .Some(n) && !taken[n] {
+                taken[n] = true
+                // An escaped line has started a paragraph, which a definition cannot interrupt.
+                if escaped { out.push("\n") }
+                out.push(line)
+                escaped = false
+            } else {
+                let from = content_at(line)
+                out.push(line[0..from])
+                out.push("\\")
+                out.push(line[from..])
+                escaped = true
+            }
+        } else {
+            out.push(line)
+            escaped = false
+        }
+    }
+    if text.ends_with("\n") { out.push("\n") }
+    out
+}
+
+// Streaming. A marker that has only half arrived would show as itself until its partner comes.
+
+priv fn run_of(s: str, at: u64, b: u8) -> u64 {
+    let n: u64 = 0
+    while at + n < s.len() && s.byte(at + n) == b { n += 1 }
+    n
+}
+
+priv fn blank_at(s: str, at: u64) -> bool { at >= s.len() || s.byte(at) == ' ' || s.byte(at) == '\n' }
+
+// Whether what follows the asterisks at `at` can be the start of emphasized words: not a space,
+// and not punctuation as in "*.txt" or "**/".
+priv fn starts_words(s: str, at: u64) -> bool {
+    if at >= s.len() { return false }
+    let b = s.byte(at)
+    b >= 128 || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        || b == '`' || b == '"' || b == '[' || b == '(' || b == '_' || b == '~'
+}
+
+// What the end of a line still has open is closed: inline code, and bold when it is the only
+// emphasis open. A second open marker means the asterisks are likely meant as they are
+// ("*args, **kwargs"), and so does a single one, which is never closed.
+priv fn close_marks(text: str) -> str {
+    let line = text.trim()
+    let code: u64 = 0 // length of the open backtick run
+    let tick: u64 = 0 // where it starts
+    let open: Vec<u64> = []
+    let bold: u64 = 0 // where the marker that was opened last starts
+    let half: u64 = 0 // stars that a closing marker at the very end still lacks
+    let doubt = false // asterisks stick to the word before them, as in "f(*args"
+    let i: u64 = 0
+    while i < line.len() {
+        let b = line.byte(i)
+        if b == '`' {
+            let n = run_of(line, i, '`')
+            if code == 0 {
+                code = n
+                tick = i
+            } else if code == n { code = 0 }
+            i += n
+        } else if b == '\\' && code == 0 {
+            i += 2
+        } else if b == '*' && code == 0 {
+            let n = run_of(line, i, '*')
+            let after = i + n
+            let closes = i > 0 && !blank_at(line, i - 1)
+            let top = if open.len() > 0 { open.get_cloned(open.len() - 1) ?? 0 } else { 0 }
+            if closes && top == n {
+                if (try open.pop()).ok() is .None { break }
+            } else if closes && after == line.len() && n < top {
+                half = top - n
+                if (try open.pop()).ok() is .None { break }
+            } else if starts_words(line, after) {
+                if i == 0 || blank_at(line, i - 1) {
+                    open.push(n)
+                    bold = i
+                } else {
+                    doubt = true
+                }
+            }
+            i = after
+        } else {
+            i += 1
+        }
+    }
+    let ticks = ""
+    if code > 0 {
+        // Nothing behind the last backticks yet: they wait.
+        if tick + code >= line.len() { return close_marks(line[0..tick].trim().clone()) }
+        for _ in 0..code { ticks.push("`") }
+    }
+    let close_bold = !doubt && open.len() == 1 && (open.get_cloned(0) ?? 0) >= 2 && (code == 0 || tick > bold)
+    if !close_bold && half == 0 && code == 0 { return text.clone() }
+    let out = line.clone()
+    out.push(ticks)
+    if close_bold {
+        for _ in 0..(open.get_cloned(0) ?? 0) { out.push("*") }
+    }
+    for _ in 0..half { out.push("*") }
+    out
+}
+
+// Whether `text` ends inside a fenced code block.
+priv fn in_fence(text: str) -> bool {
+    let fence = Fence {}
+    for line in text.lines() { let _ = fence.take(line) }
+    fence.mark != 0
+}
+
+// Whether `s` holds nothing but the byte `b`.
+priv fn made_of(s: str, b: u8) -> bool { run_of(s, 0, b) == s.len() }
+
+// A last line that may still become a marker: of "`", "~", "*", "#", "-" or "=" alone.
+priv fn marker_only(t: str) -> bool {
+    let b = t.byte(0)
+    if b == '`' || b == '~' { return t.len() < 3 && made_of(t, b) }
+    (b == '*' || b == '#' || b == '-' || b == '=') && made_of(t, b)
+}
+
+/// An answer that is still arriving, made presentable: a last line that is only a marker so far is
+/// held back, and what that line has opened is closed.
+pub fn settle(text: str) -> str {
+    if text.is_empty() { return "" }
+    let start: u64 = text.len()
+    while start > 0 && text.byte(start - 1) != '\n' { start -= 1 }
+    let head = text[0..start]
+    let tail = text[start..]
+    let t = tail.trim()
+    if t.is_empty() { return text.clone() }
+    if in_fence(head) {
+        // The closing fence on its way.
+        let closing = t.len() < 3 && (made_of(t, '`') || made_of(t, '~'))
+        return if closing { head.clone() } else { text.clone() }
+    }
+    if marker_only(t) { return head.clone() }
+    // A fence that opens here.
+    let fence = Fence {}
+    if fence.take(tail) { return text.clone() }
+    // Only the last line is looked at, behind its quote, list and heading markers.
+    let skip = content_at(tail)
+    while skip < tail.len() && tail.byte(skip) == '#' { skip += 1 }
+    while skip < tail.len() && tail.byte(skip) == ' ' { skip += 1 }
+    let out = head.clone()
+    out.push(tail[0..skip])
+    out.push(close_marks(tail[skip..].clone()))
+    out
+}
+
+// Line breaking.
+
+/// How high the text of a block is, in points.
+pub fn text_size(kind: BlockKind, tone: Tone) -> f32 {
+    match kind {
+        .Heading { level } => if level <= 1 { 18.0 } else if level == 2 { 16.0 } else { 14.0 }
+        .Code => 12.0
+        .Text | .Rule | .Row { .. } => if tone is .Code { 12.0 } else { 13.0 }
+    }
+}
+
+pub const FACE_ITALIC: u8 = 16
+pub const FACE_BOLD_ITALIC: u8 = 17
+
+pub fn text_face(kind: BlockKind, tone: Tone) -> u8 {
+    let strong = kind is .Heading { .. } || kind is .Row { header: true }
+    match tone {
+        .Code => ui.FACE_MONO
+        .Bold => ui.FACE_BOLD
+        .Italic => if strong { FACE_BOLD_ITALIC } else { FACE_ITALIC }
+        .BoldItalic => FACE_BOLD_ITALIC
+        .Plain | .Aside => if strong { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }
+    }
+}
+
+/// The widths of single characters, by face, size and code point.
+pub fn width_key(face: u8, size: f32, cp: u32) -> u64 {
+    (face.to_u64() * 64 + size_step(size)) * 0x200000 + cp.to_u64()
+}
+
+priv fn size_step(size: f32) -> u64 {
+    let n: u64 = 0
+    let at: f32 = 0.0
+    while at < size && n < 63 {
+        at += 1.0
+        n += 1
+    }
+    n
+}
+
+/// Characters this far up are taken as one em wide instead of being measured: a reply in Chinese
+/// would otherwise fill the text cache of `ui`, which holds 1024 entries.
+pub const MEASURED_BELOW: u32 = 0x2E80
+
+fn char_width(widths: Map<u64, f32>, face: u8, size: f32, cp: u32) -> f32 {
+    if cp >= MEASURED_BELOW { return if cp >= 0x1F000 { size * 1.4 } else { size * 1.05 } }
+    widths.lookup(width_key(face, size, cp)) ?? size * 0.6
+}
+
+priv struct Lines {
+    done: Vec<Vec<Piece>> = []
+    line: Vec<Piece> = []
+    line_w: f32 = 0.0
+    gap: Vec<Piece> = []  // spaces since the last word
+    gap_w: f32 = 0.0
+    word: Vec<Piece> = []
+    word_w: f32 = 0.0
+}
+
+priv fn join_to(mut into: Vec<Piece>, move from: Vec<Piece>) {
+    for p in from {
+        if into.len() > 0 {
+            let last = into.len() - 1
+            if into[last].tone == p.tone {
+                into[last].text.push(p.text)
+                continue
+            }
+        }
+        into.push(Piece { text: p.text.clone(), tone: p.tone })
+    }
+}
+
+priv fn Lines.end_line(mut l: Lines) {
+    l.done.push(std.mem.replace(mut l.line, []))
+    l.line_w = 0.0
+    l.gap = []
+    l.gap_w = 0.0
+}
+
+priv fn Lines.end_word(mut l: Lines, width: f32) {
+    if l.word.is_empty() { return }
+    if l.line_w > 0.0 && l.line_w + l.gap_w + l.word_w > width { l.end_line() }
+    let gap = std.mem.replace(mut l.gap, [])
+    join_to(mut l.line, move gap)
+    let word = std.mem.replace(mut l.word, [])
+    join_to(mut l.line, move word)
+    l.line_w += l.gap_w + l.word_w
+    l.gap_w = 0.0
+    l.word_w = 0.0
+}
+
+/// The pieces broken into lines no wider than `width`, at spaces where there are any.
+pub fn wrap(pieces: Vec<Piece>, kind: BlockKind, width: f32, widths: Map<u64, f32>) -> Vec<Vec<Piece>> {
+    let l = Lines {}
+    for i in 0..pieces.len() {
+        let .Some(p) = pieces.get_view(i) else { break }
+        let face = text_face(kind, p.tone)
+        let size = text_size(kind, p.tone)
+        let at: u64 = 0
+        while at < p.text.len() {
+            let d = std.text.decode_char(p.text, at)
+            let cp: u32 = d.c
+            let part = p.text[at..at + d.len]
+            at += d.len
+            if cp == 10 {
+                l.end_word(width)
+                l.end_line()
+                continue
+            }
+            let w = char_width(widths, face, size, cp)
+            if cp == 32 {
+                l.end_word(width)
+                join_to(mut l.gap, [Piece { text: part.clone(), tone: p.tone }])
+                l.gap_w += w
+            } else {
+                // A word longer than a line is cut.
+                if l.word_w + w > width && !l.word.is_empty() { l.end_word(width) }
+                join_to(mut l.word, [Piece { text: part.clone(), tone: p.tone }])
+                l.word_w += w
+            }
+        }
+    }
+    l.end_word(width)
+    if !l.line.is_empty() || l.done.is_empty() { l.end_line() }
+    let Lines { done, .. } = move l
+    done
+}

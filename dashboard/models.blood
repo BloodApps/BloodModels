@@ -1,0 +1,71 @@
+// Reads and writes `models.json`, which lies next to serve.py. Every change reads the file anew,
+// so a broken file is reported and never written over. Nothing here calls Modal or deletes files.
+
+/// Where serve.py and models.json lie, or `.None` when this app's serve.py is not found.
+pub fn find_project(dirs: [str]) -> Option<str> needs { std.sys.Fs } {
+    for dir in dirs {
+        if is_serve_file(std.sys.Fs.read_text(std.path.join(dir, "serve.py")) ?? "") { return .Some(dir.clone()) }
+    }
+    .None
+}
+
+pub fn project_dirs() -> Vec<str> needs { std.sys.Env } {
+    project_candidates(std.sys.Env.var("DASHBOARD_PROJECT_DIR") ?? "", std.sys.Env.var("HOME") ?? "")
+}
+
+/// `models.json` in the data folder.
+pub fn model_file_path() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let .Some(dir) = find_project(project_dirs()) else { return .None }
+    .Some(std.path.join(dir, "models.json"))
+}
+
+/// A missing file is an empty list.
+pub fn model_load(path: str) -> ModelList needs { std.sys.Fs } fails { ModelError } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { return model_list_empty() }
+            fail ModelError { text: "models.json konnte nicht gelesen werden." }
+        }
+        std.Malformed { .. } => fail ModelError { text: "models.json ist fehlerhaft und wird nicht verändert: kein gültiger Text (UTF-8)." }
+    }
+    model_parse(text)?
+}
+
+/// Writes a temporary file and renames it over `path`, after checking the list.
+priv fn model_save(path: str, list: ModelList) needs { std.sys.Fs } fails { ModelError } {
+    model_check(list)?
+    let text = model_encode(list)?
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(text)) catch {
+        std.sys.IoError { .. } => fail ModelError { text: "models.json konnte nicht geschrieben werden." }
+    }
+}
+
+/// Each change returns the list as it is in the file afterwards.
+pub fn model_add(path: str, entry: ModelEntry) -> ModelList needs { std.sys.Fs } fails { ModelError } {
+    let list = model_load(path)?
+    model_list_add(mut list, entry)?
+    model_save(path, list)?
+    list
+}
+
+pub fn model_edit(path: str, id: str, entry: ModelEntry) -> ModelList needs { std.sys.Fs } fails { ModelError } {
+    let list = model_load(path)?
+    model_list_edit(mut list, id, entry)?
+    model_save(path, list)?
+    list
+}
+
+/// Only takes the model off the list, see `model_list_remove`.
+pub fn model_remove(path: str, id: str) -> ModelList needs { std.sys.Fs } fails { ModelError } {
+    let list = model_load(path)?
+    model_list_remove(mut list, id)?
+    model_save(path, list)?
+    list
+}
+
+pub fn model_set_active(path: str, id: str) -> ModelList needs { std.sys.Fs } fails { ModelError } {
+    let list = model_load(path)?
+    model_list_set_active(mut list, id)?
+    model_save(path, list)?
+    list
+}

@@ -1,0 +1,311 @@
+// What the main view shows for each entry of the menu.
+namespace dashboard
+
+// From this width on, the chat page has the live figures beside the conversation.
+pub const SIDE_PANEL_FROM: f32 = 1180.0
+// Of the conversation's width, what one bubble may take.
+pub const BUBBLE_SHARE: f32 = 0.78
+
+// `face` is the digits' face for amounts; words take the medium sans.
+fn kpi(key: str, title: str, value: str, color: ui.Color, face: u8, sub: str, mut v: ui.View<Msg>) {
+    let st = panel(pad(12.0, 10.0), mut v)
+    v.col(key, ui.Box { gap: 4.0, min_h: 104.0, style: st }) { mut v =>
+        caption("title", title, mut v)
+        let big = v.style(ui.Style { color: .Some(color), font: ui.Font.sized(16.0, face) })
+        v.text_box("value", value, .Fill, .Hug, big)
+        caption("sub", sub, mut v)
+    }
+}
+
+fn draw_kpis(s: Session, mut v: ui.View<Msg>) {
+    let b = s.billing
+    let uptime = uptime_text(s)
+    v.row("kpis", ui.Box { gap: 8.0 }) { mut v =>
+        kpi("status", "Status", status_text(s), badge_color(s), ui.FACE_MEDIUM, uptime, mut v)
+        kpi("today", "Kosten heute", usd_or_dash(b.today_loaded, b.today_usd), ink(), ui.FACE_TABULAR_MONO, "Sitzung ≈ ${money_text(session_cost(s))} USD", mut v)
+        kpi("month", "Kosten diesen Monat", usd_or_dash(b.loaded, b.month_metered_usd), ink(), ui.FACE_TABULAR_MONO, "Zu bezahlen: ${usd_or_dash(b.loaded, b.month_billed_usd)}", mut v)
+        kpi("credit", "Restguthaben", usd_or_dash(b.loaded, b.credits_left_usd), ink(), ui.FACE_TABULAR_MONO, "Berechnet (von ${money_text(b.credits_included_usd)})", mut v)
+    }
+}
+
+fn draw_chat(app: App, mut v: ui.View<Msg>) {
+    let s = app.session
+    draw_kpis(s, mut v)
+    let wide = v.width() >= SIDE_PANEL_FROM
+    // The window less the sidebar, the paddings of page and panel, and the live figures.
+    let side: f32 = if wide { 272.0 } else { 0.0 }
+    let width = v.width() - SIDEBAR_W - 54.0 - side
+    v.row("chat", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
+        v.col("talk", ui.Box { h: .Fill, gap: 8.0 }) { mut v =>
+            draw_history(app, width, mut v)
+            draw_input(app, mut v)
+        }
+        if wide {
+            let st = panel(ui.Insets.all(14.0), mut v)
+            v.scroll("live", ui.Box { w: .Fixed { pt: 260.0 }, h: .Fill, gap: 10.0, style: st }) { mut v =>
+                heading("title", "Live", 15.0, mut v)
+                stacked("requests", request_facts(s.metrics), mut v)
+            }
+        }
+    }
+}
+
+// Label above value, for the narrow side panel.
+fn stacked(key: str, facts: Vec<Fact>, mut v: ui.View<Msg>) {
+    v.col(key, ui.Box { gap: 10.0 }) { mut v =>
+        for i in 0..facts.len() {
+            if facts.get_view(i) is .Some(f) {
+                v.col_ix(i, ui.Box { gap: 2.0 }) { mut v =>
+                    caption("label", f.label, mut v)
+                    line("value", f.value, mut v)
+                }
+            }
+        }
+    }
+}
+
+// Oldest first, the newest line at the bottom. `v.scroll` starts at the top and cannot be moved by
+// the program, so the conversation is a clipped column that holds its content at its end
+// (`justify: .End`): that follows a growing answer by itself. Scrolling is done here: the content
+// hangs in a box as tall as the visible part plus `chat_top`, which puts its start that far above
+// the top, and it stays there while more arrives below. The two heights this needs are taken from
+// the frame that was drawn last (`measure_chat`).
+fn draw_history(app: App, width: f32, mut v: ui.View<Msg>) {
+    let st = panel(ui.Insets.all(10.0), mut v)
+    let view_h = app.chat_view_h
+    v.col("history", ui.Box { h: .Fill, style: st }) { mut v =>
+        let clip = v.style(ui.Style { clip_children: true })
+        v.col("view", ui.Box { h: .Fill, justify: .End, style: clip }) { mut v =>
+            // A cap, not a fixed height: a conversation that has just shrunk is held by the layout itself.
+            let most: f32 = if app.chat_top is .Some(top) { view_h + top } else { 1000000000.0 }
+            // A column can be laid out lower than its content, so this one holds it at its end too.
+            let justify: ui.Justify = if app.chat_top is .None { .End } else { .Start }
+            v.col("window", ui.Box { max_h: most, justify }) { mut v =>
+                v.col("log", ui.Box { gap: 8.0 }) { mut v => draw_log(app, width, mut v) }
+                v.on_input({ move e => if e.kind is .Wheel { dy, .. } { .Send(Msg.ChatScroll { dy }) } else { .Pass } })
+            }
+        }
+    }
+}
+
+/// Takes the heights of the conversation and of its visible part from the frame drawn last: a wheel
+/// turn needs both, and a frame with other sizes may no longer have anything where the user had
+/// scrolled to. True when the window has to be drawn again.
+pub fn measure_chat(mut app: App, w: ui.Scene<Msg>) -> bool {
+    let view = ui.key("root").child("main").child("chat").child("talk").child("history").child("view")
+    let .Some(visible) = w.rect_of(view) else { return false }
+    let .Some(all) = w.rect_of(view.child("window").child("log")) else { return false }
+    if visible.h == app.chat_view_h && all.h == app.chat_log_h { return false }
+    app.chat_view_h = visible.h
+    app.chat_log_h = all.h
+    if app.chat_top is .None { return false }
+    app.chat_top = scrolled_to(app.chat_top, 0.0, visible.h, all.h)
+    true
+}
+
+// The model's bubbles stand on the left, the user's on the right; errors and notices are no bubbles.
+fn draw_log(app: App, width: f32, mut v: ui.View<Msg>) {
+    let s = app.session
+    if s.chat.is_empty() {
+        caption("empty", "Noch keine Nachrichten. Schreibe unten eine Nachricht an das Modell; die neueste steht jeweils zuunterst.", mut v)
+    }
+    for i in 0..s.chat.len() {
+        if s.chat.get_view(i) is .Some(message) {
+            match message.role {
+                .Failure => v.col_ix(i, ui.Box {}) { mut v => small("error", message.text, danger_ink(), mut v) }
+                .Notice => v.col_ix(i, ui.Box {}) { mut v => caption("notice", message.text, mut v) }
+                .User | .Assistant => {
+                    let mine = message.role is .User
+                    let (who, ground_color) = if mine { (user_ink(), raised()) } else { (accent(), ground()) }
+                    let justify: ui.Justify = if mine { .End } else { .Start }
+                    v.row_ix(i, ui.Box { justify }) { mut v =>
+                        let bubble = v.style(ui.Style { bg: .Some(ground_color), border: .Some(raised()), border_w: 1.0, pad: pad(12.0, 10.0), radius: CARD_RADIUS })
+                        // Only the model writes Markdown; while its answer arrives, half a marker waits.
+                        let arriving = s.sending && i + 1 == s.chat.len()
+                        let answer: Option<Laid> = if mine || message.text.is_empty() {
+                            .None
+                        } else {
+                            let source = if arriving { settle(message.text) } else { message.text.clone() }
+                            .Some(lay_out(source, most_width(width) - BUBBLE_EDGE, mut v))
+                        }
+                        let thought = !message.reasoning.is_empty()
+                        let open = thought && app.open_thoughts.contains(i)
+                        let w = bubble_width(message, answer, open, width, mut v)
+                        v.col("bubble", ui.Box { w: .Fixed { pt: w }, gap: 4.0, style: bubble }) { mut v =>
+                            let head = v.style(ui.Style { color: .Some(who), font: ui.Font.sized(12.0, ui.FACE_MEDIUM) })
+                            v.text("who", role_name(message.role), head)
+                            if thought {
+                                thought_toggle(i, open, mut v)
+                                if open { draw_thought(message.reasoning, mut v) }
+                            }
+                            if answer is .Some(laid) {
+                                draw_markdown("line", laid, mut v)
+                            } else if !message.text.is_empty() {
+                                line("line", message.text, mut v)
+                            } else if !arriving {
+                                caption("no-answer", "Keine Antwort erhalten.", mut v)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if s.sending {
+        v.row("waiting", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            ui.kit.spinner(mut v, "spin", 16.0, amber())
+            colored("text", waiting_text(s), amber(), mut v)
+        }
+    }
+}
+
+const SHOW_THOUGHT: str = "Gedankengang anzeigen"
+const HIDE_THOUGHT: str = "Gedankengang ausblenden"
+// Padding and border of the toggle, left and right.
+const TOGGLE_EDGE: f32 = 16.0
+
+// Small, so that it reads as an extra to the answer.
+fn thought_toggle(index: u64, open: bool, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style {
+        color: .Some(faint())
+        hover_color: .Some(ink())
+        pressed_color: .Some(ink())
+        hover_bg: .Some(raised())
+        pressed_bg: .Some(raised())
+        border_w: 2.0
+        border: .Some(ui.Color.clear())
+        pressed_border: .Some(accent())
+        radius: FIELD_RADIUS
+        pad: pad(6.0, 3.0)
+        font: ui.Font.aligned(12.0, ui.FACE_MEDIUM, .Left)
+    })
+    v.button_box("toggle", if open { HIDE_THOUGHT } else { SHOW_THOUGHT }, .Hug, .Hug, st, .ToggleThought { index })
+}
+
+fn draw_thought(reasoning: str, mut v: ui.View<Msg>) {
+    let blocks = thought_blocks(reasoning)
+    v.col("thought", ui.Box {}) { mut v =>
+        for i in 0..blocks.len() {
+            if blocks.get_view(i) is .Some(block) {
+                v.col_ix(i, ui.Box {}) { mut v => caption("text", block, mut v) }
+            }
+        }
+    }
+    let thin = v.style(ui.Style { bg: .Some(raised()) })
+    v.rect("rule", ui.Box { h: .Fixed { pt: 1.0 }, style: thin })
+}
+
+// Padding and border of a bubble, left and right.
+const BUBBLE_EDGE: f32 = 26.0
+
+fn most_width(width: f32) -> f32 { std.num.max(width * BUBBLE_SHARE, 160.0) }
+
+// As wide as its text needs, but never so wide that the other side is no longer visible. An open
+// thought is not measured: it takes the full width.
+fn bubble_width(message: Line, answer: Option<Laid>, open: bool, width: f32, mut v: ui.View<Msg>) -> f32 {
+    let most = most_width(width)
+    if open { return most }
+    // Room for the toggle, under either of its labels.
+    let least: f32 = 90.0
+    if !message.reasoning.is_empty() { least = v.measure_text(HIDE_THOUGHT, ui.Font.sized(12.0, ui.FACE_MEDIUM)) + TOGGLE_EDGE }
+    if answer is .Some(laid) { return std.num.clamp(laid.width + BUBBLE_EDGE, least + 28.0, most) }
+    if message.text.len() > 400 { return most }
+    let widest = least
+    for part in message.text.lines() { widest = std.num.max(widest, v.measure_text(part, ui.Font {})) }
+    std.num.min(widest + 28.0, most)
+}
+
+fn draw_input(app: App, mut v: ui.View<Msg>) {
+    v.row("input", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        let boxed = field_style(surface(), mut v)
+        v.field("draft", "Nachricht", app.draft, ui.FieldSpec { h: .Fixed { pt: 38.0 }, style: boxed }) { move text => Msg.Draft { text } }
+        v.on_key(ui.KeyIn.Enter, ui.Mods {}, Msg.Send)
+        // «Abbrechen» stands beside «Senden», never in its place: a double click must not cancel.
+        if app.session.sending {
+            button("cancel", "Abbrechen", .Secondary, .Fixed { pt: 110.0 }, .CancelChat, mut v)
+            v.col("send-off", ui.Box { w: .Fixed { pt: 100.0 } }) { mut v => off_box("off", "Senden", mut v) }
+        } else {
+            button("send", "Senden", .Primary, .Fixed { pt: 100.0 }, .Send, mut v)
+        }
+    }
+}
+
+fn draw_status(s: Session, mut v: ui.View<Msg>) {
+    v.scroll("status", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
+        draw_running(s, mut v)
+        card("server", mut v) { mut v =>
+            heading("title", "Server", 15.0, mut v)
+            fact_rows(server_facts(s), mut v)
+            caption("note", "Die Schätzung ist Container-Laufzeit mal Stundensatz (${rate_source(s)}). Zur Laufzeit zählt auch die Zeit vor dem Öffnen des Fensters.", mut v)
+        }
+        card("requests", mut v) { mut v =>
+            heading("title", "Anfragen und Tokens", 15.0, mut v)
+            fact_rows(request_facts(s.metrics), mut v)
+            caption("note", "Nur für diese Sitzung. Dafür wird keine zusätzliche Anfrage gestellt.", mut v)
+        }
+    }
+}
+
+fn draw_usage(s: Session, mut v: ui.View<Msg>) {
+    let b = s.billing
+    // The bar's width: the window less the sidebar and the paddings around it.
+    let track = std.num.max(v.width() - SIDEBAR_W - 64.0, 100.0)
+    v.scroll("usage", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
+        draw_running(s, mut v)
+        card("credit", mut v) { mut v =>
+            caption("title", "Restguthaben (berechnet)", mut v)
+            heading("left", usd_or_dash(b.loaded, b.credits_left_usd), 26.0, mut v)
+            let share = if b.loaded && b.credits_included_usd > 0.0 { b.credits_left_usd / b.credits_included_usd } else { 0.0 }
+            let filled = std.num.clamp(share, 0.0, 1.0)
+            let back = v.style(ui.Style { bg: .Some(raised()), radius: 4.0 })
+            v.row("bar", ui.Box { w: .Fixed { pt: track }, h: .Fixed { pt: 8.0 }, style: back }) { mut v =>
+                let front = v.style(ui.Style { bg: .Some(accent()), radius: 4.0 })
+                v.rect("fill", ui.Box { w: .Fixed { pt: track * ratio(filled) }, h: .Fixed { pt: 8.0 }, style: front })
+            }
+            line("used", credits_used_text(b), mut v)
+            caption("state", billing_state_text(b), mut v)
+            if !b.error.is_empty() { colored("error", b.error, danger_ink(), mut v) }
+            caption("lag", "Die Abrechnungsdaten von Modal können verzögert sein.", mut v)
+        }
+        card("spend", mut v) { mut v =>
+            heading("title", "Verbrauch", 15.0, mut v)
+            fact_rows(spend_facts(b), mut v)
+        }
+        card("apps", mut v) { mut v =>
+            heading("title", "Dieser Monat nach App", 15.0, mut v)
+            fact_rows(usage_facts(b.month_by_app), mut v)
+        }
+        card("resources", mut v) { mut v =>
+            heading("title", "Heute nach Ressource", 15.0, mut v)
+            fact_rows(today_resource_facts(b), mut v)
+        }
+    }
+}
+
+// A share between 0 and 1 as the width type, in steps of one percent.
+fn ratio(x: f64) -> f32 {
+    let percent = (x * 100.0).to_u64()
+    let out: f32 = 0.0
+    for _ in 0..percent { out += 0.01 }
+    out
+}
+
+fn draw_settings(app: App, mut v: ui.View<Msg>) {
+    let all = settings(app)
+    v.scroll("settings", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
+        draw_key_card(app, mut v)
+        caption("how", "Die folgenden Werte sind nur zur Ansicht. Ändern: die Umgebungsvariable vor dem Start des Dashboards setzen und es neu starten.", mut v)
+        for i in 0..all.len() {
+            if all.get_view(i) is .Some(item) {
+                let st = panel(ui.Insets.all(14.0), mut v)
+                v.col_ix(i, ui.Box { gap: 6.0, style: st }) { mut v =>
+                    heading("title", item.title, 14.0, mut v)
+                    line("value", item.value, mut v)
+                    let mono = v.style(ui.Style { color: .Some(user_ink()), font: ui.Font.sized(12.0, ui.FACE_MONO) })
+                    v.text_box("variable", item.variable, .Fill, .Hug, mono)
+                    caption("note", item.note, mut v)
+                }
+            }
+        }
+    }
+}

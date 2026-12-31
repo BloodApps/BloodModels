@@ -1,0 +1,408 @@
+namespace dashboard
+
+// The page «Modelle» with made-up rows; no command reaches the backend.
+fn listed(id: str) -> ModelEntry {
+    ModelEntry { id: id.clone(), name: "Modell $id", app: "app-$id", repo: "owner/$id", revision: "0123456789012345678901234567890123456789", files: ["$id.gguf"], gpu: "L4", context: 32768, scaledown: 120 }
+}
+
+fn row(id: str, active: bool, status: Status) -> ModelRow {
+    ModelRow { entry: listed(id), listed: true, active, status, containers: 0, uptime_seconds: 0, run_seconds: 0, cost_usd: 0.0, usd_per_hour: .None, starting: false, stopping: false, stop_seconds: 0, stop_detail: "", stop_error: "", deploying: false, deploy_seconds: 0, deploy_line: "", deploy_error: "", notice: "", redeploy: false, files: .Unknown, file_bytes: 0, downloading: false, download_cancelling: false, download_seconds: 0, download_line: "", download_error: "" }
+}
+
+fn with_rows(move rows: Vec<ModelRow>) -> App {
+    let a = window_app(Session { status: .Off, chat: [], sending: false, starting: false, stopping: false, start_seconds: 0, start_detail: "", stop_seconds: 0, stop_detail: "", stop_error: "", deploying: false, deploy_seconds: 0, deploy_line: "", deploy_error: "", wake_error: "", returned_draft: "", notice: "", run_seconds: 0, cost_usd: 0.0, usd_per_hour: 2.0, rate_from_modal: false, rate_from_env: false, key: blank_key(), billing: Billing { loaded: false, loading: false, age_seconds: 0, month_metered_usd: 0.0, month_billed_usd: 0.0, credits_used_usd: 0.0, credits_included_usd: 30.0, credits_left_usd: 30.0, today_loaded: false, today_usd: 0.0, month_by_app: [], today_by_resource: [], error: "" }, metrics: Metrics { containers: 0, uptime_seconds: 0, requests: 0, failures: 0, prompt_tokens: 0, completion_tokens: 0, last_prompt_tokens: 0, last_completion_tokens: 0, last_tokens_per_second: 0.0, last_reply_seconds: 0.0 } }, "", "")
+    let entries: Vec<ModelEntry> = []
+    for r in rows {
+        if r.listed { entries.push(model_copy(r.entry)) }
+    }
+    a.session.models.list = ModelList { active: "eins", models: move entries }
+    a.session.models.rows = move rows
+    a.page = .Models
+    a
+}
+
+fn two() -> App { with_rows([row("eins", true, .Off), row("zwei", false, .Off)]) }
+
+fn page_id(view: str) -> ui.Id { main_id("models").child(view) }
+fn card_of(name: str) -> ui.Id { page_id("list").child("model-$name") }
+fn form_id(key: str) -> ui.Id { page_id("form").child("fields").child(key) }
+
+fn off(a: App, r: ModelRow, act: RowAct) -> str {
+    for o in row_offers(a, r) {
+        if o.act == act { return o.off.clone() }
+    }
+    "not offered"
+}
+
+// The id of an action of a card, in whichever line of buttons it is at this size.
+fn action(a: App, name: str, act: RowAct) -> Option<ui.Id> {
+    for n in 0..3 {
+        let id = card_of(name).child("actions-$n").child("$act")
+        if tall(a, id) { return .Some(id) }
+    }
+    .None
+}
+
+fn click(mut a: App, name: str, act: RowAct) -> bool {
+    let .Some(id) = action(a, name, act) else { return false }
+    let w = ui.Scene.open<Msg>(2048, 900.0, 1600.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+    w.input_with(mut a, .Activate { id }, draw, on)
+    true
+}
+
+fn send(mut a: App, move ask: ModelMsg) { update(mut a, .Models { ask: move ask }, accept) }
+
+test "a card offers what makes sense and says why the rest does not" {
+    let a = two()
+    let other = row("zwei", false, .Off)
+    assert off(a, other, .Start) == "" && off(a, other, .Activate) == "" && off(a, other, .Deploy) == ""
+    assert off(a, other, .Stop) == "Läuft nicht." && off(a, other, .Remove) == "" && off(a, other, .Edit) == ""
+    let own = row("eins", true, .NotDeployed)
+    assert off(a, own, .Activate) == "not offered"
+    assert off(a, own, .Start) == "Zuerst bereitstellen."
+    assert off(a, own, .Remove) == "Zuerst ein anderes Modell aktivieren."
+    other.files = .Missing
+    assert off(a, other, .Start) == "Zuerst herunterladen." && off(a, other, .Download) == ""
+    other.files = .Present
+    // Files that are there may be of another version.
+    assert off(a, other, .Download) == "" && row_offers(a, other)[4].label == "Erneut herunterladen"
+    other.guarding = true
+    assert off(a, other, .Remove).contains("5 Minuten") && off(a, other, .Stop) == "Läuft nicht."
+    other.guarding = false
+    other.woken = true
+    assert off(a, other, .Remove).contains("geweckt") && off(a, other, .Stop) == "" && row_status_text(other) == "Wurde geweckt"
+    other.woken = false
+    other.unsure = 1
+    other.status = .Unknown
+    assert off(a, other, .Remove) != "" && off(a, other, .Stop) == "" && row_status_text(other) == "Unbekannt"
+    other.unsure = 0
+    other.containers = 1
+    other.status = .Ready
+    assert off(a, other, .Stop) == "" && off(a, other, .Start) == "Läuft schon."
+    assert off(a, other, .Remove) == "Zuerst stoppen und das Ende abwarten."
+    other.stopping = true
+    assert off(a, other, .Stop) == "Der Stopp läuft schon."
+    other.stop_seconds = STOP_PATIENCE_S
+    assert off(a, other, .StopWaiting) == ""
+    let gone = row("alt", false, .Ready)
+    gone.listed = false
+    gone.containers = 1
+    assert row_offers(a, gone).len() == 1 && off(a, gone, .Stop) == ""
+}
+
+test "one download and one deploy at a time" {
+    let busy = row("eins", true, .Off)
+    busy.downloading = true
+    busy.deploying = true
+    let a = with_rows([busy.clone(), row("zwei", false, .Off)])
+    let other = row("zwei", false, .Off)
+    assert off(a, busy, .CancelDownload) == "" && off(a, busy, .CancelDeploy) == ""
+    assert off(a, other, .Download) == "Es lädt gerade «Modell eins»."
+    assert off(a, other, .Deploy) == "Es wird gerade «Modell eins» bereitgestellt."
+    busy.download_cancelling = true
+    assert off(a, busy, .CancelDownload) == "Wird abgebrochen …"
+}
+
+test "the buttons of a card send their command" {
+    let a = two()
+    for (act, want) in [(RowAct.Start, "start zwei"), (RowAct.Activate, "activate zwei"), (RowAct.Download, "download zwei"), (RowAct.Deploy, "deploy zwei")] {
+        assert click(mut a, "app-zwei", act) && a.session.notice == want
+    }
+    a.session.models.rows[1].containers = 1
+    assert click(mut a, "app-zwei", .Stop) && a.session.notice == "stop app-zwei"
+    a.session.models.rows[1].downloading = true
+    a.session.models.rows[1].deploying = true
+    assert click(mut a, "app-zwei", .CancelDownload) && a.session.notice == "cancel download"
+    assert click(mut a, "app-zwei", .CancelDeploy) && a.session.notice == "cancel deploy app-zwei"
+    // An action that is off has no button, and its message does nothing.
+    a.session.notice = ""
+    assert action(a, "app-zwei", .Remove).is_none() && tall(a, card_of("app-zwei").child("why"))
+    send(mut a, .Row { act: .Remove, app: "app-zwei" })
+    assert a.session.notice == "" && a.models.remove_asked == ""
+    assert press(mut a, page_id("bar").child("check")) && a.session.notice == "check files"
+}
+
+test "removing asks first and names what is kept" {
+    let a = two()
+    assert click(mut a, "app-zwei", .Remove)
+    assert a.session.notice == "" && a.models.remove_asked == "app-zwei"
+    let box = card_of("app-zwei").child("confirm")
+    assert tall(a, box.child("text")) && action(a, "app-zwei", .Start).is_none()
+    assert press(mut a, box.child("answer").child("back")) && a.models.remove_asked == ""
+    assert click(mut a, "app-zwei", .Remove)
+    assert press(mut a, box.child("answer").child("yes")) && a.session.notice == "remove zwei"
+    // It started to run while the question was open.
+    a.session.notice = ""
+    assert click(mut a, "app-zwei", .Remove)
+    a.session.models.rows[1].containers = 1
+    send(mut a, .RemoveConfirm)
+    assert a.session.notice == ""
+}
+
+test "a split file is named by one part or a pattern" {
+    assert form_files("a.gguf") == ["a.gguf"]
+    assert form_files(" ") == []
+    let parts = ["d/m-00001-of-00002.gguf", "d/m-00002-of-00002.gguf"]
+    assert form_files("d/m-*-of-00002.gguf") == parts
+    assert form_files("d/m-00002-of-00002.gguf") == parts
+    assert form_files("d/m-00001-of-00002.gguf, d/m-00002-of-00002.gguf") == parts
+}
+
+fn problem(a: App) -> str {
+    let checked = form_entry(a.session, a.models.form)
+    if checked is .Err(why) { why.clone() } else { "" }
+}
+
+fn type_in(mut a: App, field: FormField, text: str) { send(mut a, .Text { field, text: text.clone() }) }
+
+test "the form says what is wrong" {
+    let a = two()
+    send(mut a, .Manual)
+    assert problem(a) == "Der Anzeigename fehlt."
+    type_in(mut a, .Name, "Neu")
+    assert problem(a).contains("besitzer/name")
+    type_in(mut a, .Repo, "owner/neu")
+    assert problem(a).contains("40 Hex")
+    type_in(mut a, .Revision, "0123456789012345678901234567890123456789")
+    assert problem(a).contains("GGUF")
+    type_in(mut a, .Files, "neu.gguf")
+    type_in(mut a, .Context, "viel")
+    assert problem(a) == "Die Kontextgrösse muss eine ganze Zahl sein."
+    type_in(mut a, .Context, "100")
+    assert problem(a).contains("Tokens")
+    type_in(mut a, .Context, "4096")
+    type_in(mut a, .Scaledown, "1")
+    assert problem(a).contains("Leerlaufzeit")
+    type_in(mut a, .Scaledown, "60")
+    assert problem(a) == ""
+    assert tall(a, page_id("answer").child("save"))
+    // A file of another model, from another repo, is refused.
+    type_in(mut a, .Files, "eins.gguf")
+    assert problem(a).contains("gehört schon")
+    assert tall(a, page_id("problem")) && tall(a, page_id("answer").child("save-off"))
+    a.session.notice = ""
+    send(mut a, .Submit)
+    assert a.session.notice == "" && a.models.view is .Form
+}
+
+fn huge() -> HfRepo {
+    HfRepo { repo: "owner/big", revision: "0123456789012345678901234567890123456789", gated: true, private: false, files: [
+        HfFile { name: "big-q4", files: ["big-q4.gguf"], size: 30_000_000_000, parts_total: 1, addable: true, note: "" },
+        HfFile { name: "mmproj", files: ["mmproj.gguf"], size: 1_000, parts_total: 1, addable: false, note: "Zusatz für Bilder." },
+    ] }
+}
+
+test "a picked file preselects the smallest GPU, which follows until one is chosen" {
+    let a = two()
+    send(mut a, .OpenAdd)
+    a.session.models.repo = .Some(huge())
+    let repo = page_id("add").child("repo")
+    assert tall(a, repo.index(0).child("pick")) && !tall(a, repo.index(1).child("pick"))
+    assert tall(a, repo.child("gated"))
+    assert press(mut a, repo.index(0).child("pick"))
+    assert a.models.view is .Form && a.models.form.files == "big-q4.gguf"
+    assert a.models.form.gpu == (model_pick_gpu(30_000_000_000, 32768, GpuRates {}) ?? "")
+    assert a.models.form.name == "big-q4"
+    type_in(mut a, .Context, "1000000")
+    assert a.models.form.gpu == (model_pick_gpu(30_000_000_000, 1000000, GpuRates {}) ?? "") && a.models.form.gpu != "L40S"
+    send(mut a, .Gpu { name: "T4" })
+    type_in(mut a, .Context, "4096")
+    assert a.models.form.gpu == "T4"
+    assert model_fit(form_bytes(a.session, a.models.form), 4096, "T4").verdict is .TooBig
+    assert tall(a, form_id("gpu").child("fit")) && tall(a, form_id("gpu").child("chosen"))
+    assert press(mut a, form_id("gpu").child("auto").child("use"))
+    assert a.models.form.gpu == (model_pick_gpu(30_000_000_000, 4096, GpuRates {}) ?? "")
+    send(mut a, .GpuCount { up: true })
+    assert a.models.form.gpu.ends_with(":2")
+    send(mut a, .GpuCount { up: false })
+    send(mut a, .GpuCount { up: false })
+    assert !a.models.form.gpu.contains(":")
+}
+
+test "a preset is added through the form, which closes once it is saved" {
+    let a = two()
+    assert press(mut a, page_id("bar").child("add")) && a.models.view is .Add
+    assert press(mut a, page_id("add").child("presets").index(0).child("use"))
+    assert a.models.view is .Form && a.models.form.name == model_presets()[0].entry.name
+    assert press(mut a, page_id("answer").child("save"))
+    assert a.session.notice.starts_with("add qwen3.5-9b ")
+    assert a.models.view is .List && !a.models.form_live
+    // The names are taken now.
+    send(mut a, .OpenAdd)
+    send(mut a, .Preset { index: 0 })
+    assert a.models.form.id != "qwen3.5-9b" && problem(a) == ""
+}
+
+test "a card says where the files come from, and what the running container costs" {
+    let r = row("eins", true, .Ready)
+    assert source_text(r) == ""
+    r.files = .Present
+    assert source_text(r).contains("nicht bestätigt")
+    r.source = .Other
+    assert source_text(r).contains("anderen Revision")
+    r.source = .Confirmed
+    assert source_text(r) == ""
+    r.containers = 1
+    r.running_gpu = r.entry.gpu.clone()
+    r.running_usd_per_hour = .Some(1.0)
+    assert !running_text(r).contains(r.entry.gpu)
+    r.running_gpu = "H200"
+    r.running_usd_per_hour = .Some(5.0)
+    assert running_text(r).contains("H200, ≈ 5.00 USD/h")
+    let a = with_rows([r.clone()])
+    assert running_rate(a.session, r) is .Some(usd) && usd == 5.0
+    r.source = .Other
+    r.deploy_unknown = true
+    a.session.models.rows = [r]
+    assert tall(a, card_of("app-eins").child("file-source")) && tall(a, card_of("app-eins").child("deploy-unknown"))
+}
+
+test "no GPU is chosen for a model that fits on none" {
+    let a = two()
+    send(mut a, .OpenAdd)
+    let repo = huge()
+    repo.files[0].size = 5_000_000_000_000
+    a.session.models.repo = .Some(repo)
+    assert press(mut a, page_id("add").child("repo").index(0).child("pick"))
+    assert a.models.form.gpu == "" && problem(a).contains("keine GPU")
+    assert tall(a, page_id("answer").child("save-off")) && tall(a, form_id("gpu").child("fit"))
+    send(mut a, .GpuCount { up: true })
+    assert a.models.form.gpu == ""
+    // Chosen by hand it can be saved: the estimate may be wrong.
+    send(mut a, .Gpu { name: "B300" })
+    assert problem(a) == "" && tall(a, page_id("answer").child("save"))
+    send(mut a, .AutoGpu)
+    assert a.models.form.gpu == ""
+}
+
+fn refusing(mut s: Session, move cmd: Command) {
+    if cmd is .Model { .. } { s.models.error = "Abgelehnt." }
+}
+
+test "editing keeps id and app, and a refused change keeps the form" {
+    let a = two()
+    assert click(mut a, "app-zwei", .Edit)
+    assert a.models.view is .Form && a.models.form.editing == "zwei" && a.models.form.gpu == "L4"
+    assert a.models.form.was is .Some(m) && m.id == "zwei"
+    type_in(mut a, .Name, "Umbenannt")
+    update(mut a, .Models { ask: .Submit }, refusing)
+    assert a.models.view is .Form && tall(a, page_id("error"))
+    // A later change from elsewhere does not close it.
+    a.session.models.changes += 1
+    update(mut a, .Tick, refuse)
+    assert a.models.view is .Form
+    a.session.models.error = ""
+    send(mut a, .Submit)
+    assert a.session.notice == "edit zwei Umbenannt L4" && a.models.view is .List
+}
+
+test "a token is sent once and leaves the field" {
+    let a = two()
+    send(mut a, .OpenAdd)
+    a.models.token_draft = "  "
+    a.session.notice = ""
+    send(mut a, .TokenSend)
+    assert a.session.notice == ""
+    a.models.token_draft = "hf_dummy"
+    let card = page_id("add").child("search")
+    assert press(mut a, card.child("token").child("send"))
+    assert a.models.token_draft == "" && a.session.models.token == .Typed
+    assert press(mut a, card.child("token").child("remove")) && a.session.models.token == .Missing
+    a.models.token_draft = "hf_left"
+    update(mut a, .Show { page: .Chat }, accept)
+    assert a.models.token_draft == ""
+}
+
+test "search, hits and the way back" {
+    let a = two()
+    send(mut a, .OpenAdd)
+    a.models.search_draft = " qwen "
+    let search = page_id("add").child("search")
+    assert press(mut a, search.child("entry").child("go")) && a.session.notice == "search qwen"
+    a.session.models.hits = [HfHit { repo: "owner/hit", downloads: 5, likes: 1 }]
+    a.session.models.searching = true
+    assert tall(a, search.child("searching").child("spin"))
+    assert press(mut a, page_id("add").child("hits").index(0).child("open")) && a.session.notice == "open owner/hit"
+    assert press(mut a, page_id("bar").child("list")) && a.models.view is .List && a.session.notice == "close search"
+}
+
+test "several running models are listed with their Stoppen" {
+    let one = row("eins", true, .Ready)
+    one.containers = 1
+    one.cost_usd = 0.5
+    let second = row("zwei", false, .Ready)
+    second.containers = 1
+    second.cost_usd = 0.25
+    let a = with_rows([one, second])
+    assert money_text(session_cost(a.session)) == "0.75"
+    for page in [Page.Usage, Page.Status] {
+        a.page = page
+        let card = main_id(page_body(page)).child("running")
+        a.session.notice = ""
+        assert press(mut a, card.index(0).child("stop")) && a.session.notice == "stop app-eins"
+        assert press(mut a, card.index(1).child("stop")) && a.session.notice == "stop app-zwei"
+    }
+    a.session.models.rows = [row("eins", true, .Off)]
+    assert !tall(a, main_id("status").child("running"))
+}
+
+test "at the minimum size the list scrolls and nothing sticks out" {
+    let rows: Vec<ModelRow> = []
+    for id in ["eins", "zwei", "drei", "vier", "fuenf", "sechs"] { rows.push(row(id, id == "eins", .Off)) }
+    let a = with_rows(rows)
+    a.session.models.error = "Ein Fehler."
+    let w = ui.Scene.open<Msg>(2048, 900.0, 600.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+    let card = card_of("app-eins")
+    for key in ["${RowAct.Start}", "off-${RowAct.Stop}", "${RowAct.Deploy}"] { assert inside(w, card.child("actions-0").child(key), 900.0, 600.0) }
+    w.input_with(mut a, .Wheel { x: 500.0, y: 400.0, dy: 500.0 }, draw, on)
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+    assert w.scroll_of(page_id("list")) > 0.0
+    send(mut a, .Manual)
+    w.invalidate()
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+    assert inside(w, page_id("answer").child("cancel"), 900.0, 600.0)
+    assert inside(w, side("hint"), SIDEBAR_W, 600.0) && inside(w, side("nav-settings"), SIDEBAR_W, 600.0)
+}
+
+test "editing keeps the GPU, and a changed one shows its price before saving" {
+    let a = two()
+    a.session.models.rates = GpuRates { known: true, gpus: [GpuPrice { key: "l40s", usd: 1.99 }, GpuPrice { key: "h200", usd: 4.99 }] }
+    a.session.models.rows[0].entry.gpu = "L40S"
+    a.session.models.rows[0].file_bytes = 37_000_000_000
+    a.session.models.list.models[0].gpu = "L40S"
+    send(mut a, .Row { act: .Edit, app: "app-eins" })
+    type_in(mut a, .Context, "131072")
+    type_in(mut a, .Name, "Umbenannt")
+    assert a.models.form.gpu == "L40S" && gpu_change_text(a.session.models.rates, a.models.form) == ""
+    assert !tall(a, page_id("gpu-change"))
+    send(mut a, .Gpu { name: "H200" })
+    assert gpu_change_text(a.session.models.rates, a.models.form) == "GPU geändert: L40S, ≈ 1.99 USD/h → H200, ≈ 4.99 USD/h, +3.00 USD/h"
+    assert tall(a, page_id("gpu-change"))
+    // The suggestion is still one click away.
+    send(mut a, .AutoGpu)
+    assert a.models.form.gpu == "L40S"
+}
+
+test "the form marks a tight suggestion, and presets follow today's prices" {
+    let a = two()
+    a.session.models.rows[0].file_bytes = 37_000_000_000
+    a.session.models.rows[0].entry.gpu = "L40S"
+    a.session.models.list.models[0].gpu = "L40S"
+    send(mut a, .Row { act: .Edit, app: "app-eins" })
+    type_in(mut a, .Context, "131072")
+    assert tall(a, form_id("gpu").child("choice"))
+    type_in(mut a, .Context, "4096")
+    assert !tall(a, form_id("gpu").child("choice"))
+    // gpt-oss 20B: tight on T4, safe on L4, which costs little more.
+    let rates = GpuRates { known: true, gpus: [GpuPrice { key: "t4", usd: 0.8 }, GpuPrice { key: "l4", usd: 1.0 }] }
+    let preset = model_presets()[1]
+    assert preset.entry.gpu == "T4" && preset_text(rates, preset).ends_with("GPU L4, ≈ 1.00 USD/h")
+    a.session.models.rates = rates
+    send(mut a, .OpenAdd)
+    send(mut a, .Preset { index: 1 })
+    assert a.models.form.gpu == "L4"
+}

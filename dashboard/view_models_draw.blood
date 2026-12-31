@@ -1,0 +1,419 @@
+// How the page «Modelle» looks. Its rules are in view_models.blood.
+namespace dashboard
+
+fn model_msg(move ask: ModelMsg) -> Msg { .Models { ask: move ask } }
+
+fn draw_models(app: App, mut v: ui.View<Msg>) {
+    v.col("models", ui.Box { h: .Fill, gap: 8.0 }) { mut v =>
+        draw_model_messages(app.session.models, mut v)
+        match app.models.view {
+            .List => draw_model_list(app, mut v)
+            .Add => draw_model_add(app, mut v)
+            .Form => draw_model_form(app, mut v)
+        }
+    }
+}
+
+// Room for the content: the window less the sidebar and the paddings around it.
+fn model_wide(mut v: ui.View<Msg>) -> bool { v.width() >= SIDE_PANEL_FROM }
+
+fn error_box(key: str, text: str, mut v: ui.View<Msg>) {
+    if text.is_empty() { return }
+    let bad = alarm(pad(12.0, 8.0), mut v)
+    v.scroll(key, ui.Box { max_h: 120.0, style: bad }) { mut v => line("text", text, mut v) }
+}
+
+fn draw_model_messages(m: ModelsState, mut v: ui.View<Msg>) {
+    error_box("list-error", m.list_error, mut v)
+    error_box("error", m.error, mut v)
+    if !m.notice.is_empty() { colored("notice", m.notice, amber(), mut v) }
+    if !m.files_error.is_empty() { colored("files-error", m.files_error, amber(), mut v) }
+}
+
+fn spinning(key: str, text: str, mut v: ui.View<Msg>) {
+    v.row(key, ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        ui.kit.spinner(mut v, "spin", 16.0, amber())
+        colored("text", text, amber(), mut v)
+    }
+}
+
+// A button that cannot be used: only its place and label.
+fn off_button(key: str, label: str, mut v: ui.View<Msg>) {
+    off_box(key, label, mut v)
+}
+
+// ---- The list ----
+
+fn draw_model_list(app: App, mut v: ui.View<Msg>) {
+    let s = app.session
+    v.row("bar", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        button("add", "Modell hinzufügen", .Primary, .Fixed { pt: 190.0 }, model_msg(.OpenAdd), mut v)
+        button("check", "Dateien prüfen", .Secondary, .Fixed { pt: 150.0 }, model_msg(.CheckFiles), mut v)
+        if s.models.files_loading { spinning("loading", "Dateien werden geprüft …", mut v) }
+    }
+    v.scroll("list", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
+        if s.models.rows.is_empty() {
+            caption("empty", "Noch keine Modelle gelesen.", mut v)
+        }
+        for row in s.models.rows { model_card(app, row, mut v) }
+    }
+}
+
+fn row_color(row: ModelRow) -> ui.Color {
+    if row_busy(row) { return amber() }
+    match row.status {
+        .NotDeployed => danger_ink()
+        .Unknown | .Off | .Starting => faint()
+        .Ready => accent()
+    }
+}
+
+fn model_card(app: App, row: ModelRow, mut v: ui.View<Msg>) {
+    let s = app.session
+    let name = row.entry.app.clone()
+    card("model-$name", mut v) { mut v =>
+        v.row("head", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            heading("title", row.entry.name, 16.0, mut v)
+            if row.active {
+                let mark = v.style(ui.Style { color: .Some(accent()), font: ui.Font.sized(13.0, ui.FACE_MEDIUM) })
+                v.text("active", "aktiv", mark)
+            }
+            let state = v.style(ui.Style { color: .Some(row_color(row)), font: ui.Font.sized(13.0, ui.FACE_MEDIUM) })
+            v.text("state", row_status_text(row), state)
+        }
+        if !row.listed {
+            caption("unlisted", "Nicht mehr in der Liste, die App ${row.entry.app} ist aber noch bei Modal.", mut v)
+        } else {
+            caption("gpu", "GPU ${row.entry.gpu} · ${price_text(row_price(s, row))} · Kontext ${row.entry.context}", mut v)
+            caption("source", "${row.entry.repo} · App ${row.entry.app}", mut v)
+            line("files", files_text(row, s.models.files_loading), mut v)
+            let doubt = source_text(row)
+            if !doubt.is_empty() && !s.models.files_loading { colored("file-source", doubt, amber(), mut v) }
+        }
+        if row.containers > 0 {
+            colored("running", running_text(row), amber(), mut v)
+        }
+        if row.redeploy { colored("redeploy", "Geändert: wirkt erst nach erneutem «Bereitstellen».", amber(), mut v) }
+        if row.deploy_unknown { caption("deploy-unknown", "Mit welchen Angaben die App bereitgestellt wurde, ist hier nicht bekannt. «Bereitstellen» schafft Klarheit.", mut v) }
+        if row.downloading {
+            let text = if row.download_cancelling { "Download wird abgebrochen …" } else { "Lädt herunter, seit ${duration_text(row.download_seconds)}. ${row.download_line}".trim().clone() }
+            spinning("download", text, mut v)
+        }
+        if row.deploying { spinning("deploy", "Wird bereitgestellt, seit ${duration_text(row.deploy_seconds)}. ${row.deploy_line}".trim(), mut v) }
+        if row.stopping { spinning("stop", "Wird gestoppt, seit ${duration_text(row.stop_seconds)}. ${row.stop_detail}".trim(), mut v) }
+        error_box("download-error", row.download_error, mut v)
+        error_box("deploy-error", row.deploy_error, mut v)
+        error_box("stop-error", row.stop_error, mut v)
+        if !row.notice.is_empty() { caption("notice", row.notice, mut v) }
+        if app.models.remove_asked == name { remove_box(row, mut v) } else { card_actions(app, row, mut v) }
+    }
+}
+
+fn card_actions(app: App, row: ModelRow, mut v: ui.View<Msg>) {
+    let offers = row_offers(app, row)
+    let cols: u64 = if model_wide(mut v) { 4 } else { 3 }
+    let name = row.entry.app.clone()
+    for n in 0..(offers.len() + cols - 1) / cols {
+        v.row("actions-$n", ui.Box { gap: 8.0 }) { mut v =>
+            for i in n * cols..n * cols + cols {
+                if i >= offers.len() {
+                    v.rect("empty-$i", ui.Box { h: .Fixed { pt: 1.0 } })
+                    continue
+                }
+                let o = offers[i]
+                let key = "${o.act}"
+                if !o.off.is_empty() {
+                    off_button("off-$key", o.label, mut v)
+                } else {
+                    let look: Look = if o.act is .Stop { .Destructive } else { .Secondary }
+                    button(key, o.label, look, .Fill, model_msg(.Row { act: o.act, app: name.clone() }), mut v)
+                }
+            }
+        }
+    }
+    // Why an action is not there to be used.
+    let why: Vec<str> = []
+    for o in offers {
+        if !o.off.is_empty() { why.push("${o.label}: ${o.off}") }
+    }
+    if !why.is_empty() { caption("why", std.text.join(why, "  "), mut v) }
+    if row.listed && !row.active && !(row.status is .Ready) {
+        caption("start-note", "«Starten» macht dieses Modell zuerst aktiv und kostet Geld.", mut v)
+    }
+}
+
+fn remove_box(row: ModelRow, mut v: ui.View<Msg>) {
+    let st = alarm(pad(12.0, 10.0), mut v)
+    v.col("confirm", ui.Box { gap: 8.0, style: st }) { mut v =>
+        line("text", "«${row.entry.name}» aus der Liste entfernen? Heruntergeladene Dateien bleiben im Speicher bei Modal (Volume «modelle»); dort wird nie etwas gelöscht. Eine bereitgestellte App bleibt bereitgestellt.", mut v)
+        v.row("answer", ui.Box { gap: 8.0 }) { mut v =>
+            button("yes", "Ja, entfernen", .Destructive, .Fixed { pt: 140.0 }, model_msg(.RemoveConfirm), mut v)
+            button("back", "Nicht entfernen", .Secondary, .Fixed { pt: 150.0 }, model_msg(.RemoveBack), mut v)
+        }
+    }
+}
+
+// ---- Adding: search, repo, presets ----
+
+fn draw_model_add(app: App, mut v: ui.View<Msg>) {
+    let m = app.session.models
+    v.row("bar", ui.Box { gap: 8.0 }) { mut v =>
+        button("list", "Zurück zur Liste", .Secondary, .Fixed { pt: 160.0 }, model_msg(.OpenList), mut v)
+        if app.models.form_live {
+            button("back", "Zurück zum Formular", .Secondary, .Fixed { pt: 190.0 }, model_msg(.Back), mut v)
+        } else {
+            button("manual", "Von Hand eingeben", .Secondary, .Fixed { pt: 180.0 }, model_msg(.Manual), mut v)
+        }
+    }
+    v.scroll("add", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
+        search_card(app, mut v)
+        if m.repo is .Some(found) { repo_card(app.session, found, mut v) }
+        if !m.hits.is_empty() { hits_card(m.hits, mut v) }
+        if !app.models.form_live { presets_card(m, mut v) }
+    }
+}
+
+fn search_card(app: App, mut v: ui.View<Msg>) {
+    let m = app.session.models
+    card("search", mut v) { mut v =>
+        heading("title", "Bei Hugging Face suchen", 15.0, mut v)
+        caption("label", "Suchbegriff, «besitzer/name» oder Adresse eines Repos", mut v)
+        v.row("entry", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            let boxed = field_style(ground(), mut v)
+            v.field("text", "Suchbegriff oder Adresse", app.models.search_draft, ui.FieldSpec { h: .Fixed { pt: 36.0 }, style: boxed }) { move text => Msg.Models { ask: .SearchDraft { text } } }
+            v.on_key(ui.KeyIn.Enter, ui.Mods {}, model_msg(.Search))
+            button("go", "Suchen", .Primary, .Fixed { pt: 100.0 }, model_msg(.Search), mut v)
+        }
+        if m.searching {
+            v.row("searching", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                ui.kit.spinner(mut v, "spin", 16.0, amber())
+                colored("text", "Hugging Face wird gefragt …", amber(), mut v)
+                button("stop", "Abbrechen", .Secondary, .Fixed { pt: 110.0 }, model_msg(.SearchClose), mut v)
+            }
+        }
+        error_box("error", m.search_error, mut v)
+        let token = match m.token {
+            .Missing => "keines"
+            .Environment => "aus HF_TOKEN"
+            .Typed => "eingegeben"
+        }
+        caption("token-state", "Token für geschützte oder private Repos (optional): $token. Es bleibt nur im Speicher; die Eingabe ist beim Tippen lesbar.", mut v)
+        v.row("token", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            let boxed = field_style(ground(), mut v)
+            v.field("text", "Hugging-Face-Token", app.models.token_draft, ui.FieldSpec { h: .Fixed { pt: 36.0 }, style: boxed }) { move text => Msg.Models { ask: .TokenDraft { text } } }
+            v.on_key(ui.KeyIn.Enter, ui.Mods {}, model_msg(.TokenSend))
+            button("send", "Übernehmen", .Secondary, .Fixed { pt: 120.0 }, model_msg(.TokenSend), mut v)
+            if m.token is .Typed { button("remove", "Entfernen", .Secondary, .Fixed { pt: 110.0 }, model_msg(.TokenRemove), mut v) }
+        }
+    }
+}
+
+fn pick_text(rates: GpuRates, bytes: u64) -> str {
+    if model_pick(bytes, 32768, rates) is .Some(choice) {
+        let tight = if choice.tight { ", knapp" } else { "" }
+        "Schätzung: GPU ${choice.gpu}$tight, ${price_text(gpu_usd_per_hour(rates, choice.gpu))}${safe_text(rates, choice)}"
+    } else {
+        "Schätzung: zu gross für jede GPU von Modal"
+    }
+}
+
+fn repo_card(s: Session, found: HfRepo, mut v: ui.View<Msg>) {
+    card("repo", mut v) { mut v =>
+        heading("title", found.repo, 15.0, mut v)
+        caption("revision", "Commit ${found.revision}", mut v)
+        if (found.gated || found.private) && s.models.token is .Missing {
+            colored("gated", "Dieses Repo ist geschützt oder privat: Zum Herunterladen den Zugang auf huggingface.co anfordern und oben ein Token eingeben.", amber(), mut v)
+        }
+        if found.files.is_empty() { caption("none", "Keine GGUF-Dateien in diesem Repo.", mut v) }
+        for i in 0..found.files.len() {
+            let file = found.files[i]
+            v.row_ix(i, ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                v.col("what", ui.Box { gap: 2.0 }) { mut v =>
+                    line("name", file.name, mut v)
+                    let parts = if file.parts_total > 1 { " in ${file.parts_total} Teilen" } else { "" }
+                    let named = if !s.models.repo_path.is_empty() && file.files.contains(s.models.repo_path) { " · aus der Adresse" } else { "" }
+                    let size = if file.size > 0 { "${model_gb(file.size)} GB$parts" } else { "Grösse unbekannt" }
+                    caption("size", "$size$named", mut v)
+                    if file.addable {
+                        caption("fit", pick_text(s.models.rates, file.size), mut v)
+                    } else {
+                        colored("note", file.note, amber(), mut v)
+                    }
+                }
+                if file.addable { button("pick", "Wählen", .Secondary, .Fixed { pt: 100.0 }, model_msg(.PickFile { index: i }), mut v) }
+            }
+        }
+    }
+}
+
+fn hits_card(hits: Vec<HfHit>, mut v: ui.View<Msg>) {
+    card("hits", mut v) { mut v =>
+        heading("title", "Treffer", 15.0, mut v)
+        for i in 0..hits.len() {
+            let hit = hits[i]
+            v.row_ix(i, ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                v.col("what", ui.Box { gap: 2.0 }) { mut v =>
+                    line("name", hit.repo, mut v)
+                    caption("count", "${hit.downloads} Downloads · ${hit.likes} Likes", mut v)
+                }
+                button("open", "Dateien", .Secondary, .Fixed { pt: 100.0 }, model_msg(.OpenRepo { repo: hit.repo.clone() }), mut v)
+            }
+        }
+    }
+}
+
+fn presets_card(m: ModelsState, mut v: ui.View<Msg>) {
+    let presets = model_presets()
+    card("presets", mut v) { mut v =>
+        heading("title", "Vorschläge", 15.0, mut v)
+        for i in 0..presets.len() {
+            let p = presets[i]
+            v.row_ix(i, ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                v.col("what", ui.Box { gap: 2.0 }) { mut v =>
+                    line("name", p.entry.name, mut v)
+                    caption("size", preset_text(m.rates, p), mut v)
+                }
+                button("use", "Übernehmen", .Secondary, .Fixed { pt: 120.0 }, model_msg(.Preset { index: i }), mut v)
+            }
+        }
+    }
+}
+
+/// What a preset's row says: the GPU that the form would preselect, at today's price.
+pub fn preset_text(rates: GpuRates, p: ModelPreset) -> str {
+    let gpu = model_pick_gpu(p.bytes, p.entry.context, rates) ?? p.entry.gpu.clone()
+    "${model_gb(p.bytes)} GB · Kontext ${p.entry.context} · GPU $gpu, ${price_text(gpu_usd_per_hour(rates, gpu))}"
+}
+
+// ---- The form ----
+
+fn form_field(field: FormField, key: str, label: str, value: str, mut v: ui.View<Msg>) {
+    v.col(key, ui.Box { gap: 4.0 }) { mut v =>
+        caption("label", label, mut v)
+        let boxed = field_style(ground(), mut v)
+        v.field("input", label, value, ui.FieldSpec { h: .Fixed { pt: 36.0 }, style: boxed }) { move text => Msg.Models { ask: .Text { field, text } } }
+        v.on_key(ui.KeyIn.Enter, ui.Mods {}, model_msg(.Submit))
+    }
+}
+
+fn draw_model_form(app: App, mut v: ui.View<Msg>) {
+    let s = app.session
+    let f = app.models.form
+    let checked = form_entry(s, f)
+    v.scroll("form", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
+        card("fields", mut v) { mut v =>
+            heading("title", if f.editing.is_empty() { "Modell hinzufügen" } else { "Modell bearbeiten" }, 15.0, mut v)
+            if checked is .Ok(entry) {
+                caption("ids", "Kennung ${entry.id} · App bei Modal ${entry.app}", mut v)
+            } else if !f.app.is_empty() {
+                caption("ids", "Kennung ${f.id} · App bei Modal ${f.app}", mut v)
+            }
+            form_field(.Name, "name", "Anzeigename", f.name, mut v)
+            form_field(.Repo, "repo", "Hugging-Face-Repo (besitzer/name)", f.repo, mut v)
+            form_field(.Revision, "revision", "Revision (Commit, 40 Zeichen; wird beim Wählen einer Datei eingetragen)", f.revision, mut v)
+            form_field(.Files, "files", "GGUF-Datei oder Muster (etwa name-*-of-00004.gguf)", f.files, mut v)
+            let parts = form_files(f.files).len()
+            if parts > 1 { caption("parts", "$parts Dateien", mut v) }
+            if model_is_safe_repo(f.repo.trim()) {
+                v.row("browse", ui.Box {}) { mut v =>
+                    button("open", "Dateien im Repo wählen", .Secondary, .Fixed { pt: 210.0 }, model_msg(.Browse), mut v)
+                }
+            }
+            form_field(.Context, "context", "Kontextgrösse in Tokens", f.context, mut v)
+            gpu_choice(s, f, mut v)
+            form_field(.Scaledown, "scaledown", "Sekunden ohne Anfrage bis zum Abschalten (2 bis 3600)", f.scaledown, mut v)
+        }
+    }
+    // Outside the scroll, so that saving and what stands in its way are always in sight.
+    if checked is .Err(why) { colored("problem", why, danger_ink(), mut v) }
+    let change = gpu_change_text(s.models.rates, f)
+    if !change.is_empty() { colored("gpu-change", change, amber(), mut v) }
+    if !f.editing.is_empty() { caption("effect", "Änderungen an Datei, GPU, Kontext oder Abschaltzeit wirken erst nach erneutem «Bereitstellen».", mut v) }
+    v.row("answer", ui.Box { gap: 8.0 }) { mut v =>
+        let label = if f.editing.is_empty() { "Hinzufügen" } else { "Speichern" }
+        if checked is .Ok(_) {
+            button("save", label, .Primary, .Fill, model_msg(.Submit), mut v)
+        } else {
+            off_button("save-off", label, mut v)
+        }
+        button("cancel", "Abbrechen", .Secondary, .Fill, model_msg(.Cancel), mut v)
+    }
+}
+
+fn gpu_choice(s: Session, f: Form, mut v: ui.View<Msg>) {
+    let names = model_gpu_names()
+    let cols: u64 = if model_wide(mut v) { 7 } else { 4 }
+    let chosen = f.gpu.split(":")[0].clone()
+    let bytes = form_bytes(s, f)
+    v.col("gpu", ui.Box { gap: 6.0 }) { mut v =>
+        caption("label", "GPU", mut v)
+        for n in 0..(names.len() + cols - 1) / cols {
+            v.row("chips-$n", ui.Box { gap: 6.0 }) { mut v =>
+                for i in n * cols..n * cols + cols {
+                    if i >= names.len() {
+                        v.rect("empty-$i", ui.Box { h: .Fixed { pt: 1.0 } })
+                        continue
+                    }
+                    let look: Look = if names[i] == chosen { .Primary } else { .Secondary }
+                    button(names[i], names[i], look, .Fill, model_msg(.Gpu { name: names[i].clone() }), mut v)
+                }
+            }
+        }
+        let count = gpu_count(f.gpu)
+        let memory = if model_gpu_of(f.gpu) is .Some(g) { "${g.gb * g.count} GB" } else { "unbekannt" }
+        line("chosen", if f.gpu.is_empty() { "Gewählt: keine GPU" } else { "Gewählt: ${f.gpu} · $memory · ${price_text(gpu_usd_per_hour(s.models.rates, f.gpu))}" }, mut v)
+        v.row("count", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            button("less", "Eine GPU weniger", .Secondary, .Fixed { pt: 170.0 }, model_msg(.GpuCount { up: false }), mut v)
+            button("more", "Eine GPU mehr", .Secondary, .Fixed { pt: 170.0 }, model_msg(.GpuCount { up: true }), mut v)
+            caption("number", "Anzahl: $count", mut v)
+        }
+        if f.gpu.is_empty() {
+            colored("fit", "Schätzung: zu gross für jede GPU von Modal.", danger_ink(), mut v)
+        } else if bytes == 0 {
+            caption("fit", "Dateigrösse unbekannt: keine Schätzung, ob das Modell passt. Eine Datei aus dem Repo wählen.", mut v)
+        } else {
+            let fit = model_fit(bytes, form_context(f), f.gpu)
+            let color = match fit.verdict {
+                .Fits => faint()
+                .Tight | .UnknownGpu => amber()
+                .TooBig => danger_ink()
+            }
+            colored("fit", fit.text, color, mut v)
+            if model_pick(bytes, form_context(f), s.models.rates) is .Some(best) {
+                if best.gpu != f.gpu {
+                    v.row("auto", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                        button("use", "Vorschlag wählen", .Secondary, .Fixed { pt: 170.0 }, model_msg(.AutoGpu), mut v)
+                        caption("text", "Vorschlag: ${choice_text(s.models.rates, best)}", mut v)
+                    }
+                } else if best.tight {
+                    caption("choice", "Vorschlag: ${choice_text(s.models.rates, best)}", mut v)
+                }
+            }
+        }
+    }
+}
+
+// ---- Running models, on «Status» and «Verbrauch» ----
+
+fn draw_running(s: Session, mut v: ui.View<Msg>) {
+    let rows = running_rows(s)
+    if rows.len() < 2 && running_others(s).is_empty() { return }
+    card("running", mut v) { mut v =>
+        heading("title", "Laufende Modelle", 15.0, mut v)
+        for i in 0..rows.len() {
+            let row = rows[i]
+            v.row_ix(i, ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                v.col("what", ui.Box { gap: 2.0 }) { mut v =>
+                    line("name", if row.active { "${row.entry.name} (aktiv)" } else { row.entry.name.clone() }, mut v)
+                    caption("cost", "${price_text(running_rate(s, row))} · Sitzung ≈ ${money_text(row.cost_usd)} USD", mut v)
+                }
+                if !row.stopping {
+                    button("stop", "Stoppen", .Destructive, .Fixed { pt: 100.0 }, .StopOther { app: row.entry.app.clone() }, mut v)
+                } else if row.stop_seconds >= STOP_PATIENCE_S {
+                    button("stop-waiting", "Nicht mehr warten", .Secondary, .Fixed { pt: 170.0 }, .StopOtherWaiting { app: row.entry.app.clone() }, mut v)
+                }
+            }
+        }
+        line("total", "Alle Modelle dieser Sitzung ≈ ${money_text(session_cost(s))} USD (Schätzung)", mut v)
+    }
+}

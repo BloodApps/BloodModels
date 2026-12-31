@@ -1,0 +1,241 @@
+// Fake answers and a fake `curl` only: nothing reaches the network.
+
+const HF_TEST_TOKEN: str = "hf_test"
+const HF_TEST_SHA: str = "15a106ab34b68be0f4198355b9292c4d92fa9a3b"
+
+priv fn ref_of(input: str) -> str {
+    try {
+        let r = hf_parse_ref(input)?
+        "${r.repo}|${r.revision}|${r.path}"
+    } catch { HfError { .. } => "-" }
+}
+
+test "pasted addresses and names are taken apart" {
+    let good: Vec<(str, str)> = [
+        ("owner/repo", "owner/repo||"),
+        ("  https://huggingface.co/owner/repo-GGUF  ", "owner/repo-GGUF||"),
+        ("https://huggingface.co/owner/repo/", "owner/repo||"),
+        ("huggingface.co/owner/repo", "owner/repo||"),
+        ("hf.co/owner/repo", "owner/repo||"),
+        ("https://hf.co/owner/repo/tree/main", "owner/repo|main|"),
+        ("www.huggingface.co/owner/repo", "owner/repo||"),
+        ("HTTPS://WWW.HuggingFace.co/owner/repo", "owner/repo||"),
+        ("https://huggingface.co/owner/repo?library=llama.cpp#files", "owner/repo||"),
+        ("https://huggingface.co/owner/repo/tree/main", "owner/repo|main|"),
+        ("https://huggingface.co/owner/repo/tree/refs%2Fpr%2F3/sub", "owner/repo|refs/pr/3|sub"),
+        ("https://huggingface.co/owner/repo/blob/$HF_TEST_SHA/a/b-Q4.gguf", "owner/repo|$HF_TEST_SHA|a/b-Q4.gguf"),
+        ("https://huggingface.co/owner/repo/resolve/main/m.gguf?download=true", "owner/repo|main|m.gguf"),
+    ]
+    for c in good { assert ref_of(c.0) == c.1 }
+}
+
+test "other hosts, other pages and unsafe input are refused" {
+    for input in [
+        "", "repo", "owner/repo/extra", "http://huggingface.co/owner/repo", "https://example.com/owner/repo",
+        "https://huggingface.co.example.com/owner/repo", "https://huggingface.co@example.com/owner/repo",
+        "https://user@huggingface.co/owner/repo", "https://huggingface.co:444/owner/repo", "ftp://huggingface.co/owner/repo",
+        "https://huggingface.co/datasets/owner/repo", "https://huggingface.co/spaces/owner/repo", "datasets/owner/repo",
+        "https://huggingface.co/owner", "https://huggingface.co/owner/repo/discussions/1",
+        "https://huggingface.co/owner/repo/blob/main", "https://huggingface.co/owner/repo/tree",
+        "https://huggingface.co/owner/repo/blob/main/../x.gguf", "https://huggingface.co/owner/repo/blob/main/%2e%2e/x.gguf",
+        "https://huggingface.co/owner/repo/tree/a%20b", "https://huggingface.co/owner/repo/tree/a%2", "../etc/passwd",
+        "hf.co/x", "www.huggingface.co/x", "HTTP://hf.co/owner/repo", "https://evil.hf.co/owner/repo",
+        "owner/..", "-owner/repo", "owner/re po", "owner/repo\nurl = x",
+    ] { assert ref_of(input) == "-" }
+}
+
+test "addresses are encoded" {
+    assert hf_search_url(" qwen 35b&x=1 ") == "https://huggingface.co/api/models?search=qwen%2035b%26x%3D1&filter=gguf&sort=downloads&direction=-1&limit=30"
+    assert hf_repo_url("o/r", "") == "https://huggingface.co/api/models/o/r/revision/main?blobs=true"
+    assert hf_repo_url("o/r", "refs/pr/1") == "https://huggingface.co/api/models/o/r/revision/refs%2Fpr%2F1?blobs=true"
+}
+
+test "the token goes to huggingface.co only" {
+    let c = hf_curl_config("https://huggingface.co/api/models", HF_TEST_TOKEN)
+    assert c.contains("Authorization: Bearer $HF_TEST_TOKEN")
+    assert !c.contains("location")
+    assert !hf_curl_config("https://huggingface.co/api/models", "").contains("Authorization")
+    assert !hf_curl_config("https://example.com/", HF_TEST_TOKEN).contains("geheim")
+    assert !hf_curl_config("https://huggingface.co.example.com/", HF_TEST_TOKEN).contains("geheim")
+    assert hf_is_token("") && hf_is_token(HF_TEST_TOKEN)
+    assert !hf_is_token("a\nb") && !hf_is_token("a b")
+}
+
+priv fn reply_of(stdout: str) -> str {
+    match hf_reply(.Exited { code: 0, stdout: stdout.clone() }, false) {
+        .Body { text } => "body:$text"
+        .Redirect { url } => "to:$url"
+        .Failed { text } => "failed:$text"
+    }
+}
+
+test "answers: body, redirect within the Hub, and failures that quote nothing" {
+    assert reply_of("{\"a\":1}\n\n200") == "body:{\"a\":1}"
+    assert reply_of("moved\nhttps://huggingface.co/api/models/n/r\n307") == "to:https://huggingface.co/api/models/n/r"
+    assert reply_of("moved\nhttps://example.com/api/models/n/r\n307").starts_with("failed:")
+    assert reply_of("{\"error\":\"geheim\"}\n\n401").contains("HF_TOKEN")
+    assert reply_of("\n\n403").contains("403")
+    assert reply_of("\n\n404").contains("nicht gefunden")
+    assert !reply_of("{\"error\":\"geheim\"}\n\n500").contains("geheim")
+    assert hf_reply(.TimedOut, false) is .Failed
+    assert hf_reply(.NotFound, false) is .Failed
+}
+
+test "search results keep safe repo names" {
+    let hits = hf_parse_search("[{\"id\":\"a/b\",\"downloads\":7,\"likes\":2},{\"id\":\"../x\"},{\"id\":\"c/d\"}]")?
+    assert hits.len() == 2
+    assert hits[0].repo == "a/b" && hits[0].downloads == 7 && hits[0].likes == 2
+    assert hits[1].repo == "c/d" && hits[1].downloads == 0
+    let bad = try { hf_parse_search("{\"error\":1}")?.len() } catch { HfError { .. } => 99 }
+    assert bad == 99
+}
+
+priv fn sibling(path: str, size: u64) -> str { "{\"rfilename\":\"$path\",\"size\":$size}" }
+
+priv fn repo_body(gated: str, names: Vec<str>) -> str {
+    "{\"id\":\"o/r\",\"sha\":\"$HF_TEST_SHA\",\"private\":false,\"gated\":$gated,\"siblings\":[${std.text.join(names, ",")}]}"
+}
+
+test "split files are one entry with summed size; incomplete ones cannot be added" {
+    let body = repo_body("false", [
+        sibling("README.md", 9),
+        sibling("m-Q8-00002-of-00002.gguf", 20),
+        sibling("m-Q4.gguf", 5),
+        sibling("m-Q8-00001-of-00002.gguf", 10),
+        sibling("sub/n-00001-of-00003.gguf", 1),
+        sibling("sub/n-00003-of-00003.gguf", 1),
+        sibling("mmproj-f16.gguf", 3),
+        sibling("bad name.gguf", 3),
+    ])
+    let repo = hf_parse_repo(body, "x/y")?
+    assert repo.repo == "o/r" && repo.revision == HF_TEST_SHA && !repo.gated && !repo.private
+    assert repo.files.len() == 5
+    let seen: u64 = 0
+    for f in repo.files {
+        if f.name == "m-Q8" {
+            assert f.size == 30 && f.parts_total == 2 && f.addable
+            assert f.files[0] == "m-Q8-00001-of-00002.gguf" && f.files[1] == "m-Q8-00002-of-00002.gguf"
+            seen += 1
+        }
+        if f.name == "m-Q4" {
+            assert f.size == 5 && f.addable
+            seen += 1
+        }
+        if f.name == "sub/n" {
+            assert f.files.len() == 2 && f.parts_total == 3 && !f.addable
+            assert f.note == "Unvollständig: 2 von 3 Teilen vorhanden."
+            seen += 1
+        }
+        if f.name == "mmproj-f16" || f.name == "bad name" {
+            assert !f.addable
+            seen += 1
+        }
+    }
+    assert seen == 5
+}
+
+priv fn only_file(names: Vec<str>) -> HfFile fails { HfError, NotFound } {
+    let files = hf_parse_repo(repo_body("false", names), "o/r")?.files
+    assert files.len() == 1
+    files.remove(0)?
+}
+
+test "mmproj and imatrix files are not models" {
+    for name in ["Model-MMPROJ-f16.gguf", "x-mmproj.gguf", "dir/Model.iMatrix.gguf"] {
+        assert !only_file([sibling(name, 3)])?.addable
+    }
+}
+
+test "an absurd number of parts is refused without walking it" {
+    let file = only_file([sibling("m-00001-of-99999.gguf", 3)])?
+    assert !file.addable && file.parts_total == 99999 && file.files.len() == 1
+    assert file.note.starts_with("Zu viele Teile")
+}
+
+test "sizes that do not fit into u64 are unknown, not a trap" {
+    let huge = 18_000_000_000_000_000_000
+    let file = only_file([sibling("m-00001-of-00002.gguf", huge), sibling("m-00002-of-00002.gguf", huge)])?
+    assert !file.addable && file.note == "Die Grösse ist unbekannt."
+}
+
+test "gated repos are marked, and an answer without a commit is refused" {
+    assert hf_parse_repo(repo_body("\"manual\"", []), "o/r")?.gated
+    let refused = try { hf_parse_repo("{\"sha\":\"main\",\"siblings\":[]}", "o/r")?.revision } catch { HfError { .. } => "refused" }
+    assert refused == "refused"
+}
+
+priv fn wait_for(mut c: HfClient) -> HfEvent needs { std.sys.Process, std.sys.Env } {
+    for _ in 0..2000 {
+        if hf_poll(mut c) is .Some(event) { return move event }
+        let _ = try std.sys.Process.run_status(std.sys.argv_command(["sleep", "0.005"]))
+    }
+    .Failed { text: "keine Antwort" }
+}
+
+priv fn fake_curl(script: str) -> HfClient { hf_with(["sh", "-c", script.clone(), "fake-curl"]) }
+
+test "the token reaches curl on stdin only, also after a redirect" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HF_TOKEN", HF_TEST_TOKEN)
+        let script = "cfg=$$(cat); case \"$$*\" in *geheim*) exit 90;; esac; case \"$$(env)\" in *geheim*) exit 91;; esac; case \"$$cfg\" in *'Bearer hf_test'*) ;; *) exit 92;; esac; [ \"$$1 $$2 $$3\" = '--disable --config -' ] || exit 93; case \"$$cfg\" in *api/models/new/name*) printf '{\"sha\":\"$HF_TEST_SHA\",\"id\":\"new/name\",\"siblings\":[]}\\n\\n200';; *) printf 'moved\\nhttps://huggingface.co/api/models/new/name/revision/main\\n307';; esac"
+        let old = hf_parse_ref("old/name")?
+        let c = fake_curl(script)
+        hf_start_repo(mut c, old)
+        assert hf_is_busy(c)
+        let event = wait_for(mut c)
+        assert !hf_is_busy(c)
+        assert hf_poll(mut c).is_none()
+        hf_close(move c)
+        let got = match event {
+            .Repo { found } => found.repo.clone()
+            .Failed { text } => text.clone()
+            .Hits { .. } => "hits"
+        }
+        assert got == "new/name"
+    }
+}
+
+test "a large search answer gets through the pipe" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test } {
+        let script = "cat >/dev/null; printf '['; i=0; while [ $$i -lt 4000 ]; do printf '{\"id\":\"owner/repository-%s\"},' $$i; i=$$((i+1)); done; printf '{\"id\":\"a/b\"}]\\n\\n200'"
+        let c = fake_curl(script)
+        hf_start_search(mut c, "qwen")
+        let event = wait_for(mut c)
+        hf_close(move c)
+        let count = match event {
+            .Hits { hits } => hits.len()
+            .Failed { text } => dbg(text).len() * 0
+            _ => 0
+        }
+        assert count == 4001
+    }
+}
+
+priv fn failure_of_event(event: HfEvent) -> str {
+    match event {
+        .Failed { text } => text.clone()
+        _ => ""
+    }
+}
+
+test "failures arrive as events; abort and a new request drop the old one" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test } {
+        let none = hf_with(["/nonexistent/programm"])
+        hf_start_search(mut none, "x")
+        assert failure_of_event(wait_for(mut none)) == NOTICE_NO_CURL
+        hf_start_search(mut none, "  ")
+        assert failure_of_event(wait_for(mut none)).contains("Suchbegriff")
+        std.sys.Env.Test.set("HF_TOKEN", "a b")
+        hf_start_search(mut none, "x")
+        assert failure_of_event(wait_for(mut none)) == "Das Token für Hugging Face enthält unerlaubte Zeichen."
+        hf_close(move none)
+        std.sys.Env.Test.set("HF_TOKEN", "")
+        let slow = fake_curl("sleep 60")
+        hf_start_search(mut slow, "x")
+        assert hf_poll(mut slow).is_none()
+        hf_start_search(mut slow, "y")
+        hf_abort(mut slow)
+        assert !hf_is_busy(slow) && hf_poll(mut slow).is_none()
+        hf_close(move slow)
+    }
+}

@@ -1,0 +1,448 @@
+// The list of models as `models.json` holds it, which serve.py reads, and the rules for it.
+// No file or environment access here; `models.blood` reads and writes the file.
+//
+// {"active": "<id>", "models": [{"id", "name", "app", "repo", "revision", "files": [..],
+//  "gpu", "context", "scaledown"}]}
+//
+// The rules include all of serve.py's: at least one model, `active` is one of them, ids and app
+// names are unique, and one file path in the shared volume always means one repo and revision.
+// An empty list exists only in memory, while there is no file. Each model is one Modal app.
+
+pub const MODEL_CONTEXT_MIN: u64 = 512
+pub const MODEL_CONTEXT_MAX: u64 = 2_097_152
+/// Modal's limits for `scaledown_window`, in seconds.
+pub const MODEL_SCALEDOWN_MIN: u64 = 2
+pub const MODEL_SCALEDOWN_MAX: u64 = 3600
+pub const MODEL_FILES_MAX: u64 = 200
+
+/// The fields are in the order in which they are written.
+@derive(std.Json)
+pub struct ModelEntry {
+    pub id: str
+    pub name: str
+    pub app: str
+    pub repo: str
+    pub revision: str
+    /// Paths in the repo; the parts of a split model in order.
+    pub files: Vec<str>
+    pub gpu: str
+    /// Tokens.
+    pub context: u64
+    /// Seconds.
+    pub scaledown: u64
+}
+
+@derive(std.Json)
+pub struct ModelList {
+    pub active: str
+    pub models: Vec<ModelEntry>
+}
+
+/// Why the list could not be read or changed, ready to be shown.
+pub struct ModelError {
+    pub text: str
+}
+
+pub fn model_list_empty() -> ModelList { ModelList { active: "", models: [] } }
+
+pub fn model_copy(m: ModelEntry) -> ModelEntry {
+    ModelEntry {
+        id: m.id.clone(),
+        name: m.name.clone(),
+        app: m.app.clone(),
+        repo: m.repo.clone(),
+        revision: m.revision.clone(),
+        files: m.files.clone(),
+        gpu: m.gpu.clone(),
+        context: m.context,
+        scaledown: m.scaledown,
+    }
+}
+
+// ---- Names and paths ----
+
+priv fn model_is_alnum(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+}
+
+priv fn model_only(text: str, extra: str) -> bool {
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if !model_is_alnum(c) && !model_has_byte(extra, c) { return false }
+    }
+    true
+}
+
+priv fn model_has_byte(set: str, c: u8) -> bool {
+    for i in 0..set.len() {
+        if set.byte(i) == c { return true }
+    }
+    false
+}
+
+/// Letters, digits, `.`, `_`, `-`; a letter or digit first. Used for ids and app names.
+pub fn model_is_slug(text: str) -> bool {
+    !text.is_empty() && text.len() < 64 && model_is_alnum(text.byte(0)) && model_only(text, "._-")
+}
+
+priv fn model_is_repo_part(text: str) -> bool {
+    !text.is_empty() && text.len() <= 96 && !text.starts_with(".") && !text.starts_with("-") && !text.contains("..") && model_only(text, "._-")
+}
+
+/// `owner/name` as Hugging Face allows it.
+pub fn model_is_safe_repo(repo: str) -> bool {
+    let parts = repo.split("/")
+    parts.len() == 2 && model_is_repo_part(parts[0]) && model_is_repo_part(parts[1])
+}
+
+pub fn model_is_commit(revision: str) -> bool {
+    if revision.len() != 40 { return false }
+    for i in 0..revision.len() {
+        let c = revision.byte(i)
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false }
+    }
+    true
+}
+
+/// A relative path without `.` or `..` and without characters that mean something to a file
+/// pattern (serve.py hands the names to `allow_patterns`) or to a command line.
+pub fn model_is_safe_path(path: str) -> bool {
+    if path.is_empty() || path.len() > 400 || !model_only(path, "._-+=@/") { return false }
+    for segment in path.split("/") {
+        if segment.is_empty() || segment == "." || segment == ".." || segment.starts_with("-") { return false }
+    }
+    true
+}
+
+// ---- Split files ----
+
+/// `name-00002-of-00003.gguf` taken apart.
+pub struct ModelPart {
+    pub stem: str
+    pub part: u64
+    pub total: u64
+}
+
+pub fn model_part_of(path: str) -> Option<ModelPart> {
+    // `-00001-of-00003.gguf` is 20 bytes.
+    if path.len() <= 20 || !path.ends_with(".gguf") { return .None }
+    let at = path.len() - 20
+    for i in [at, at + 6, at + 7, at + 8, at + 9] {
+        if path.byte(i) >= 128 { return .None }
+    }
+    if path.byte(at) != '-' || path.byte(at + 6) != '-' || path.byte(at + 7) != 'o' || path.byte(at + 8) != 'f' || path.byte(at + 9) != '-' { return .None }
+    let .Some(part) = model_five_digits(path, at + 1) else { return .None }
+    let .Some(total) = model_five_digits(path, at + 10) else { return .None }
+    if part == 0 || total == 0 || part > total { return .None }
+    .Some(ModelPart { stem: path[..at].clone(), part, total })
+}
+
+priv fn model_five_digits(text: str, at: u64) -> Option<u64> {
+    let n: u64 = 0
+    for i in at..at + 5 {
+        let c = text.byte(i)
+        if c < '0' || c > '9' { return .None }
+        n = n * 10 + (c - '0').to_u64()
+    }
+    .Some(n)
+}
+
+pub fn model_part_name(stem: str, part: u64, total: u64) -> str {
+    "$stem-${model_padded(part)}-of-${model_padded(total)}.gguf"
+}
+
+priv fn model_padded(n: u64) -> str {
+    let text = "$n"
+    let zeros = "00000"
+    if text.len() >= 5 { text } else { "${zeros[text.len()..]}$text" }
+}
+
+/// One `.gguf` file, or all parts of one split model in order: llama-server is given the first.
+priv fn model_files_problem(files: Vec<str>) -> str {
+    if files.is_empty() { return "Es ist keine Datei angegeben." }
+    if files.len() > MODEL_FILES_MAX { return "Es sind zu viele Dateien angegeben." }
+    for f in files {
+        if !model_is_safe_path(f) || !f.ends_with(".gguf") { return "Unerlaubter Dateiname: nur relative Pfade zu .gguf-Dateien aus Buchstaben, Ziffern und ._-+=@." }
+    }
+    if model_part_of(files[0]) is .Some(first) {
+        if files.len() != first.total { return "Das geteilte Modell ist unvollständig: ${files.len()} von ${first.total} Teilen." }
+        for i in 0..files.len() {
+            if files[i] != model_part_name(first.stem, i + 1, first.total) { return "Die Teile des geteilten Modells müssen vollständig und in der richtigen Reihenfolge stehen." }
+        }
+    } else if files.len() != 1 {
+        return "Ein Modell besteht aus einer einzigen Datei oder aus den Teilen einer geteilten Datei."
+    }
+    ""
+}
+
+// ---- GPUs ----
+
+@derive(Copy)
+pub struct ModelGpu {
+    /// Memory of one GPU in GB.
+    pub gb: u64
+    pub count: u64
+}
+
+/// The GPU names of Modal (modal.com/docs/guide/gpu), memory per GPU and the most per container.
+priv fn model_gpu_table() -> Vec<(str, u64, u64)> {
+    [
+        ("T4", 16, 8), ("L4", 24, 8), ("A10", 24, 4), ("L40S", 48, 8), ("A100", 40, 8),
+        ("A100-40GB", 40, 8), ("A100-80GB", 80, 8), ("RTX-PRO-6000", 96, 8), ("H100", 80, 8),
+        ("H100!", 80, 8), ("H200", 141, 8), ("B200", 180, 8), ("B300", 288, 8),
+    ]
+}
+
+/// The names for a choice list.
+pub fn model_gpu_names() -> Vec<str> {
+    let names: Vec<str> = []
+    for row in model_gpu_table() { names.push(row.0.clone()) }
+    names
+}
+
+/// `L40S` or `H100:2`; `.None` for anything else.
+pub fn model_gpu_of(text: str) -> Option<ModelGpu> {
+    let parts = text.split(":")
+    if parts.len() > 2 { return .None }
+    let count: u64 = 1
+    if parts.len() == 2 {
+        if parts[1].len() != 1 { return .None }
+        count = std.num.parse_u64(parts[1]) catch {
+            std.Malformed { .. } => return .None
+            std.Overflow { .. } => return .None
+        }
+    }
+    for row in model_gpu_table() {
+        if row.0 == parts[0] {
+            if count == 0 || count > row.2 { return .None }
+            return .Some(ModelGpu { gb: row.1, count })
+        }
+    }
+    .None
+}
+
+// ---- Validation ----
+
+/// What is wrong with one entry, or "".
+pub fn model_problem(m: ModelEntry) -> str {
+    if !model_is_slug(m.id) { return "Die Kennung (id) darf nur Buchstaben, Ziffern und ._- enthalten, höchstens 63 Zeichen." }
+    if m.name.trim().is_empty() || m.name.len() > 200 || model_has_control(m.name) { return "Der Name fehlt, ist zu lang oder enthält Steuerzeichen." }
+    if !model_is_slug(m.app) { return "Der App-Name darf nur Buchstaben, Ziffern und ._- enthalten, höchstens 63 Zeichen." }
+    if !model_is_safe_repo(m.repo) { return "Das Repository muss die Form «besitzer/name» haben." }
+    if !model_is_commit(m.revision) { return "Die Revision muss ein Commit mit 40 Hex-Zeichen sein." }
+    let files = model_files_problem(m.files)
+    if !files.is_empty() { return files }
+    if model_gpu_of(m.gpu).is_none() { return "Unbekannte GPU. Möglich sind: ${std.text.join(model_gpu_names(), ", ")}, wahlweise mit Anzahl wie «:2»." }
+    if m.context < MODEL_CONTEXT_MIN || m.context > MODEL_CONTEXT_MAX { return "Der Kontext muss zwischen $MODEL_CONTEXT_MIN und $MODEL_CONTEXT_MAX Tokens liegen." }
+    if m.scaledown < MODEL_SCALEDOWN_MIN || m.scaledown > MODEL_SCALEDOWN_MAX { return "Die Leerlaufzeit muss zwischen $MODEL_SCALEDOWN_MIN und $MODEL_SCALEDOWN_MAX Sekunden liegen." }
+    ""
+}
+
+priv fn model_has_control(text: str) -> bool {
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c < 32 || c == 127 { return true }
+    }
+    false
+}
+
+/// Checks every entry and the rules between them, see the head of this file.
+pub fn model_check(list: ModelList) fails { ModelError } {
+    for i in 0..list.models.len() {
+        let problem = model_problem(list.models[i])
+        if !problem.is_empty() { fail ModelError { text: "Modell ${i + 1}: $problem" } }
+        for j in 0..i {
+            if list.models[j].id == list.models[i].id { fail ModelError { text: "Die Kennung «${list.models[i].id}» ist schon vergeben." } }
+            if list.models[j].app == list.models[i].app { fail ModelError { text: "Der App-Name «${list.models[i].app}» ist schon vergeben." } }
+            if model_shared_file(list.models[j], list.models[i]) is .Some(path) {
+                fail ModelError { text: "Die Datei «$path» gehört schon zum Modell «${list.models[j].id}» mit anderem Repository oder anderer Revision. Alle Modelle teilen sich den Speicher." }
+            }
+        }
+    }
+    if list.models.is_empty() { fail ModelError { text: "Die Liste muss mindestens ein Modell enthalten." } }
+    if model_position(list, list.active).is_none() {
+        fail ModelError { text: "Das aktive Modell «${list.active}» steht nicht in der Liste." }
+    }
+}
+
+/// A path that both entries name although they take it from different sources.
+priv fn model_shared_file(a: ModelEntry, b: ModelEntry) -> Option<str> {
+    if a.repo == b.repo && a.revision == b.revision { return .None }
+    for f in b.files {
+        if a.files.contains(f) { return .Some(f.clone()) }
+    }
+    .None
+}
+
+pub fn model_position(list: ModelList, id: str) -> Option<u64> {
+    for i in 0..list.models.len() {
+        if list.models[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+// ---- Changes ----
+
+/// The first model becomes the active one.
+pub fn model_list_add(mut list: ModelList, entry: ModelEntry) fails { ModelError } {
+    let next = model_list_copy(list)
+    next.models.push(model_copy(entry))
+    if next.models.len() == 1 { next.active = entry.id.clone() }
+    model_check(next)?
+    list = next
+}
+
+/// Replaces the model `id`. Its id may change; an active model stays active.
+pub fn model_list_edit(mut list: ModelList, id: str, entry: ModelEntry) fails { ModelError } {
+    let .Some(at) = model_position(list, id) else { fail model_missing(id) }
+    let next = ModelList { active: list.active.clone(), models: [] }
+    for i in 0..list.models.len() {
+        next.models.push(model_copy(if i == at { entry } else { list.models[i] }))
+    }
+    if next.active == id { next.active = entry.id.clone() }
+    model_check(next)?
+    list = next
+}
+
+/// Takes a model off the list; downloaded files stay. Neither the last model (serve.py needs one)
+/// nor the active one can be removed: what is deployed next must not change without being chosen.
+pub fn model_list_remove(mut list: ModelList, id: str) fails { ModelError } {
+    let .Some(at) = model_position(list, id) else { fail model_missing(id) }
+    if list.models.len() == 1 { fail ModelError { text: "Das letzte Modell kann nicht entfernt werden. Bitte zuerst ein anderes hinzufügen." } }
+    if list.active == id { fail ModelError { text: "Das aktive Modell kann nicht entfernt werden. Bitte zuerst ein anderes aktiv setzen." } }
+    let next = ModelList { active: list.active.clone(), models: [] }
+    for i in 0..list.models.len() {
+        if i != at { next.models.push(model_copy(list.models[i])) }
+    }
+    model_check(next)?
+    list = next
+}
+
+pub fn model_list_set_active(mut list: ModelList, id: str) fails { ModelError } {
+    if model_position(list, id).is_none() { fail model_missing(id) }
+    list.active = id.clone()
+}
+
+priv fn model_missing(id: str) -> ModelError { ModelError { text: "Das Modell «$id» steht nicht in der Liste." } }
+
+priv fn model_list_copy(list: ModelList) -> ModelList {
+    let models: Vec<ModelEntry> = []
+    for m in list.models { models.push(model_copy(m)) }
+    ModelList { active: list.active.clone(), models }
+}
+
+// ---- JSON ----
+
+/// The text of `models.json`. Unknown, repeated and missing keys are refused: writing the file
+/// again would otherwise lose what someone put there.
+pub fn model_parse(text: str) -> ModelList fails { ModelError } {
+    // A cursor stops at the end of the first value, so the syntax of the whole text is checked first.
+    let _ = std.json.format_pretty(text) catch { std.json.Bad { .. } => fail model_broken("kein gültiges JSON") }
+    let list = model_read_list(text) catch { std.json.Bad { .. } => fail model_broken("unerwarteter Aufbau oder falscher Wertetyp")
+        _ => ? }
+    model_check(list) catch { ModelError { text: problem } => fail model_broken(problem) }
+    list
+}
+
+priv fn model_broken(why: str) -> ModelError { ModelError { text: "models.json ist fehlerhaft und wird nicht verändert: $why" } }
+
+priv fn model_read_list(text: str) -> ModelList fails { std.json.Bad, ModelError } {
+    let root = std.json.Cursor.new(text)
+    let list = model_list_empty()
+    let seen: Vec<str> = []
+    while root.next_field()? is .Some(field) {
+        let key = field.key_str()?
+        model_note_key(mut seen, key)?
+        if key == "active" {
+            list.active = field.value.as_str()?
+        } else if key == "models" {
+            let rows = field.value
+            while rows.next_elem()? is .Some(row) { list.models.push(model_read_entry(row)?) }
+        } else {
+            fail model_broken("unbekannter Schlüssel «$key»")
+        }
+    }
+    if seen.len() != 2 { fail model_broken("«active» oder «models» fehlt") }
+    list
+}
+
+priv fn model_read_entry(row: std.json.Cursor) -> ModelEntry fails { std.json.Bad, ModelError } {
+    let known: Vec<str> = ["id", "name", "app", "repo", "revision", "files", "gpu", "context", "scaledown"]
+    let object = row
+    let seen: Vec<str> = []
+    while object.next_field()? is .Some(field) {
+        let key = field.key_str()?
+        model_note_key(mut seen, key)?
+        if !known.contains(key) { fail model_broken("unbekannter Schlüssel «$key»") }
+    }
+    if seen.len() != 9 { fail model_broken("einem Modell fehlt ein Feld") }
+    let files: Vec<str> = []
+    let names = row.field("files")?
+    while names.next_elem()? is .Some(name) { files.push(name.as_str()?) }
+    ModelEntry {
+        id: row.field("id")?.as_str()?,
+        name: row.field("name")?.as_str()?,
+        app: row.field("app")?.as_str()?,
+        repo: row.field("repo")?.as_str()?,
+        revision: row.field("revision")?.as_str()?,
+        files,
+        gpu: row.field("gpu")?.as_str()?,
+        context: row.field("context")?.as_u64()?,
+        scaledown: row.field("scaledown")?.as_u64()?,
+    }
+}
+
+priv fn model_note_key(mut seen: Vec<str>, key: str) fails { ModelError } {
+    if seen.contains(key) { fail model_broken("der Schlüssel «$key» steht zweimal") }
+    seen.push(key.clone())
+}
+
+pub fn model_encode(list: ModelList) -> str fails { ModelError } {
+    let text = std.json.format_pretty(std.json.encode(list)) catch { std.json.Bad { .. } => fail ModelError { text: "Die Modellliste konnte nicht geschrieben werden." } }
+    "$text\n"
+}
+
+// ---- Proposals ----
+
+/// An entry for a chosen file with id and app name that are still free, and the defaults of
+/// serve.py for the rest. The caller may change everything before `model_add`.
+pub fn model_suggest(list: ModelList, repo: str, revision: str, files: Vec<str>) -> ModelEntry {
+    let first = if files.is_empty() { repo.clone() } else { files[0].clone() }
+    let parts = first.split("/")
+    let base = parts[parts.len() - 1].clone()
+    let name = if model_part_of(base) is .Some(p) { p.stem.clone() } else if base.ends_with(".gguf") { base[..base.len() - 5].clone() } else { base }
+    let slug = model_slug_of(name)
+    let id = slug.clone()
+    let n: u64 = 2
+    while model_is_taken(list, id) {
+        id = "$slug-$n"
+        n += 1
+    }
+    ModelEntry { id: id.clone(), name, app: id, repo: repo.clone(), revision: revision.clone(), files: files.clone(), gpu: "L40S", context: 32_768, scaledown: 120 }
+}
+
+priv fn model_is_taken(list: ModelList, slug: str) -> bool {
+    for m in list.models {
+        if m.id == slug || m.app == slug { return true }
+    }
+    false
+}
+
+/// Lower-case letters and digits with single `-` between them, at most 50 bytes.
+priv fn model_slug_of(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let gap = false
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if model_is_alnum(c) {
+            if out.len() >= 50 { break }
+            if gap && !out.is_empty() { out.push_byte('-') }
+            out.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+            gap = false
+        } else {
+            gap = true
+        }
+    }
+    let slug = std.text.from_utf8_lossy(out)
+    if slug.is_empty() { "modell" } else { slug }
+}

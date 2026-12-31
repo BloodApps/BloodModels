@@ -1,0 +1,1623 @@
+// Decisions of the backend: no process, clock or environment access in this file, so every rule
+// can be tested with plain values. `backend.blood` runs the commands and calls in here.
+// Billing has its own file, backend_billing.blood.
+
+/// The first model of this app. Watched as long as there is no models.json to read.
+pub const DEFAULT_APP: str = "qwen4-35b"
+/// Its context size.
+pub const DEFAULT_CONTEXT: u64 = 131072
+pub const SECOND_NS: u64 = 1_000_000_000
+pub const LIST_EVERY_S: u64 = 5
+pub const HEALTH_EVERY_S: u64 = 5
+pub const LOGS_EVERY_S: u64 = 10
+/// For containers of which only it is open whether they were the one that answered: after
+/// `LOGS_QUICK_READS` reads each, their logs are asked this seldom.
+pub const LOGS_SLOW_EVERY_S: u64 = 300
+pub const LOGS_QUICK_READS: u64 = 3
+pub const APPS_EVERY_S: u64 = 30
+/// After a failed look for a server's address.
+pub const URL_AGAIN_S: u64 = 30
+/// A start or message relies on an app list only if it is not older than this.
+pub const APPS_FRESH_S: u64 = 10
+pub const START_LIMIT_S: u64 = 900
+/// While a Stop runs, its end should show soon.
+pub const STOP_LIST_EVERY_S: u64 = 2
+/// A container that is still listed this long after an accepted stop command gets another:
+/// an accepted command may have no effect, presumably while the container is still coming up.
+pub const STOP_AGAIN_S: u64 = 10
+/// The stop is given up once its commands have done nothing but fail for this long.
+pub const STOP_FAILING_LIMIT_S: u64 = 60
+/// After this long the user may give up a stop whose end does not show.
+pub const STOP_PATIENCE_S: u64 = 120
+/// Containers that appear this long after a Stop are stopped too, unless the user starts anew.
+pub const STOP_GUARD_S: u64 = 300
+/// A container that is still listed this long after it accepted its own stop command can be told
+/// again.
+pub const SINGLE_STOP_PATIENCE_S: u64 = 30
+/// A container that appears this soon after the accepted stop of another one is marked as new, for
+/// NEW_MARK_S.
+pub const NEW_AFTER_STOP_S: i64 = 120
+pub const NEW_MARK_S: i64 = 180
+/// While lists fail, running time is only counted this far past the last sighting.
+const UNSEEN_LIMIT_S: i64 = 15
+
+pub const NOTICE_NO_KEY: str = "Der API-Schlüssel fehlt. Unter «Einstellungen» lässt er sich erzeugen oder eingeben."
+pub const NOTICE_BAD_KEY: str = "Der Server lehnt den API-Schlüssel ab (HTTP 401): Der Schlüssel hier und der auf dem Server sind verschieden. Abhilfe steht unter «Einstellungen»."
+pub const NOTICE_NO_CURL: str = "Das Programm curl wurde nicht gefunden."
+pub const NOTICE_NO_MODAL: str = "Das Programm modal wurde nicht gefunden. Der Status des Servers ist unbekannt."
+pub const NOTICE_LIST_FAILED: str = "Der Status konnte nicht bei Modal abgefragt werden. Bitte Internetverbindung und Modal-Anmeldung prüfen."
+/// HTTP 404 comes from Modal, not from the model: nothing is served at the address.
+pub const NOTICE_NO_SERVER: str = "Unter der Adresse des Servers läuft keine App (HTTP 404)."
+pub const DETAIL_CHECKING: str = "Prüfe zuerst, ob die App bereitgestellt ist."
+pub const NOTICE_START_LIMIT: str = "Der Server wurde nach 15 Minuten nicht bereit. Der Startversuch wurde beendet."
+pub const NOTICE_STOPPING: str = "Der Server wird gerade gestoppt. Bitte einen Moment warten."
+pub const NOTICE_STOPPED: str = "Der Server wurde gestoppt."
+/// The five minutes are STOP_GUARD_S.
+pub const NOTICE_STOPPED_GUARDING: str = "Der Server wurde gestoppt. Neue Container werden bis 5 Minuten nach dem Stoppen ebenfalls gestoppt."
+pub const NOTICE_WOKEN_AGAIN: str = "Der Server läuft wieder: Ein anderer Client weckt ihn immer wieder. Neue Container werden nicht mehr gestoppt."
+/// Containers of the app run, but under an app id that no list explains.
+pub const NOTICE_UNSURE: str = "Container dieser App laufen, aber ihre Zuordnung ist unklar: Es kann der Server oder ein Download sein. Welche Apps bereitgestellt sind, liess sich bei Modal nicht abfragen."
+pub const STILL_COSTS: str = "Der Server läuft möglicherweise noch und verursacht Kosten."
+pub const DETAIL_LOOKING: str = "Prüfe, ob noch Container laufen."
+pub const DETAIL_UNSURE: str = "Container laufen, aber es ist unklar, ob sie der Server oder ein Download sind. Der Server wird gestoppt, sobald das klar ist. Von Hand geht es mit"
+pub const DETAIL_SENDING: str = "Der Stopp-Befehl wird gesendet."
+pub const DETAIL_ENDING: str = "Modal hat den Stopp-Befehl angenommen. Der Container läuft noch."
+pub const NOTICE_DEPLOYED: str = "Die App wurde bereitgestellt. «Starten» weckt den Server."
+pub const NOTICE_DEPLOYED_RUNNING: str = "Die App wurde bereitgestellt. Ein laufender Container kann noch die alte Fassung sein; «Stoppen» beendet ihn."
+pub const NOTICE_APP_STOPPED: str = "Die ganze App wurde gestoppt, weil nach dem Stoppen wieder ein neuer Container startete. «Bereitstellen» bringt sie zurück."
+pub const NOTICE_APP_STOPPED_FAILING: str = "Die ganze App wurde gestoppt, weil sich die Container nicht einzeln stoppen liessen. «Bereitstellen» bringt sie zurück."
+pub const NOTICE_REDEPLOYED_ELSEWHERE: str = "Die App wurde ausserhalb dieses Fensters neu bereitgestellt. Das Stoppen ist damit beendet; laufende Container kosten Geld, «Stoppen» beendet sie."
+pub const DETAIL_APP_STOP: str = "Nach dem Stoppen startete wieder ein neuer Container. Darum wird jetzt die ganze App gestoppt («modal app stop»)."
+pub const DETAIL_APP_STOP_FAILING: str = "Die Container lassen sich nicht einzeln stoppen. Darum wird jetzt die ganze App gestoppt («modal app stop»)."
+pub const DETAIL_APP_STOPPED: str = "Die ganze App wurde gestoppt. Der letzte Container läuft noch aus."
+pub const DETAIL_APP_UNDONE: str = "Die App wurde gestoppt, trotzdem laufen noch Container. Sie werden wieder einzeln gestoppt."
+pub const DEPLOY_CANCELLED_BY_STOP: str = "Das Bereitstellen wurde wegen «Stoppen» abgebrochen."
+/// A new container counts as one that came back only this soon after an accepted stop command;
+/// observed were 5 s. A later one may be a single wake.
+pub const CAME_BACK_WITHIN_S: u64 = 60
+/// Containers still listed this long after `modal app stop` went through are stopped one by one
+/// again; draining took about 13 s.
+pub const APP_STOP_SETTLE_S: u64 = 2 * STOP_AGAIN_S
+pub const SINGLE_STOP_NO_EFFECT: str = "Modal hat den Stopp-Befehl angenommen, der Container läuft aber noch."
+pub const SINGLE_STOP_UNKNOWN: str = "Ob der Container beendet ist, liess sich nicht feststellen."
+pub const STOP_ABANDONED: str = "Das Stoppen wurde nicht bestätigt, und es wird nicht mehr darauf gewartet."
+pub const CONTEXT_REFUSED: str = "LLM_CONTEXT ist keine positive ganze Zahl. Bitte berichtigen oder entfernen und das Dashboard neu starten. Es wurde nichts bereitgestellt."
+pub const OLD_KEY_ANSWER: str = "Die Anfrage ging noch mit dem alten Schlüssel hinaus. Bitte nochmals senden."
+pub const DEPLOY_CANCELLED: str = "Das Bereitstellen wurde abgebrochen."
+pub const NOTICE_NO_BROWSER: str = "Der Browser konnte nicht geöffnet werden. Die Seite ist https://modal.com/settings/usage."
+pub const CHAT_SWITCHED: str = "Die Anfrage wurde abgebrochen, weil das aktive Modell gewechselt hat."
+pub const NOTICE_NO_URL: str = "Die Adresse des Servers konnte nicht bei Modal gelesen werden. Bitte nochmals versuchen."
+pub const CHAT_ABORTED: str = "Die Anfrage wurde abgebrochen, weil der Server gestoppt wird."
+pub const CHAT_CANCELLED: str = "Du hast die Anfrage abgebrochen."
+pub const CHAT_FAILED_IN_STREAM: str = "Der Server hat mitten in der Antwort einen Fehler gemeldet."
+pub const CHAT_INCOMPLETE: str = "Die Antwort ist unvollständig: Die Verbindung endete vor dem Schluss."
+/// The minutes are CHAT_MAX_S.
+pub const CHAT_CUT_OFF: str = "Die Antwort wurde abgeschnitten: Das Zeitlimit von 15 Minuten ist erreicht."
+pub const CHAT_UNREADABLE: str = "Die Antwort des Servers ist nicht lesbar."
+/// Between two tries of a message while the server loads the model (HTTP 503).
+pub const CHAT_RETRY_S: u64 = 5
+
+/// How one finished command ended.
+pub enum JobResult {
+    /// `stderr` may only be shown for `modal`: that of curl could quote the request.
+    Exited { code: u8, stdout: str, stderr: str = "" }
+    TimedOut
+    NotFound
+    Broken
+}
+
+/// What a curl run says about the HTTP exchange.
+pub enum Http {
+    Answer { status: u64, body: str }
+    TimedOut
+    Unreachable
+    NoCurl
+    CurlError { code: u8 }
+}
+
+pub enum HealthVerdict {
+    Ready
+    Retry { detail: str }
+    GiveUp { notice: str }
+}
+
+/// One listed container of the app; `start_s` is `.None` while it has no start time yet.
+pub struct Container {
+    pub id: str
+    pub start_s: Option<i64>
+}
+
+/// A container seen in this app session. It stays here after it ended, for the cost.
+pub struct Seen {
+    pub id: str
+    pub begin_s: i64
+    pub last_seen_s: i64
+    pub started: bool
+    pub present: bool
+    pub ready: bool
+    /// Whether `ready` is known of this very container: from its log, or as the only one that can
+    /// have answered. With several, an answer says nothing about which.
+    pub proven: bool = false
+    /// The GPU of the deployment when it was first seen, and what that costs. Editing the entry
+    /// later does not change either.
+    pub gpu: str = ""
+    pub usd_per_hour: Option<f64> = .None
+    /// Whether `gpu` is what it was started on, and whether the price is the user's own.
+    pub gpu_sure: bool = false
+    pub rate_set: bool = false
+    /// How often its log was asked although a server had answered already.
+    pub extra_reads: u64 = 0
+    /// When it showed up, if that was shortly after the accepted stop of another one.
+    pub new_since_s: Option<i64> = .None
+}
+
+/// A container whose stop command was accepted, and when it gets another if it is still there.
+pub struct Told {
+    pub id: str
+    pub again_ns: u64
+}
+
+/// How far the stop of one container has come, which the user asked for by itself.
+pub enum SinglePhase {
+    Queued
+    Sent
+    /// Accepted at `at_ns`; after SINGLE_STOP_PATIENCE_S the user may send another.
+    Told { at_ns: u64 }
+    Failed { why: str }
+}
+
+/// Stopping one container, the app and the others staying as they are. Nothing of this is part of a
+/// Stop of the app: it is never repeated by itself and never leads to `modal app stop`.
+pub struct Single {
+    pub id: str
+    pub phase: SinglePhase
+    /// A list begun after the acceptance still showed the container.
+    pub still_listed: bool = false
+}
+
+/// Ending the whole app with `modal app stop`, once containers come back after being stopped.
+/// Container stops lose against requests that wait at Modal: each new container answers them.
+@derive(Copy, Eq)
+pub enum AppStop {
+    Idle
+    /// To be sent from `at_ns` on; later than at once after a failed try.
+    Due { at_ns: u64 }
+    Running
+    /// Modal accepted it at `at_ns`; the Stop lasts until no container is listed.
+    Done { at_ns: u64 }
+    /// Accepted, but containers stayed: they are stopped one by one again.
+    Undone
+}
+
+/// What the backend remembers of one app between steps. `_ns` is monotonic time, `_s` wall-clock
+/// time. The fields for billing and `key_count` are about the window and stay with the active app.
+pub struct Track {
+    pub app: str = DEFAULT_APP
+    /// The ids under which Modal has shown the app as deployed. A `modal run` of the same name has
+    /// another one, and its containers are not servers.
+    pub app_ids: Vec<str> = []
+    /// The server's address; empty if not known. `url_read`: read since the last deploy.
+    pub url: str = ""
+    pub url_read: bool = false
+    pub next_url_ns: u64 = 0
+    /// The entry has changed in this session since the app was deployed.
+    pub redeploy: bool = false
+    /// The GPU of the deployed app, as far as known; empty if not.
+    pub gpu: str = ""
+    /// When the last request went out that may bring up a container, until a list shows one.
+    pub woken_ns: Option<u64> = .None
+    /// Containers under the app's name that may be servers or a download, see `settle_list`.
+    pub unsure: Vec<str> = []
+    /// Those of them that a running Stop is to end, should they turn out to be servers.
+    pub stop_unsure: Vec<str> = []
+    pub seen: Vec<Seen> = []
+    /// The server answered, but no list since then has shown its container.
+    pub served_ns: Option<u64> = .None
+    pub list_began_ns: u64 = 0
+    pub next_list_ns: u64 = 0
+    pub start_began_ns: u64 = 0
+    pub next_health_ns: u64 = 0
+    pub next_logs_ns: u64 = 0
+    pub logs_read_ns: u64 = 0
+    pub logs_id: str = ""
+    pub chat_began_ns: u64 = 0
+    /// When the message was sent; the tries after HTTP 503 count from here.
+    pub chat_first_ns: u64 = 0
+    pub unanswered: bool = false  // a request went out and was cancelled, or nothing came of it yet
+    /// When the message is tried again, while the server loads the model.
+    pub retry_ns: Option<u64> = .None
+    pub loading: bool = false
+    /// What has arrived of the answer, and whether it has its line in the chat.
+    pub reply: Reply = Reply {}
+    pub reply_shown: bool = false
+    /// The context size to name when the server refuses a request.
+    pub context: u64 = DEFAULT_CONTEXT
+    /// The last user line waits for an app list before it is sent.
+    pub chat_waits: bool = false
+    /// How often the key has changed, here or at Modal, and the count when each request went out.
+    /// An answer to an older request says nothing about the key of now.
+    pub key_count: u64 = 0
+    pub chat_key: u64 = 0
+    pub health_key: u64 = 0
+    /// Whether the app is deployed, as far as known.
+    pub deployed: Option<bool> = .None
+    pub apps_began_ns: u64 = 0
+    pub next_apps_ns: u64 = 0
+    /// When the last finished app list began, whether it worked or not.
+    pub apps_checked_ns: Option<u64> = .None
+    /// The waiting start or message needs an app list at least this recent.
+    pub apps_needed_ns: u64 = 0
+    pub stop_queue: Vec<str> = []
+    /// Their stop command is running.
+    pub stop_sent: Vec<str> = []
+    /// Containers the user stops one by one.
+    pub singles: Vec<Single> = []
+    /// When such a stop was last accepted.
+    pub single_s: Option<i64> = .None
+    pub stop_told: Vec<Told> = []
+    /// Their stop command failed; tried again if they are still listed.
+    pub stop_failed: Vec<str> = []
+    pub stop_began_ns: u64 = 0
+    /// Since when stop commands have only failed, and what the last one said.
+    pub stop_failing_ns: Option<u64> = .None
+    pub stop_failure: str = ""
+    /// Set by Stop: until then every listed container is to be stopped.
+    pub guard_until_ns: Option<u64> = .None
+    /// When a container first and last accepted a stop command in this Stop or its guard time.
+    pub accepted_ns: Option<u64> = .None
+    pub accepted_last_ns: u64 = 0
+    /// Like `Session.stopping`, for a window that closes.
+    pub stopping: bool = false
+    /// A start or message was waiting when Stop was pressed.
+    pub pending_at_stop: bool = false
+    /// A new container showed up after one had accepted its stop command.
+    pub came_back: bool = false
+    /// The app stop is for container stops that only fail.
+    pub for_failures: bool = false
+    /// The deployed app's id from the last app list that had one; empty after a deploy here.
+    pub deployed_app_id: str = ""
+    /// Ids ended by `modal app stop`: a list that still shows one as deployed is behind.
+    pub stopped_ids: Vec<str> = []
+    /// What the last `modal app stop` was given.
+    pub app_stop_sent: str = ""
+    /// Containers that were ever unsure: they never lead to `modal app stop`.
+    pub doubted: Vec<str> = []
+    pub app_stop: AppStop = .Idle
+    /// Why the last `modal app stop` failed; empty if it did not.
+    pub app_stop_failure: str = ""
+    pub deploy_began_ns: u64 = 0
+    /// A container list has succeeded at least once.
+    pub listed: bool = false
+    /// Whether the last one did.
+    pub list_works: bool = false
+    /// Billing commands of the current round; the first one is running or next.
+    pub billing_queue: Vec<BillingQuery> = []
+    pub billing_problem: str = ""
+    pub next_billing_ns: u64 = 0
+    pub summary_ns: Option<u64> = .None
+}
+
+pub fn after(now_ns: u64, seconds: u64) -> u64 { now_ns + seconds * SECOND_NS }
+
+// ---- Parsing ----
+
+/// The containers of the apps with these ids in the output of `modal container list --json`.
+pub fn parse_containers(json: str, app_ids: Vec<str>) -> Vec<Container> fails { std.json.Bad } {
+    let found: Vec<Container> = []
+    let list = std.json.Cursor.new(json)
+    while list.next_elem()? is .Some(row) {
+        if app_ids.contains(row.opt_str("app_id")? ?? "") {
+            let id = row.field("container_id")?.as_str()?
+            let start_s = parse_start_time(row.opt_str("start_time")? ?? "")
+            if is_container_id(id) { found.push(Container { id, start_s }) }
+        }
+    }
+    found
+}
+
+/// Ids are passed on as arguments, so one that could be read as an option is dropped.
+priv fn is_container_id(id: str) -> bool {
+    if id.is_empty() || id.starts_with("-") { return false }
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
+        if !ok { return false }
+    }
+    true
+}
+
+/// One line of `modal app list --json`.
+pub struct AppRow {
+    pub id: str
+    pub name: str
+    pub deployed: bool
+}
+
+/// Stopped apps and those of a `modal run` stay in the list, with other states.
+pub fn parse_apps(json: str) -> Vec<AppRow> fails { std.json.Bad } {
+    let apps: Vec<AppRow> = []
+    let list = std.json.Cursor.new(json)
+    while list.next_elem()? is .Some(row) {
+        apps.push(AppRow {
+            id: row.opt_str("app_id")? ?? "",
+            name: row.opt_str("description")? ?? "",
+            deployed: row.field("state")?.as_str()? == "deployed",
+        })
+    }
+    apps
+}
+
+/// The containers that a list names under the app's name, but under an app id that nothing has
+/// explained to `t` yet. They may be servers or a download; only a newer app list or
+/// `modal server info` can tell. A row without a usable id counts with an empty one.
+pub fn unknown_containers(json: str, t: Track, apps: Vec<AppRow>) -> Vec<str> {
+    let ids: Vec<str> = []
+    try {
+        let list = std.json.Cursor.new(json)
+        while list.next_elem()? is .Some(row) {
+            let id = row.opt_str("app_id")? ?? ""
+            if (row.opt_str("app_name")? ?? "") == t.app && !t.app_ids.contains(id) {
+                let listed = false
+                for a in apps {
+                    if !id.is_empty() && a.id == id && !a.deployed { listed = true }
+                }
+                if !listed {
+                    let container = row.opt_str("container_id")? ?? ""
+                    ids.push(if is_container_id(container) { container } else { "" })
+                }
+            }
+        }
+    } catch { std.json.Bad { .. } => return [] }
+    ids
+}
+
+pub fn has_unknown_app(json: str, t: Track, apps: Vec<AppRow>) -> bool { !unknown_containers(json, t, apps).is_empty() }
+
+/// `app_id` of `modal server info --json`, which finds an app only by its deployed name.
+pub fn parse_server_app(json: str) -> str fails { std.json.Bad } {
+    std.json.Cursor.new(json).opt_str("app_id")? ?? ""
+}
+
+/// `server_url` of `modal server info --json`; empty unless it is an address of Modal, because the
+/// key is sent there.
+pub fn parse_server_url(json: str) -> str fails { std.json.Bad } {
+    let url = std.json.Cursor.new(json).opt_str("server_url")? ?? ""
+    while url.ends_with("/") { url = url[..url.len() - 1].clone() }
+    if !url.starts_with("https://") { return "" }
+    let host = url[8..].clone()
+    for i in 0..host.len() {
+        let c = host.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '.') { return "" }
+    }
+    if host.ends_with(".modal.direct") || host.ends_with(".modal.run") { url } else { "" }
+}
+
+/// Unix seconds of a time like `2026-12-28 17:00:00+01:00`.
+pub fn parse_start_time(text: str) -> Option<i64> {
+    let at = std.time.parse_rfc3339(text.trim().replace(" ", "T")) catch { std.Malformed { .. } => return .None }
+    .Some(at.ns / 1_000_000_000)
+}
+
+/// A non-negative amount from the environment.
+pub fn parse_amount(text: str) -> Option<f64> {
+    let x = std.num.parse_f64(text.trim()) catch { std.Malformed { .. } => return .None }
+    // The upper bound also refuses infinity, and the comparison refuses NaN.
+    if x >= 0.0 && x <= 1_000_000.0 { .Some(x) } else { .None }
+}
+
+/// LLM_CONTEXT, or the model's own size if it is empty; `.None` if it is no positive whole number
+/// that llama-server can take.
+pub fn configured_context(text: str, own: u64) -> Option<u64> {
+    if text.trim().is_empty() { return .Some(own) }
+    let tokens = std.num.parse_u64(text.trim()) ?? 0
+    if tokens > 0 && tokens <= 2_147_483_647 { .Some(tokens) } else { .None }
+}
+
+pub fn context_size(text: str, own: u64) -> u64 { configured_context(text, own) ?? own }
+
+pub fn cost_of(run_seconds: u64, usd_per_hour: f64) -> f64 {
+    run_seconds.to_f64() * usd_per_hour / 3600.0
+}
+
+// ---- curl ----
+
+pub fn curl_quote(s: str) -> str {
+    s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+}
+
+/// The stdin of `curl --disable --config -`. An empty body makes a GET request.
+/// The answer's body is followed by a line with the HTTP status.
+pub fn curl_config(url: str, key: str, body: str, max_time_s: u64) -> str {
+    let c = "silent\nconnect-timeout = 20\nmax-time = $max_time_s\nwrite-out = \"\\n%{http_code}\"\n"
+    c.push("url = \"${curl_quote(url)}\"\n")
+    c.push("header = \"Authorization: Bearer ${curl_quote(key)}\"\n")
+    if !body.is_empty() {
+        // Each piece of a streamed answer is handed on at once.
+        c.push("no-buffer\n")
+        c.push("header = \"Content-Type: application/json\"\n")
+        c.push("data-binary = \"${curl_quote(body)}\"\n")
+    }
+    c
+}
+
+pub fn classify_http(r: JobResult) -> Http {
+    match r {
+        .TimedOut => .TimedOut
+        .NotFound => .NoCurl
+        .Broken => .Unreachable
+        .Exited { code, stdout } => match code {
+            0 => split_status(stdout)
+            28 => .TimedOut
+            // Name, connection, TLS handshake, empty or broken transfer.
+            5 | 6 | 7 | 16 | 18 | 35 | 52 | 55 | 56 | 92 => .Unreachable
+            _ => .CurlError { code }
+        }
+    }
+}
+
+priv fn split_status(stdout: str) -> Http {
+    let cut: u64 = 0
+    for i in 0..stdout.len() {
+        if stdout.byte(i) == '\n' { cut = i + 1 }
+    }
+    let status = std.num.parse_u64(stdout[cut..].trim()) ?? 0
+    if cut == 0 || status == 0 { return .Unreachable }
+    .Answer { status, body: stdout[..cut - 1].clone() }
+}
+
+pub fn health_verdict(h: Http) -> HealthVerdict {
+    match h {
+        .Answer { status, .. } => match status {
+            200 => .Ready
+            401 => .GiveUp { notice: NOTICE_BAD_KEY }
+            404 => .GiveUp { notice: NOTICE_NO_SERVER }
+            503 => .Retry { detail: "Letzte Antwort: noch nicht bereit (HTTP 503)." }
+            _ => {
+                if status >= 500 || status == 408 || status == 429 { return .Retry { detail: "Letzte Antwort: HTTP $status." } }
+                .GiveUp { notice: "Der Server antwortet mit HTTP $status. Der Startversuch wurde beendet." }
+            }
+        }
+        .TimedOut => .Retry { detail: "Letzter Versuch: keine Antwort innert Frist." }
+        .Unreachable => .Retry { detail: "Letzter Versuch: keine Verbindung." }
+        .NoCurl => .GiveUp { notice: NOTICE_NO_CURL }
+        .CurlError { code } => .GiveUp { notice: "Die Anfrage an den Server ist fehlgeschlagen (curl-Fehler $code)." }
+    }
+}
+
+// ---- Chat ----
+
+@derive(std.Json)
+pub struct ChatMessage {
+    pub role: str
+    pub content: str
+}
+
+@derive(Copy, std.Json)
+pub struct StreamOptions {
+    pub include_usage: bool
+}
+
+@derive(std.Json)
+pub struct ChatRequest {
+    pub model: str
+    pub messages: Vec<ChatMessage>
+    pub stream: bool
+    pub stream_options: StreamOptions
+}
+
+/// The conversation as a request. A user line without an answer is left out, except the last line.
+/// Reasoning is never sent, nor is an answer that has nothing else.
+pub fn chat_body(chat: [Line], model: str) -> str {
+    let messages: Vec<ChatMessage> = []
+    for i in 0..chat.len() {
+        let line = chat[i]
+        let answered = i + 1 == chat.len() || chat[i + 1].role is .Assistant && !chat[i + 1].text.is_empty()
+        match line.role {
+            .User if !answered => {}
+            .User => messages.push(ChatMessage { role: "user", content: line.text.clone() })
+            .Assistant if line.text.is_empty() => {}
+            .Assistant => messages.push(ChatMessage { role: "assistant", content: line.text.clone() })
+            .Failure | .Notice => {}
+        }
+    }
+    std.json.encode(ChatRequest { model: model.clone(), messages, stream: true, stream_options: StreamOptions { include_usage: true } })
+}
+
+/// `choices[0].message.content` of an answer that is not streamed; `""` when it is null or missing.
+pub fn parse_reply(body: str) -> str fails { std.json.Bad } {
+    let message = std.json.Cursor.new(body).field("choices")?.index(0)?.field("message")?
+    message.opt_str("content")? ?? ""
+}
+
+/// Why a finished chat request failed; empty if it did not. Never quotes the answer of a failed
+/// request.
+pub fn chat_problem(h: Http, reply: Reply, context: u64) -> str {
+    match h {
+        .Answer { status, .. } => match status {
+            200 => {
+                if reply.errored { return CHAT_FAILED_IN_STREAM }
+                if !reply.events { return CHAT_UNREADABLE }
+                if !reply.complete { return CHAT_INCOMPLETE }
+                if reply.unreadable { return CHAT_UNREADABLE }
+                if reply.content.trim().is_empty() { return "Das Modell hat eine leere Antwort geliefert." }
+                ""
+            }
+            400 => "Der Server lehnt die Anfrage ab (HTTP 400). Vermutlich ist das Gespräch zu lang (Kontext: $context Tokens). Bitte einen neuen Chat beginnen."
+            401 => NOTICE_BAD_KEY
+            404 => NOTICE_NO_SERVER
+            503 => "Der Server ist noch nicht bereit (HTTP 503). Er startet vermutlich gerade. Bitte in einigen Minuten nochmals senden."
+            _ => "Der Server antwortet mit einem Fehler (HTTP $status)."
+        }
+        .TimedOut => if reply.events { CHAT_CUT_OFF } else { "Der Server hat nicht rechtzeitig geantwortet." }
+        .Unreachable => "Der Server ist nicht erreichbar oder die Verbindung wurde unterbrochen."
+        .NoCurl => NOTICE_NO_CURL
+        .CurlError { code } => "Die Anfrage an den Server ist fehlgeschlagen (curl-Fehler $code)."
+    }
+}
+
+/// Takes a message on. It goes out with `begin_chat` once the app list is recent enough.
+pub fn queue_chat(mut s: Session, mut t: Track, text: str, now_ns: u64) {
+    release_guard(mut s, mut t)
+    s.chat.push(Line { role: .User, text: text.clone() })
+    s.sending = true
+    s.wake_error = ""
+    t.chat_waits = true
+    t.chat_first_ns = now_ns
+    t.retry_ns = .None
+    t.loading = false
+    need_apps(mut t, now_ns)
+}
+
+/// A request goes out: the first try of a message, or another after HTTP 503.
+pub fn begin_chat(mut s: Session, mut t: Track, now_ns: u64) {
+    // A retry is no new wish of the user: it must not take away what has happened since.
+    if t.retry_ns.is_none() {
+        release_guard(mut s, mut t)
+        s.metrics.requests += 1
+        if !t.chat_waits { t.chat_first_ns = now_ns }
+        t.loading = false
+    }
+    t.retry_ns = .None
+    t.chat_waits = false
+    t.unanswered = true
+    s.sending = true
+    t.reply = Reply {}
+    t.reply_shown = false
+    t.chat_began_ns = now_ns
+    t.chat_key = t.key_count
+}
+
+/// Takes in what has arrived of the answer, and shows it.
+pub fn on_chat_data(mut s: Session, mut t: Track, bytes: [u8], now_ns: u64) {
+    feed_reply(mut t.reply, bytes)
+    let text = t.reply.content.trim().clone()
+    let reasoning = t.reply.reasoning.trim().clone()
+    if text.is_empty() && reasoning.is_empty() { return }
+    if !t.reply_shown {
+        s.chat.push(Line { role: .Assistant, text, reasoning })
+        t.reply_shown = true
+        t.loading = false
+        // The server answers: it is up, and it takes the key.
+        if t.chat_key == t.key_count { s.key.server = .Matches }
+        s.starting = false
+        note_served(mut t, now_ns)
+        return
+    }
+    if (try s.chat.pop()).ok() is .Some(_) { s.chat.push(Line { role: .Assistant, text, reasoning }) }
+}
+
+pub fn on_chat(mut s: Session, mut t: Track, r: JobResult, now_ns: u64) {
+    if r is .Exited { stdout, .. } { on_chat_data(mut s, mut t, std.bytes.of_str(stdout), now_ns) }
+    // The status is the last line of the output, after the stream.
+    let status_line = "\n${reply_status(t.reply)}"
+    let http = if r is .Exited { code, .. } { classify_http(.Exited { code, stdout: status_line }) } else { classify_http(r) }
+    let old_key = t.chat_key != t.key_count
+    if http is .Answer { status: 404, .. } {
+        t.next_apps_ns = now_ns
+        t.woken_ns = .None
+    }
+    s.metrics.last_reply_seconds = (now_ns - std.num.min(now_ns, t.chat_began_ns)).to_f64() / 1_000_000_000.0
+    if http is .Answer { status, .. } {
+        if status == 401 && !old_key { s.key.server = .Differs }
+        if status == 200 {
+            t.unanswered = false
+            if !old_key { s.key.server = .Matches }
+            s.starting = false
+            note_served(mut t, now_ns)
+            if t.reply.complete {
+                let stats = t.reply.stats
+                s.metrics.prompt_tokens += stats.prompt_tokens
+                s.metrics.completion_tokens += stats.completion_tokens
+                s.metrics.last_prompt_tokens = stats.prompt_tokens
+                s.metrics.last_completion_tokens = stats.completion_tokens
+                s.metrics.last_tokens_per_second = stats.tokens_per_second
+            }
+        } else if status == 503 {
+            t.served_ns = .None
+            for c in mut t.seen { c.ready = false }
+            // The model is still loading: try again, for as long as a start may take.
+            let again = after(now_ns, CHAT_RETRY_S)
+            if !t.reply_shown && again <= after(t.chat_first_ns, START_LIMIT_S) {
+                t.retry_ns = .Some(again)
+                t.loading = true
+                return
+            }
+        }
+    }
+    let problem = chat_problem(http, t.reply, t.context)
+    if old_key && problem == NOTICE_BAD_KEY { problem = OLD_KEY_ANSWER }
+    if problem.is_empty() {
+        s.sending = false
+        s.wake_error = ""
+    } else {
+        fail_chat(mut s, mut t, problem)
+    }
+}
+
+/// Ends the message with a failure line; what has arrived of the answer stays.
+pub fn fail_chat(mut s: Session, mut t: Track, problem: str) {
+    s.sending = false
+    t.retry_ns = .None
+    t.loading = false
+    s.metrics.failures += 1
+    s.wake_error = problem.clone()
+    s.chat.push(Line { role: .Failure, text: problem.clone() })
+}
+
+/// The user gives up on the message. One that has not gone out yet goes back to the input.
+pub fn cancel_chat(mut s: Session, mut t: Track) {
+    if !s.sending { return }
+    s.sending = false
+    t.retry_ns = .None
+    t.loading = false
+    if t.chat_waits {
+        t.chat_waits = false
+        if (try s.chat.pop()).ok() is .Some(line) { s.returned_draft = line.text.clone() }
+    } else {
+        s.chat.push(Line { role: .Notice, text: CHAT_CANCELLED })
+    }
+}
+
+// ---- Start and stop ----
+
+/// The user wants the server again, so nothing may be stopped on behalf of an earlier Stop.
+priv fn release_guard(mut s: Session, mut t: Track) {
+    if s.notice == NOTICE_STOPPED_GUARDING { s.notice = NOTICE_STOPPED }
+    if s.notice == NOTICE_DEPLOYED || s.notice == NOTICE_DEPLOYED_RUNNING { s.notice = "" }
+    s.stop_error = ""
+    // A failed deploy has been seen, and must not hide what comes of this.
+    if !s.deploying { s.deploy_error = "" }
+    t.guard_until_ns = .None
+    t.stop_queue = []
+    t.accepted_ns = .None
+    t.app_stop = .Idle
+    t.app_stop_failure = ""
+    t.for_failures = false
+    t.came_back = false
+    t.pending_at_stop = false
+}
+
+pub fn begin_start(mut s: Session, mut t: Track, now_ns: u64) {
+    release_guard(mut s, mut t)
+    s.starting = true
+    s.notice = ""
+    s.wake_error = ""
+    s.start_detail = ""
+    t.start_began_ns = now_ns
+    t.next_health_ns = now_ns
+    need_apps(mut t, now_ns)
+}
+
+pub fn on_health(mut s: Session, mut t: Track, r: JobResult, now_ns: u64) {
+    if classify_http(r) is .Answer { status: 404, .. } {
+        t.next_apps_ns = now_ns
+        t.woken_ns = .None
+    }
+    // Only a refusal says something about the key: llama-server answers /health without one.
+    if classify_http(r) is .Answer { status: 401, .. } {
+        if t.health_key != t.key_count {
+            t.next_health_ns = now_ns
+            return
+        }
+        s.key.server = .Differs
+    }
+    match health_verdict(classify_http(r)) {
+        .Ready => {
+            s.starting = false
+            s.wake_error = ""
+            note_served(mut t, now_ns)
+        }
+        .Retry { detail } => {
+            s.start_detail = detail.clone()
+            t.next_health_ns = after(now_ns, HEALTH_EVERY_S)
+        }
+        .GiveUp { notice } => {
+            s.starting = false
+            s.wake_error = notice.clone()
+        }
+    }
+}
+
+// ---- Deployment ----
+
+pub fn not_deployed_text(app: str) -> str {
+    "Die App $app ist bei Modal nicht bereitgestellt. «Bereitstellen» führt im Datenordner «modal deploy serve.py» aus."
+}
+
+/// The id under which the app is deployed, if it is.
+pub fn deployed_id(apps: Vec<AppRow>, app: str) -> Option<str> {
+    for row in apps {
+        if row.name == app && row.deployed { return .Some(row.id.clone()) }
+    }
+    .None
+}
+
+/// A new start or message must not go to an app that is gone: ask again unless just asked.
+priv fn need_apps(mut t: Track, now_ns: u64) {
+    t.apps_needed_ns = now_ns - std.num.min(now_ns, APPS_FRESH_S * SECOND_NS)
+    if !is_app_checked(t) { t.next_apps_ns = now_ns }
+}
+
+/// Whether the waiting start or message may go out.
+pub fn is_app_checked(t: Track) -> bool {
+    t.apps_checked_ns is .Some(at) && at >= t.apps_needed_ns
+}
+
+pub fn on_apps(mut s: Session, mut t: Track, r: JobResult) {
+    t.apps_checked_ns = .Some(t.apps_began_ns)
+    let was_missing = t.deployed is .Some(false)
+    let now: Option<bool> = .None
+    let redeployed = false
+    if r is .Exited { code, stdout } && code == 0 {
+        now = try {
+            let id = deployed_id(parse_apps(stdout)?, t.app)
+            let live = id.is_some()
+            if id is .Some(known) && !known.is_empty() {
+                if t.stopped_ids.contains(known) {
+                    live = false
+                } else {
+                    note_deployed_id(mut s, mut t, known)
+                    redeployed = !t.stopped_ids.is_empty()
+                    t.stopped_ids = []
+                }
+            }
+            Option<bool>.Some(live)
+        } catch { std.json.Bad { .. } => .None }
+    }
+    if redeployed && s.stopping && t.app_stop is .Done { .. } | .Undone { end_for_redeploy(mut s, mut t) }
+    if now is .Some(deployed) {
+        t.deployed = .Some(deployed)
+        if !deployed {
+            refuse_waiting(mut s, mut t)
+            if t.retry_ns.is_some() { fail_chat(mut s, mut t, not_deployed_text(t.app)) }
+        }
+        // An older error was about the missing app. That of a failed redeploy stays: the app is
+        // still the old one.
+        if deployed && was_missing {
+            if s.notice == NOTICE_APP_STOPPED || s.notice == NOTICE_APP_STOPPED_FAILING { s.notice = "" }
+            s.wake_error = ""
+            if !s.deploying { s.deploy_error = "" }
+        }
+    } else if was_missing {
+        // Without a readable list nobody may claim that the app is missing.
+        t.deployed = .None
+    }
+}
+
+/// Ends a start, and hands an unsent message back to the window.
+pub fn refuse_waiting(mut s: Session, mut t: Track) {
+    s.starting = false
+    if t.chat_waits {
+        t.chat_waits = false
+        s.sending = false
+        if (try s.chat.pop()).ok() is .Some(line) { s.returned_draft = line.text.clone() }
+    }
+}
+
+pub fn begin_stop(mut s: Session, mut t: Track, now_ns: u64) {
+    // A request that was cancelled or not answered may still bring up a container, like one under way.
+    t.pending_at_stop = s.starting || s.sending || (t.unanswered && t.woken_ns.is_some())
+    t.unanswered = false
+    t.came_back = false
+    t.for_failures = false
+    if s.sending {
+        s.chat.push(Line { role: .Failure, text: CHAT_ABORTED })
+        if !t.chat_waits { s.metrics.failures += 1 }
+    }
+    s.sending = false
+    s.starting = false
+    s.wake_error = ""
+    t.chat_waits = false
+    t.retry_ns = .None
+    t.loading = false
+    t.served_ns = .None
+    t.next_list_ns = now_ns
+    t.woken_ns = .None
+    // A request sent before may still bring up a container, even one that was refused at once.
+    t.guard_until_ns = .Some(after(now_ns, STOP_GUARD_S))
+    t.accepted_ns = .None
+    enter_stopping(mut s, mut t, now_ns)
+    // No need to wait for a list to stop what is known.
+    for c in t.seen {
+        if c.present { t.stop_queue.push(c.id.clone()) }
+    }
+    t.stop_unsure = t.unsure.clone()
+}
+
+priv fn enter_stopping(mut s: Session, mut t: Track, now_ns: u64) {
+    s.stopping = true
+    t.stopping = true
+    s.notice = NOTICE_STOPPING
+    s.stop_error = ""
+    // The stop of the app covers every container.
+    t.singles = []
+    t.single_s = .None
+    for c in mut t.seen { c.new_since_s = .None }
+    forget_stops(mut t)
+    t.stop_began_ns = now_ns
+}
+
+priv fn forget_stops(mut t: Track) {
+    t.stop_queue = []
+    t.stop_sent = []
+    t.stop_told = []
+    t.stop_failed = []
+    t.stop_unsure = []
+    t.stop_failing_ns = .None
+    t.stop_failure = ""
+}
+
+/// Whether the stop commands have only failed for too long. A slow stop is not a failed one.
+pub fn is_stop_hopeless(t: Track, now_ns: u64) -> bool {
+    // With the whole app to be stopped, failing container stops do not end the Stop.
+    if !(t.app_stop is .Idle | .Undone) { return false }
+    t.stop_failing_ns is .Some(since) && now_ns >= after(since, STOP_FAILING_LIMIT_S)
+}
+
+/// The container stops only fail: the whole app is stopped instead, if containers are seen to run
+/// and none of them may be a download.
+pub fn on_stop_hopeless(mut s: Session, mut t: Track, now_ns: u64) {
+    let download = false
+    for c in t.seen {
+        if c.present && t.doubted.contains(c.id) { download = true }
+    }
+    if t.app_stop is .Idle | .Undone && t.list_works && has_containers(t) && !download {
+        t.app_stop = .Due { at_ns: now_ns }
+        t.for_failures = true
+        t.stop_failing_ns = .None
+        return
+    }
+    give_up_stop(mut s, mut t)
+}
+
+/// The stop did not work: say why once instead of trying again and again.
+pub fn give_up_stop(mut s: Session, mut t: Track) {
+    t.guard_until_ns = .None
+    s.stop_error = "Der Stopp-Befehl ist fehlgeschlagen: ${t.stop_failure}\n$STILL_COSTS\nVon Hand geht es mit «${app_stop_by_hand(t.app)}»."
+    end_stop(mut s, mut t, "")
+}
+
+/// The user does not wait any longer for a stop whose end does not show.
+pub fn abandon_stop(mut s: Session, mut t: Track, now_ns: u64) {
+    if !s.stopping || now_ns < after(t.stop_began_ns, STOP_PATIENCE_S) { return }
+    t.guard_until_ns = .None
+    if !t.list_works {
+        // Containers nobody can look up must not block a new start.
+        for c in mut t.seen {
+            c.present = false
+            c.ready = false
+        }
+        t.listed = false
+    }
+    end_stop(mut s, mut t, "")
+    s.stop_error = "$STOP_ABANDONED\n$STILL_COSTS\nVon Hand geht es mit «${app_stop_by_hand(t.app)}»."
+    t.next_list_ns = now_ns
+}
+
+/// Whether a Stop still applies to containers that are listed now.
+pub fn is_guarding(t: Track, now_ns: u64) -> bool {
+    t.guard_until_ns is .Some(until) && now_ns < until
+}
+
+/// Lets the guard time run out, and that in which a request may still bring up a container.
+pub fn expire_guard(mut s: Session, mut t: Track, now_ns: u64) {
+    if t.woken_ns is .Some(at) && now_ns >= after(at, START_LIMIT_S) { t.woken_ns = .None }
+    if t.guard_until_ns.is_some() && !is_guarding(t, now_ns) {
+        t.guard_until_ns = .None
+        if !s.stopping { t.accepted_ns = .None }
+        if s.notice == NOTICE_STOPPED_GUARDING { s.notice = NOTICE_STOPPED }
+    }
+}
+
+/// Whether the current Stop already took on this container.
+priv fn is_being_stopped(t: Track, id: str) -> bool {
+    t.stop_sent.contains(id) || t.stop_queue.contains(id) || t.stop_failed.contains(id) || told_at(t, id).is_some()
+}
+
+/// When a container that accepted a stop command is due for another.
+priv fn told_at(t: Track, id: str) -> Option<u64> {
+    for told in t.stop_told {
+        if told.id == id { return .Some(told.again_ns) }
+    }
+    .None
+}
+
+/// What a window that closes during a Stop has to leave to commands that outlive it.
+pub fn unfinished_stops(t: Track) -> Vec<str> {
+    let ids: Vec<str> = []
+    for c in t.seen {
+        if c.present && (t.guard_until_ns.is_some() || is_being_stopped(t, c.id)) { ids.push(c.id.clone()) }
+    }
+    ids
+}
+
+pub fn end_stop(mut s: Session, mut t: Track, notice: str) {
+    s.stopping = false
+    t.stopping = false
+    s.notice = notice.clone()
+    forget_stops(mut t)
+    t.app_stop = .Idle
+    t.app_stop_failure = ""
+    // Within the guard time a container that comes back still counts as such.
+    if t.guard_until_ns.is_none() { t.accepted_ns = .None }
+}
+
+pub fn on_stop(mut t: Track, id: str, r: JobResult, now_ns: u64) {
+    t.stop_sent.retain { sent => sent != id }
+    let gone = r is .Exited { stderr, .. } && stderr.contains("is already stopped")
+    if gone || r is .Exited { code: 0, .. } {
+        t.stop_told.push(Told { id: id.clone(), again_ns: after(now_ns, STOP_AGAIN_S) })
+        if t.accepted_ns.is_none() { t.accepted_ns = .Some(now_ns) }
+        t.accepted_last_ns = now_ns
+        t.stop_failing_ns = .None
+    } else {
+        // It may have ended by itself. If the next list still shows it, it is tried again.
+        t.stop_failed.push(id.clone())
+        t.stop_failure = failure_text(r, 3)
+        if t.stop_failing_ns.is_none() { t.stop_failing_ns = .Some(now_ns) }
+    }
+}
+
+// ---- Stopping one container ----
+
+/// Takes on the user's wish to stop just this container. Refused while the app is being stopped, and
+/// while this container's stop is under way.
+pub fn ask_single_stop(mut t: Track, id: str) {
+    if t.stopping { return }
+    let listed = false
+    for c in t.seen {
+        if c.present && c.id == id { listed = true }
+    }
+    if !listed { return }
+    for one in t.singles {
+        if one.id == id && !(one.phase is .Failed { .. }) { return }
+    }
+    t.singles.retain { one => one.id != id }
+    t.singles.push(Single { id: id.clone(), phase: .Queued })
+}
+
+/// The next container whose own stop command is to be run; it counts as sent from now on.
+pub fn next_single_stop(mut t: Track) -> Option<str> {
+    for one in mut t.singles {
+        if one.phase is .Queued {
+            one.phase = .Sent
+            return .Some(one.id.clone())
+        }
+    }
+    .None
+}
+
+/// Takes in the end of a container's own stop command. Ignored if the app's Stop has taken over, or
+/// the container is gone.
+pub fn on_single_stop(mut t: Track, id: str, r: JobResult, now_ns: u64, wall_s: i64) {
+    let gone = r is .Exited { stderr, .. } && stderr.contains("is already stopped")
+    let accepted = gone || r is .Exited { code: 0, .. }
+    for one in mut t.singles {
+        if one.id != id || !(one.phase is .Sent) { continue }
+        if accepted {
+            one.phase = .Told { at_ns: now_ns }
+            one.still_listed = false
+            t.single_s = .Some(wall_s)
+            // Its end should show soon.
+            t.next_list_ns = now_ns
+        } else {
+            one.phase = .Failed { why: "Der Stopp-Befehl ist fehlgeschlagen: ${failure_text(r, 3)}" }
+        }
+    }
+}
+
+/// An accepted command may have no effect: the user gets the button back. That the container still
+/// runs is only claimed if a later list has shown it and lists still work.
+pub fn expire_single_stops(mut t: Track, now_ns: u64) {
+    for one in mut t.singles {
+        if one.phase is .Told { at_ns } && now_ns >= after(at_ns, SINGLE_STOP_PATIENCE_S) {
+            let why = if one.still_listed && t.list_works { SINGLE_STOP_NO_EFFECT } else { SINGLE_STOP_UNKNOWN }
+            one.phase = .Failed { why }
+        }
+    }
+}
+
+/// The containers whose own stop command a closing window still has to run.
+pub fn unsent_single_stops(t: Track) -> Vec<str> {
+    let ids: Vec<str> = []
+    for one in t.singles {
+        if one.phase is .Queued | .Sent { ids.push(one.id.clone()) }
+    }
+    ids
+}
+
+// ---- Stopping the whole app ----
+
+/// Whether `modal app stop` is still to be sent or under way.
+pub fn is_app_stop_open(t: Track) -> bool { t.app_stop is .Due { .. } | .Running }
+
+/// The id under which Modal shows the app as deployed. Another one while the app stop is still to
+/// be sent is a new deployment, which the Stop must not hit.
+pub fn note_deployed_id(mut s: Session, mut t: Track, id: str) {
+    let replaced = t.app_stop is .Due { .. } && !t.deployed_app_id.is_empty() && t.deployed_app_id != id
+    if !t.app_ids.contains(id) { t.app_ids.push(id.clone()) }
+    t.deployed_app_id = id.clone()
+    if replaced { end_for_redeploy(mut s, mut t) }
+}
+
+priv fn end_for_redeploy(mut s: Session, mut t: Track) {
+    t.guard_until_ns = .None
+    end_stop(mut s, mut t, NOTICE_REDEPLOYED_ELSEWHERE)
+}
+
+/// What `modal app stop` is given: the deployed app's id, its name if no list has told one.
+pub fn app_stop_target(t: Track) -> str {
+    if is_container_id(t.deployed_app_id) { t.deployed_app_id.clone() } else { t.app.clone() }
+}
+
+/// Marks the app stop as sent and returns what it is given.
+pub fn begin_app_stop(mut t: Track) -> str {
+    t.app_stop = .Running
+    t.app_stop_sent = app_stop_target(t)
+    t.app_stop_sent.clone()
+}
+
+/// Whether a window that closes now has to leave `modal app stop` behind: it is due, a Stop is
+/// unfinished and containers are likely to come back, or a start was pending and the guard runs.
+pub fn leaves_app_stop(t: Track) -> bool {
+    if is_app_stop_open(t) { return true }
+    if t.stopping { return !(t.app_stop is .Done { .. }) && (t.pending_at_stop || t.came_back) }
+    // The pending request may still bring a container, after the Stop saw none.
+    t.guard_until_ns.is_some() && t.pending_at_stop
+}
+
+/// The command for the user, should this app fail at it.
+pub fn app_stop_by_hand(app: str) -> str { "modal app stop $app --yes" }
+
+pub fn on_app_stop(mut s: Session, mut t: Track, r: JobResult, now_ns: u64) {
+    if !(t.app_stop is .Running) { return }
+    let gone = r is .Exited { stderr, .. } && stderr.contains("is already stopped")
+    if !gone && !(r is .Exited { code: 0, .. }) {
+        t.app_stop = .Due { at_ns: after(now_ns, STOP_AGAIN_S) }
+        t.app_stop_failure = failure_text(r, 3)
+        s.stop_error = "Die ganze App liess sich nicht stoppen: ${t.app_stop_failure}\n$STILL_COSTS\nVon Hand geht es mit «${app_stop_by_hand(t.app)}». Es wird weiter versucht."
+        return
+    }
+    t.app_stop = .Done { at_ns: now_ns }
+    // By id only that one is gone; by name whatever had it.
+    t.stopped_ids = if t.app_stop_sent.is_empty() || t.app_stop_sent == t.app { t.app_ids.clone() } else { [t.app_stop_sent.clone()] }
+    t.app_stop_failure = ""
+    s.stop_error = ""
+    // Nothing of a stopped app can come back, and a new deployment must not be stopped.
+    t.guard_until_ns = .None
+    t.accepted_ns = .None
+    t.stop_queue = []
+    t.stop_told = []
+    t.stop_failed = []
+    t.stop_failing_ns = .None
+    t.stop_failure = ""
+    t.woken_ns = .None
+    t.served_ns = .None
+    t.url_read = false
+    // Known without a list; a newer one confirms it.
+    t.deployed = .Some(false)
+    t.next_apps_ns = now_ns
+}
+
+// ---- What `modal` says ----
+
+/// Why a `modal` command failed: its last lines if it said something.
+pub fn failure_text(r: JobResult, lines: u64) -> str {
+    match r {
+        .NotFound => "Das Programm modal wurde nicht gefunden."
+        .TimedOut => "modal hat nicht rechtzeitig geantwortet."
+        .Broken => "modal wurde unerwartet beendet."
+        .Exited { code, stdout, stderr } => {
+            let said = tail_text("$stdout\n$stderr", lines)
+            if said.is_empty() { "modal endete mit Code $code, ohne Meldung." } else { said }
+        }
+    }
+}
+
+/// The last `lines` readable lines, each cut to a sensible length.
+pub fn tail_text(text: str, lines: u64) -> str {
+    let all = plain_lines(text)
+    let kept: Vec<str> = []
+    let from = all.len() - std.num.min(all.len(), lines)
+    for i in from..all.len() { kept.push(all[i].clone()) }
+    std.text.join(kept, "\n")
+}
+
+/// Terminal output as plain lines: no control sequences, no frames, no empty lines.
+/// A line that was redrawn after a carriage return counts as several.
+pub fn plain_lines(text: str) -> Vec<str> {
+    let lines: Vec<str> = []
+    for raw in without_escapes(text).replace("\r", "\n").lines() {
+        let line = raw.replace("─", "").replace("━", "")
+        for edge in ["│", "╭", "╮", "╰", "╯", "┃", "┏", "┓", "┗", "┛", "└──", "├──"] { line = line.replace(edge, "") }
+        line = line.trim()
+        if !line.is_empty() { lines.push(shortened(line, 300)) }
+    }
+    lines
+}
+
+priv fn shortened(line: str, max_chars: u64) -> str {
+    let out = ""
+    let n: u64 = 0
+    for c in line.chars() {
+        if n == max_chars { return "$out…" }
+        out.push_char(c)
+        n += 1
+    }
+    out
+}
+
+/// Drops ANSI sequences (`ESC [ … letter`, `ESC ] … BEL`, `ESC x`) and other control characters.
+priv fn without_escapes(text: str) -> str {
+    let kept: Vec<u8> = []
+    let i: u64 = 0
+    let n = text.len()
+    while i < n {
+        let c = text.byte(i)
+        i += 1
+        if c == 27 {
+            if i >= n { break }
+            let kind = text.byte(i)
+            i += 1
+            if kind == '[' {
+                while i < n && (text.byte(i) < 64 || text.byte(i) > 126) { i += 1 }
+                i += 1
+            } else if kind == ']' {
+                while i < n && text.byte(i) != 7 && text.byte(i) != 27 { i += 1 }
+                if i < n && text.byte(i) == 27 { i += 1 }
+                i += 1
+            }
+        } else if c == '\t' {
+            kept.push(' ')
+        } else if c >= 32 && c != 127 || c == '\n' || c == '\r' {
+            kept.push(c)
+        }
+    }
+    std.text.from_utf8_lossy(kept)
+}
+
+// ---- Deploy ----
+
+/// Whether this is the serve.py that takes its model from models.json and MODEL_ID: a stray one
+/// must not be deployed.
+pub fn is_serve_file(text: str) -> bool {
+    text.contains("modal.App(") && text.contains("\"models.json\"") && text.contains("\"MODEL_ID\"")
+}
+
+/// Where to look for serve.py: the configured data folder, else `modal` in the home folder, which
+/// install.sh sets up. Never next to the program or the current folder: what the user adds in the
+/// app must not end up in the repo.
+pub fn project_candidates(configured: str, home: str) -> Vec<str> {
+    if !configured.trim().is_empty() { return [configured.trim()] }
+    if !home.starts_with("/") { return [] }
+    [std.path.join(home, "modal")]
+}
+
+pub fn no_project_text(looked_in: Vec<str>) -> str {
+    let places = if looked_in.is_empty() { "keinem Ordner (HOME ist nicht gesetzt)" } else { std.text.join(looked_in, ", ") }
+    "Die Datei serve.py, die models.json liest, wurde nicht gefunden. Gesucht in: $places. «./install.sh» im Repo richtet den Datenordner ein; ein anderer lässt sich mit der Umgebungsvariable DASHBOARD_PROJECT_DIR angeben."
+}
+
+pub fn begin_deploy(mut s: Session, mut t: Track, now_ns: u64) {
+    // A deploy says that the server is wanted again.
+    release_guard(mut s, mut t)
+    t.stopped_ids = []
+    t.deployed_app_id = ""
+    s.deploying = true
+    s.deploy_line = ""
+    s.deploy_error = ""
+    s.wake_error = ""
+    s.notice = ""
+    t.deploy_began_ns = now_ns
+}
+
+/// `text` is all that is known of the output of the finished command.
+pub fn on_deploy(mut s: Session, mut t: Track, r: JobResult, text: str, now_ns: u64) {
+    s.deploying = false
+    s.deploy_line = ""
+    t.next_apps_ns = now_ns
+    if r is .Exited { code: 0, .. } {
+        if !s.stopping { s.notice = if has_containers(t) { NOTICE_DEPLOYED_RUNNING } else { NOTICE_DEPLOYED } }
+        // The app list has the last word, but until then nobody may deploy again.
+        t.deployed = .None
+        t.url_read = false
+        t.next_url_ns = now_ns
+        t.redeploy = false
+        return
+    }
+    let said = tail_text(text, 8)
+    let why = if r is .Exited { .. } && !said.is_empty() { said } else { failure_text(r, 8) }
+    s.deploy_error = "Das Bereitstellen ist fehlgeschlagen:\n$why"
+}
+
+pub fn cancel_deploy(mut s: Session, mut t: Track, now_ns: u64) {
+    s.deploying = false
+    s.deploy_line = ""
+    s.deploy_error = DEPLOY_CANCELLED
+    // It may have been through already.
+    t.next_apps_ns = now_ns
+}
+
+/// Whether the last list showed a container of the app.
+pub fn has_containers(t: Track) -> bool {
+    for c in t.seen {
+        if c.present { return true }
+    }
+    false
+}
+
+// ---- Containers ----
+
+/// The list names containers of the app that nobody can attribute: what was known stays, and nothing
+/// is stopped, as one of them may be a download. A Stop goes on once they are explained.
+pub fn on_unsure(mut s: Session, mut t: Track, ids: Vec<str>, now_ns: u64) {
+    t.unsure = ids.clone()
+    for id in ids {
+        if !t.doubted.contains(id) { t.doubted.push(id.clone()) }
+    }
+    t.list_works = false
+    s.notice = NOTICE_UNSURE
+    if !s.stopping || !is_guarding(t, now_ns) { return }
+    for id in ids {
+        if !t.stop_unsure.contains(id) { t.stop_unsure.push(id.clone()) }
+    }
+}
+
+pub fn on_list(mut s: Session, mut t: Track, r: JobResult, now_ns: u64, wall_s: i64) {
+    let found: Vec<Container> = []
+    let known = false
+    if r is .Exited { code, stdout } && code == 0 {
+        try {
+            found = parse_containers(stdout, t.app_ids)?
+            known = true
+        } catch { std.json.Bad { .. } => known = false }
+    }
+    t.list_works = known
+    if !known {
+        // Nothing is known about the containers now, so the status stays as it was.
+        if r is .NotFound {
+            if s.stopping {
+                t.stop_failure = failure_text(r, 1)
+                give_up_stop(mut s, mut t)
+            }
+            s.notice = NOTICE_NO_MODAL
+        } else {
+            s.notice = NOTICE_LIST_FAILED
+        }
+        return
+    }
+    t.unsure = []
+    if s.notice == NOTICE_LIST_FAILED || s.notice == NOTICE_NO_MODAL || s.notice == NOTICE_UNSURE {
+        s.notice = if s.stopping { NOTICE_STOPPING } else { "" }
+    }
+    t.listed = true
+    // An error that has outlived its container, or its cause.
+    if found.is_empty() || t.stop_failing_ns.is_none() && s.stopping {
+        if t.app_stop_failure.is_empty() { s.stop_error = "" }
+    }
+    // A new container although one has accepted its stop command: it came back.
+    // A list begun before the command was accepted says nothing about that.
+    let is_new = false
+    if t.accepted_ns is .Some(at) && t.list_began_ns >= at {
+        for c in found {
+            if !is_seen(t, c.id) && !t.doubted.contains(c.id) { is_new = true }
+        }
+    }
+    // Soon after a command, or not the first time: a slow loop must end too.
+    let again = is_new && (t.came_back || t.list_began_ns <= after(t.accepted_last_ns, CAME_BACK_WITHIN_S))
+    note_containers(mut t, found, wall_s)
+    t.singles.retain { one => is_listed(found, one.id) }
+    for one in mut t.singles {
+        if one.phase is .Told { at_ns } && t.list_began_ns >= at_ns { one.still_listed = true }
+    }
+    if !found.is_empty() && t.woken_ns is .Some(at) && t.list_began_ns >= at { t.woken_ns = .None }
+    if found.is_empty() && s.notice == NOTICE_DEPLOYED_RUNNING { s.notice = NOTICE_DEPLOYED }
+    if !found.is_empty() && s.notice == NOTICE_DEPLOYED { s.notice = NOTICE_DEPLOYED_RUNNING }
+    // A container that came up after the Stop, from a request sent before it.
+    if !s.stopping && !found.is_empty() && is_guarding(t, now_ns) { enter_stopping(mut s, mut t, now_ns) }
+    if t.served_ns is .Some(at) && t.list_began_ns >= at {
+        t.served_ns = .None
+        mark_ready(mut t)
+    }
+    if s.stopping {
+        if is_new { t.came_back = true }
+        if again && t.app_stop is .Idle | .Undone {
+            t.app_stop = .Due { at_ns: now_ns }
+            t.for_failures = false
+        }
+        // The app is stopped, its containers are not gone: never wait without a command going out.
+        if t.app_stop is .Done { at_ns } && !found.is_empty() && t.list_began_ns >= after(at_ns, APP_STOP_SETTLE_S) {
+            t.app_stop = .Undone
+            t.guard_until_ns = .Some(after(now_ns, STOP_GUARD_S))
+        }
+        let guarding = is_guarding(t, now_ns)
+        // Containers left to stop; without the guard, new ones are someone else's.
+        let ours = false
+        for c in found {
+            let failed = t.stop_failed.contains(c.id)
+            if failed && t.app_stop_failure.is_empty() { s.stop_error = "Der Stopp-Befehl ist fehlgeschlagen und wird wiederholt: ${t.stop_failure}" }
+            let again = told_at(t, c.id) is .Some(at) && t.list_began_ns >= at
+            // The user wanted it stopped when it could not be attributed yet, however long ago.
+            let wanted = guarding || t.stop_unsure.contains(c.id)
+            if failed || again || (wanted && !is_being_stopped(t, c.id)) {
+                t.stop_failed.retain { id => id != c.id }
+                t.stop_told.retain { told => told.id != c.id }
+                t.stop_queue.push(c.id.clone())
+            }
+            if is_being_stopped(t, c.id) { ours = true }
+        }
+        // An empty list says nothing while containers may come back at any moment.
+        if found.is_empty() && !is_app_stop_open(t) {
+            let how = if t.app_stop is .Done { .. } {
+                if t.for_failures { NOTICE_APP_STOPPED_FAILING } else { NOTICE_APP_STOPPED }
+            } else if guarding {
+                NOTICE_STOPPED_GUARDING
+            } else {
+                NOTICE_STOPPED
+            }
+            end_stop(mut s, mut t, how)
+        } else if !found.is_empty() && !ours && t.app_stop is .Idle | .Undone {
+            end_stop(mut s, mut t, NOTICE_WOKEN_AGAIN)
+        }
+    } else if !found.is_empty() && (s.notice == NOTICE_STOPPED || s.notice == NOTICE_STOPPED_GUARDING) {
+        s.notice = ""
+    }
+}
+
+priv fn is_listed(found: [Container], id: str) -> bool {
+    for c in found {
+        if c.id == id { return true }
+    }
+    false
+}
+
+priv fn is_seen(t: Track, id: str) -> bool {
+    for c in t.seen {
+        if c.id == id { return true }
+    }
+    false
+}
+
+priv fn note_containers(mut t: Track, found: [Container], wall_s: i64) {
+    for old in mut t.seen { old.present = false }
+    for c in found {
+        let is_new = true
+        for old in mut t.seen {
+            if old.id == c.id {
+                is_new = false
+                old.present = true
+                old.last_seen_s = wall_s
+                old.started = c.start_s.is_some()
+                if c.start_s is .Some(at) { old.begin_s = at }
+            }
+        }
+        if is_new {
+            t.seen.push(Seen {
+                id: c.id.clone(),
+                begin_s: c.start_s ?? wall_s,
+                last_seen_s: wall_s,
+                started: c.start_s.is_some(),
+                present: true,
+                ready: false,
+                new_since_s: if t.single_s is .Some(at) && wall_s - at <= NEW_AFTER_STOP_S { .Some(wall_s) } else { .None },
+            })
+        }
+    }
+    for old in mut t.seen {
+        if !old.present { old.ready = false }
+    }
+}
+
+/// The server answered: that was a started container, or, without one, whichever is listed.
+priv fn mark_ready(mut t: Track) {
+    let any_started = false
+    for c in t.seen {
+        if c.present && c.started { any_started = true }
+    }
+    for c in mut t.seen {
+        if c.present && (c.started || !any_started) { c.ready = true }
+    }
+    let marked: u64 = 0
+    for c in t.seen {
+        if c.present && c.ready { marked += 1 }
+    }
+    if marked == 1 {
+        for c in mut t.seen {
+            if c.present && c.ready { c.proven = true }
+        }
+    }
+}
+
+/// The server answered with 200. Its container may not have been listed yet.
+pub fn note_served(mut t: Track, now_ns: u64) {
+    let any = false
+    for c in t.seen {
+        if c.present { any = true }
+    }
+    if any { mark_ready(mut t) } else { t.served_ns = .Some(now_ns) }
+}
+
+/// `r` is a search for "listening on" in the logs of `t.logs_id`.
+pub fn on_logs(mut t: Track, r: JobResult) {
+    if r is .Exited { code, stdout } && code == 0 {
+        // llama.cpp logs "listening on http://..." (older: "server is listening on ...") once the model is loaded.
+        // The address cannot be an echo of the search term; a wrapped line still matches.
+        if stdout.replace("\r", "").replace("\n", " ").contains("listening on http") {
+            for c in mut t.seen {
+                if c.present && c.id == t.logs_id {
+                    c.ready = true
+                    c.proven = true
+                }
+            }
+        }
+    }
+}
+
+/// The started container whose readiness only its log can tell, if any. With several, they take
+/// turns, so that one that never gets ready does not keep the others waiting.
+pub fn logs_candidate(s: Session, t: Track) -> Option<str> {
+    if s.starting || s.stopping { return .None }
+    let first: Option<str> = .None
+    let passed = false
+    for c in t.seen {
+        if c.present && c.started && !(c.ready && c.proven) {
+            if passed { return .Some(c.id.clone()) }
+            if first.is_none() { first = .Some(c.id.clone()) }
+        }
+        if c.id == t.logs_id { passed = true }
+    }
+    first
+}
+
+/// Whether a log may be asked. The long wait is not for a container that is still starting, which
+/// may have appeared, or lost its readiness, since it was set.
+pub fn is_log_read_due(t: Track, now_ns: u64) -> bool {
+    if now_ns >= t.next_logs_ns { return true }
+    for c in t.seen {
+        if c.present && c.started && !c.ready { return now_ns >= after(t.logs_read_ns, LOGS_EVERY_S) }
+    }
+    false
+}
+
+/// Notes that the log of `id` is asked now, and sets when the next log may be asked.
+pub fn begin_log_read(mut t: Track, id: str, now_ns: u64) {
+    t.logs_id = id.clone()
+    t.logs_read_ns = now_ns
+    for c in mut t.seen {
+        if c.id == id && c.ready { c.extra_reads += 1 }
+    }
+    let seldom = true
+    for c in t.seen {
+        if !c.present || !c.started || c.ready && c.proven { continue }
+        if !c.ready || c.extra_reads < LOGS_QUICK_READS { seldom = false }
+    }
+    t.next_logs_ns = after(now_ns, if seldom { LOGS_SLOW_EVERY_S } else { LOGS_EVERY_S })
+}
+
+/// The seconds that count for the cost. Once a newer list lacks the container, its last sighting is
+/// its end.
+priv fn counted_seconds(c: Seen, wall_s: i64) -> u64 {
+    let end = if c.present { std.num.min(wall_s, c.last_seen_s + UNSEEN_LIMIT_S) } else { c.last_seen_s }
+    if end > c.begin_s { (end - c.begin_s).to_u64() } else { 0 }
+}
+
+/// The containers of the app that are listed now, as the window shows them. `model` names it.
+pub fn running_containers(t: Track, model: str, wall_s: i64) -> Vec<RunningContainer> {
+    let out: Vec<RunningContainer> = []
+    for c in t.seen {
+        if !c.present { continue }
+        let state: ContainerState = if c.ready && c.proven {
+            .Ready
+        } else if !c.started {
+            .Waiting
+        } else if c.ready || c.proven {
+            .Checking
+        } else {
+            .Starting
+        }
+        let seconds = counted_seconds(c, wall_s)
+        let cost: Option<f64> = .None
+        if !(state is .Waiting) && c.usd_per_hour is .Some(rate) { cost = .Some(cost_of(seconds, rate)) }
+        let stop: SingleStop = if t.stopping { .WithApp } else { .Idle }
+        let stop_error = ""
+        for one in t.singles {
+            if one.id != c.id { continue }
+            match one.phase {
+                .Failed { why } => stop_error = why.clone()
+                .Queued => stop = .Queued
+                .Sent | .Told { .. } => stop = .Stopping
+            }
+        }
+        out.push(RunningContainer {
+            id: c.id.clone(),
+            model: model.clone(),
+            gpu: c.gpu.clone(),
+            gpu_sure: c.gpu_sure,
+            rate_sure: c.gpu_sure || c.rate_set,
+            state,
+            run_seconds: seconds,
+            usd_per_hour: c.usd_per_hour,
+            cost_usd: cost,
+            stop,
+            stop_error,
+            new_since_stop: c.new_since_s is .Some(at) && wall_s - at < NEW_MARK_S,
+        })
+    }
+    out
+}
+
+/// Brings everything derived in line with what is known: status, running time, cost, ages.
+pub fn refresh(mut s: Session, t: Track, now_ns: u64, wall_s: i64) {
+    let containers: u64 = 0
+    let uptime: i64 = 0
+    let ready = t.served_ns.is_some()
+    let total: u64 = 0
+    let cost = 0.0
+    for c in t.seen {
+        if c.present {
+            containers += 1
+            uptime = std.num.max(uptime, wall_s - c.begin_s)
+            if c.ready { ready = true }
+        }
+        let counted = counted_seconds(c, wall_s)
+        total += counted
+        cost += cost_of(counted, c.usd_per_hour ?? s.usd_per_hour)
+    }
+    s.start_seconds = if s.starting { (now_ns - std.num.min(now_ns, t.start_began_ns)) / SECOND_NS } else { 0 }
+    if s.starting && !is_app_checked(t) {
+        s.start_detail = DETAIL_CHECKING
+    } else if !s.starting || s.start_detail == DETAIL_CHECKING {
+        s.start_detail = ""
+    }
+    s.send_seconds = if s.sending { (now_ns - std.num.min(now_ns, t.chat_first_ns)) / SECOND_NS } else { 0 }
+    s.send_loading = s.sending && t.loading
+    s.stop_seconds = if s.stopping { (now_ns - std.num.min(now_ns, t.stop_began_ns)) / SECOND_NS } else { 0 }
+    s.stop_detail = stop_detail(s, t)
+    s.deploy_seconds = if s.deploying { (now_ns - std.num.min(now_ns, t.deploy_began_ns)) / SECOND_NS } else { 0 }
+    s.woken = t.woken_ns.is_some()
+    s.unsure = t.unsure.len()
+    let doubtful = s.unsure > 0 && containers == 0 && !ready && !s.starting
+    s.status = if doubtful { .Unknown } else if t.deployed is .Some(false) { .NotDeployed } else if ready { .Ready } else if containers > 0 || s.starting { .Starting } else if t.listed { .Off } else { .Unknown }
+    s.run_seconds = total
+    s.cost_usd = cost
+    s.metrics.containers = containers
+    s.metrics.uptime_seconds = uptime.to_u64()
+    if t.summary_ns is .Some(at) { s.billing.age_seconds = (now_ns - std.num.min(now_ns, at)) / SECOND_NS }
+}
+
+priv fn stop_detail(s: Session, t: Track) -> str {
+    if !s.stopping { return "" }
+    if is_app_stop_open(t) { return if t.for_failures { DETAIL_APP_STOP_FAILING } else { DETAIL_APP_STOP } }
+    if t.app_stop is .Done { .. } { return DETAIL_APP_STOPPED }
+    if t.app_stop is .Undone { return DETAIL_APP_UNDONE }
+    if !t.unsure.is_empty() { return "$DETAIL_UNSURE «${stop_by_hand(t.unsure)}»." }
+    if !t.stop_queue.is_empty() || !t.stop_sent.is_empty() || !t.stop_failed.is_empty() { return DETAIL_SENDING }
+    if t.stop_told.is_empty() { DETAIL_LOOKING } else { DETAIL_ENDING }
+}
+
+priv fn stop_by_hand(ids: Vec<str>) -> str {
+    for id in ids {
+        if !id.is_empty() { return "modal container stop $id" }
+    }
+    "modal container stop <id>"
+}

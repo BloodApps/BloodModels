@@ -1,0 +1,217 @@
+// Several models: switching between them, what belongs to which app, and files. No processes.
+
+const A_REV: str = "15a106ab34b68be0f4198355b9292c4d92fa9a3b"
+
+priv fn an_entry(id: str, app: str, files: Vec<str>) -> ModelEntry {
+    ModelEntry { id: id.clone(), name: "Modell $id", app: app.clone(), repo: "o/$id", revision: A_REV, files: files.clone(), gpu: "L4", context: 32768, scaledown: 60 }
+}
+
+priv fn two_models(active: str) -> ModelList {
+    ModelList { active: active.clone(), models: [an_entry("eins", "app-1", ["a.gguf"]), an_entry("zwei", "app-2", ["sub/b.gguf"])] }
+}
+
+priv fn a_session() -> Session { session_with(30.0, .None) }
+
+priv fn said(stdout: str) -> JobResult { .Exited { code: 0, stdout: stdout.clone() } }
+
+priv fn container_row(id: str, app_id: str, app: str) -> str {
+    "{\"container_id\":\"$id\",\"app_id\":\"$app_id\",\"app_name\":\"$app\",\"start_time\":null}"
+}
+
+test "a server address is only taken from Modal's own hosts" {
+    assert parse_server_url(r#"{"server_url":"https://a--b-server.us-east.modal.direct/"}"#)? == "https://a--b-server.us-east.modal.direct"
+    for bad in ["http://a.modal.direct", "https://evil.example", "https://evil.example/.modal.direct", "https://a@evil.modal.direct", "https://a.modal.direct:81", "https://a.modal.direct\\\"\\nurl=x.modal.direct", ""] {
+        assert parse_server_url("{\"server_url\":\"$bad\"}")? == ""
+    }
+    assert parse_server_url("{}")? == ""
+    assert (try parse_server_url("Error: App not found")).is_err()
+}
+
+test "a container counts only under an id its app was deployed with" {
+    let t = Track { app: "app-1", app_ids: ["ap-1"] }
+    let json = "[${container_row("ta-1", "ap-1", "app-1")},${container_row("ta-2", "ap-run", "app-1")},${container_row("ta-3", "ap-9", "app-2")}]"
+    let found = parse_containers(json, t.app_ids)?
+    assert found.len() == 1 && found[0].id == "ta-1"
+    // Until an app list explains ap-run, it might be a server.
+    assert has_unknown_app(json, t, [])
+    assert has_unknown_app(json, t, [AppRow { id: "ap-run", name: "app-1", deployed: true }])
+    assert !has_unknown_app(json, t, [AppRow { id: "ap-run", name: "app-1", deployed: false }])
+    // Rows without an id never count, and are never explained.
+    assert parse_containers(r#"[{"container_id":"ta-1","app_name":"app-1","start_time":null}]"#, t.app_ids)?.is_empty()
+    assert has_unknown_app(r#"[{"container_id":"ta-1","app_name":"app-1","start_time":null}]"#, t, [AppRow { id: "", name: "app-1", deployed: false }])
+    assert !has_unknown_app("Error", t, [])
+}
+
+test "switching the model carries a stop on and brings nothing of the old app along" {
+    let s = a_session()
+    let t = Track {}
+    let others: Vec<Watch> = []
+    assert apply_list(mut s, mut t, mut others, two_models("eins"), [], "", 0)
+    assert s.model.app == "app-1" && t.app == "app-1" && s.model.gpu == "L4" && s.model.context == 32768
+    let apps = said(r#"[{"app_id":"ap-1","description":"app-1","state":"deployed"},{"app_id":"ap-2","description":"app-2","state":"stopped"}]"#)
+    on_apps(mut s, mut t, apps)
+    t.billing_queue = [.Today]
+    on_list(mut s, mut t, said("[${container_row("ta-1", "ap-1", "app-1")}]"), 0, 1000)
+    refresh(mut s, t, 0, 1000)
+    assert s.metrics.containers == 1 && s.status is .Starting
+    s.chat.push(Line { role: .User, text: "Hallo" })
+    s.sending = true
+    s.starting = true
+    s.key.server = .Matches
+
+    assert apply_list(mut s, mut t, mut others, two_models("zwei"), [], "", 0)
+    assert !s.sending && !s.starting && s.key.server is .Unknown
+    assert s.chat.len() == 2 && s.chat[1].text == CHAT_SWITCHED && s.metrics.failures == 1
+    refresh(mut s, t, 0, 1000)
+    assert s.model.app == "app-2" && s.metrics.containers == 0 && s.status is .Unknown
+    // Billing is about the window.
+    assert t.billing_queue.len() == 1
+
+    assert others.len() == 1 || others.len() == 2
+    for w in mut others {
+        if w.t.app != "app-1" { continue }
+        assert w.t.billing_queue.is_empty()
+        assert has_containers(w.t)
+        run_on(mut w) { mut s, mut t => begin_stop(mut s, mut t, 0) }
+    }
+    assert !s.stopping
+
+    // Back while the stop is under way: it is still the same one, with its queue.
+    assert apply_list(mut s, mut t, mut others, two_models("eins"), [], "", 0)
+    assert s.stopping && t.app == "app-1" && t.stop_queue == ["ta-1"] && t.guard_until_ns.is_some()
+    assert apply_list(mut s, mut t, mut others, two_models("zwei"), [], "", 0)
+    assert !s.stopping && t.stop_queue.is_empty()
+}
+
+test "a message that was not sent yet comes back when the model changes" {
+    let s = a_session()
+    let t = Track {}
+    let others: Vec<Watch> = []
+    let _ = apply_list(mut s, mut t, mut others, two_models("eins"), [], "", 0)
+    queue_chat(mut s, mut t, "Hallo", 0)
+    assert s.sending && t.chat_waits
+    let _ = apply_list(mut s, mut t, mut others, two_models("zwei"), [], "", 0)
+    assert !s.sending && !t.chat_waits && s.chat.is_empty() && s.returned_draft == "Hallo"
+    assert s.metrics.failures == 0
+}
+
+test "the watched apps follow the list, but one that runs is kept" {
+    let s = a_session()
+    let t = Track {}
+    let others: Vec<Watch> = []
+    let _ = apply_list(mut s, mut t, mut others, two_models("eins"), [], "", 0)
+    for w in mut others {
+        if w.t.app == "app-2" {
+            w.t.app_ids = ["ap-2"]
+            on_list(mut w.s, mut w.t, said("[${container_row("ta-2", "ap-2", "app-2")}]"), 0, 1000)
+        }
+    }
+    let alone = two_models("eins")
+    let _ = (try alone.models.remove(1)).ok()
+    assert !apply_list(mut s, mut t, mut others, alone.clone(), [], "", 0)
+    assert others.len() == 1 && others[0].t.app == "app-2"
+    on_list(mut others[0].s, mut others[0].t, said("[]"), 0, 1000)
+    let _ = apply_list(mut s, mut t, mut others, alone.clone(), [], "", 0)
+    assert others.is_empty()
+}
+
+test "LLM_CONTEXT goes before the context of the model" {
+    let s = a_session()
+    let t = Track {}
+    let others: Vec<Watch> = []
+    let _ = apply_list(mut s, mut t, mut others, two_models("eins"), [], "65536", 0)
+    assert s.model.context == 65536
+    let _ = apply_list(mut s, mut t, mut others, two_models("eins"), [], "viel", 0)
+    assert s.model.context == 32768
+}
+
+test "a changed entry asks for a new deployment" {
+    let s = a_session()
+    let t = Track {}
+    let others: Vec<Watch> = []
+    let _ = apply_list(mut s, mut t, mut others, two_models("eins"), [], "", 0)
+    let changed = two_models("eins")
+    changed.models[0].name = "Anders"
+    let _ = apply_list(mut s, mut t, mut others, changed.clone(), [], "", 0)
+    assert !t.redeploy
+    changed.models[0].gpu = "L40S"
+    let _ = apply_list(mut s, mut t, mut others, changed.clone(), [], "", 0)
+    assert t.redeploy
+    on_deploy(mut s, mut t, said(""), "", 0)
+    assert !t.redeploy
+}
+
+test "files in the volume" {
+    let m = an_entry("zwei", "app-2", ["sub/b-1.gguf", "sub/b-2.gguf"])
+    let volume: Vec<VolumeDir> = []
+    let sizes: Vec<KnownSize> = []
+    note_size(mut sizes, "o/zwei", A_REV, "sub/b-1.gguf", 30)
+    assert file_state(m, volume, sizes) == (.Unknown, 30)
+    note_volume(mut volume, "sub", [])
+    assert file_state(m, volume, sizes) == (.Missing, 30)
+    let one = parse_volume(said(r#"[{"filename":"sub/b-1.gguf","type":"file","size":10},{"filename":"sub/x","type":"dir","size":1}]"#), "sub") ?? []
+    assert one.len() == 1
+    note_volume(mut volume, "sub", one)
+    assert file_state(m, volume, sizes) == (.Partial, 30)
+    let both = parse_volume(said(r#"[{"filename":"sub/b-1.gguf","type":"file","size":10},{"filename":"b-2.gguf","type":"file","size":20}]"#), "sub") ?? []
+    note_volume(mut volume, "sub", both)
+    assert file_state(m, volume, sizes) == (.Present, 30)
+    assert file_state(m, volume, []) == (.Present, 30)
+    note_size(mut sizes, "o/zwei", A_REV, "sub/b-1.gguf", 31)
+    assert file_state(m, volume, sizes) == (.OtherSize, 30)
+
+    assert volume_dirs(two_models("eins")) == ["", "sub"]
+    assert volume_args("") == ["volume", "ls", "modelle", "--json"]
+    assert volume_args("sub") == ["volume", "ls", "modelle", "sub", "--json"]
+    // A folder that is not there is empty; any other failure says nothing.
+    assert (parse_volume(.Exited { code: 1, stdout: "", stderr: "Error: No such file or directory: sub" }, "sub") ?? both).is_empty()
+    assert parse_volume(.Exited { code: 1, stdout: "", stderr: "Token missing" }, "sub").is_none()
+    assert parse_volume(.TimedOut, "sub").is_none()
+}
+
+test "the presets are valid entries on a GPU that plausibly fits" {
+    let list = ModelList { active: "qwen3.5-9b", models: [] }
+    for p in model_presets() {
+        assert model_problem(p.entry) == ""
+        assert model_fit(p.bytes, p.entry.context, p.entry.gpu).verdict is .Fits | .Tight
+        list.models.push(model_copy(p.entry))
+    }
+    assert list.models.len() == 5
+    model_check(list)?
+}
+
+test "a proposed entry gets the preselected GPU" {
+    let state = ModelsState { list: two_models("eins") }
+    let m = propose_entry(state, "o/neu", A_REV, ["neu-Q4_K_M.gguf"], 5_680_522_464)
+    assert model_pick_gpu(5_680_522_464, m.context, GpuRates {}) == .Some(m.gpu.clone())
+    assert model_problem(m) == ""
+    assert model_pick_gpu(5_000_000_000_000, 32768, GpuRates {}).is_none()
+    assert propose_entry(state, "o/neu", A_REV, ["neu-Q4_K_M.gguf"], 5_000_000_000_000).gpu == ""
+}
+
+priv fn priced(record: Option<DeployRecord>, begin_s: i64, configured: Option<f64>) -> RunningContainer {
+    let t = Track { seen: [Seen { id: "ta-1", begin_s, last_seen_s: begin_s, started: true, present: true, ready: false }] }
+    price_track(mut t, false, record, "L40S", GpuRates {}, configured)
+    running_containers(t, "Modell", begin_s)[0].clone()
+}
+
+test "a GPU is only sure if a known deployment made before the container says so" {
+    let unknown = priced(.Some(DeployRecord { app: DEFAULT_APP }), 100, .None)
+    assert unknown.gpu == "L40S" && !unknown.gpu_sure && !unknown.rate_sure
+    assert !priced(.None, 100, .None).gpu_sure
+    let made = DeployRecord { app: DEFAULT_APP, known: true, gpu: "H200", at_s: 50 }
+    assert priced(.Some(made.clone()), 100, .None).gpu_sure
+    // Started before that deploy: it may be of the version before.
+    assert !priced(.Some(made), 40, .None).gpu_sure
+    // A rate the user has set does not depend on the GPU.
+    assert priced(.None, 100, .Some(2.0)).rate_sure
+    assert parse_records(encode_records([DeployRecord { app: "app-1", at_s: 77 }]))?[0].at_s == 77
+}
+
+test "records saved before they noted a time load completely and count for every container" {
+    let old = parse_records(r#"[{"app":"app-1","known":true,"gpu":"H200","context":4096,"scaledown":60,"files":["a.gguf"]},
+        {"app":"app-2","known":false,"gpu":"","context":0,"scaledown":0,"files":[]}]"#)?
+    assert old.len() == 2 && old[0].known && old[0].gpu == "H200" && old[0].context == 4096 && old[0].scaledown == 60
+    assert old[0].files == ["a.gguf"] && old[0].at_s == 0 && !old[1].known
+    assert priced(.Some(old[0].clone()), 1, .None).gpu_sure
+}

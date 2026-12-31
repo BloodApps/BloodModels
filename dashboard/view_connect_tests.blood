@@ -1,0 +1,229 @@
+// The page «Verbindungen», drawn without a window. Nothing here runs a program or reads a file:
+// the cards, plans and results are made by hand.
+namespace dashboard
+
+fn linked(tool: ConnectTool, link: LinkState) -> ConnectCard {
+    ConnectCard { tool, installed: true, link, model: if link is .NotConnected { "" } else { "qwen4-35b" }, command: "opencode-modal" }
+}
+
+fn connections(move cards: Vec<ConnectCard>) -> App {
+    let a = blank()
+    a.page = .Connections
+    a.connect = Connect { cards: move cards }
+    a
+}
+
+fn part(tool: ConnectTool, key: str) -> ui.Id { main_id("connections").child(tool_key(tool)).child(key) }
+
+fn in_buttons(tool: ConnectTool, key: str) -> ui.Id { part(tool, "buttons").child(key) }
+
+// Whether the element is drawn, on a window high enough for the whole page.
+fn drawn(a: App, id: ui.Id) -> bool {
+    let w = ui.Scene.open<Msg>(2048, 900.0, 3000.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+    w.rect_of(id).is_some()
+}
+
+fn tap(mut a: App, id: ui.Id) -> bool {
+    let w = ui.Scene.open<Msg>(2048, 900.0, 3000.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+    if w.rect_of(id).is_none() { return false }
+    w.input_with(mut a, .Activate { id }, draw, on)
+    true
+}
+
+fn asked(mut a: App) -> str {
+    let out: Vec<str> = []
+    for ask in std.mem.replace(mut a.connect_asks, []) {
+        out.push(match ask {
+            .Tick => "tick"
+            .Refresh => "refresh"
+            .PreviewConnect { tool } => "preview connect ${tool_key(tool)}"
+            .PreviewDisconnect { tool } => "preview disconnect ${tool_key(tool)}"
+            .Confirm => "confirm"
+            .Back => "back"
+            .Test { tool } => "test ${tool_key(tool)}"
+            .CancelTest => "cancel test"
+        })
+    }
+    std.text.join(out, ", ")
+}
+
+test "opening the page looks at the disk, and each tick goes on after the backend" {
+    let a = blank()
+    update(mut a, .Show { page: .Connections }, accept)
+    assert asked(mut a) == "back, refresh"
+    update(mut a, .Tick, accept)
+    assert asked(mut a) == "tick"
+    a.connect_at = .Some(.OpenAi)
+    update(mut a, .Show { page: .Chat }, accept)
+    assert a.connect_at.is_none() && asked(mut a) == "back"
+}
+
+test "the buttons of a card follow its state and ask for their action" {
+    let fresh = linked(.OpenCode, .NotConnected)
+    fresh.disconnect_refusal = "Es ist nichts verbunden."
+    fresh.test_refusal = "Zuerst verbinden."
+    let a = connections([fresh.clone(), linked(.ClaudeCode, .Connected)])
+    assert drawn(a, in_buttons(.OpenCode, "connect")) && drawn(a, in_buttons(.OpenCode, "test-off")) && drawn(a, in_buttons(.OpenCode, "disconnect-off"))
+    assert !drawn(a, in_buttons(.OpenCode, "test")) && !drawn(a, in_buttons(.OpenCode, "disconnect"))
+    assert tap(mut a, in_buttons(.OpenCode, "connect")) && asked(mut a) == "preview connect opencode"
+    assert a.connect_at is .Some(.OpenCode)
+    assert tap(mut a, in_buttons(.ClaudeCode, "test")) && asked(mut a) == "test claude"
+    assert tap(mut a, in_buttons(.ClaudeCode, "disconnect")) && asked(mut a) == "preview disconnect claude"
+    assert refusals(fresh.connect_refusal, fresh.test_refusal, fresh.disconnect_refusal) == ["Testen: Zuerst verbinden.", "Trennen: Es ist nichts verbunden."]
+    assert refusals("x", "x", "") == ["Verbinden und Testen: x"]
+}
+
+test "the cost of a test is said before any click" {
+    let a = connections([linked(.OpenCode, .Connected), linked(.ClaudeCode, .NotConnected), linked(.OpenAi, .Outdated)])
+    for tool in [ConnectTool.OpenCode, ConnectTool.ClaudeCode, ConnectTool.OpenAi] {
+        assert drawn(a, in_buttons(tool, "costs"))
+    }
+    assert TEST_COSTS.contains("weckt den Server") && TEST_COSTS.contains("kostet Geld")
+}
+
+test "the states of a card have their words" {
+    let c = linked(.ClaudeCode, .NotConnected)
+    assert link_text(c) == "Nicht verbunden"
+    c.installed = false
+    assert link_text(c) == "Nicht installiert"
+    let a = connections([c.clone()])
+    assert drawn(a, part(.ClaudeCode, "install"))
+    c.installed = true
+    c.link = .Connected
+    c.model = "zwei"
+    assert link_text(c) == "Verbunden mit zwei"
+    c.link = .Outdated
+    assert link_text(c) == "Veraltet (zwei)"
+    c.link = .Foreign
+    assert link_text(c) == "Fremde Datei im Weg"
+    a.connect.cards = []
+    assert drawn(a, main_id("connections").child("wait"))
+}
+
+// What `run_window` does after each message, without a key and without the server.
+fn drain(mut a: App, mut jobs: ConnectJobs, facts: ConnectFacts) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    for ask in std.mem.replace(mut a.connect_asks, []) {
+        let _ = connect_step(mut a.connect, mut jobs, facts, ask)
+    }
+}
+
+// The plans come from the backend, in a temporary home with a stand-in for OpenCode.
+test "a preview shows every file, and only the confirmation writes them" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("dash-view")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = "${tmp.path()}/home"
+        let bin = "$home/.local/bin"
+        let _ = try std.sys.Fs.make_dir_all(bin)
+        let _ = try std.sys.Fs.symlink("/usr/bin/true", "$bin/opencode")
+        std.sys.Env.Test.set("HOME", home)
+        std.sys.Env.Test.set("PATH", bin)
+        std.sys.Env.Test.set("TMPDIR", tmp.path())
+        let facts = ConnectFacts { model: ConnectModel { id: "qwen4-35b", url: "http://127.0.0.1:9", context: 65536 }, status: .Ready, key: .Keyring }
+        let jobs = connect_jobs()
+        let a = blank()
+        update(mut a, .Show { page: .Connections }, accept)
+        drain(mut a, mut jobs, facts)
+        let script = "$bin/opencode-modal"
+        let plan = part(.OpenCode, "plan")
+        assert tap(mut a, in_buttons(.OpenCode, "connect"))
+        drain(mut a, mut jobs, facts)
+        assert !drawn(a, part(.OpenCode, "buttons")) && drawn(a, plan.child("nothing"))
+        assert !(try std.sys.Fs.lstat(script)).is_ok()
+        assert tap(mut a, plan.child("buttons").child("back"))
+        drain(mut a, mut jobs, facts)
+        assert !drawn(a, plan) && !(try std.sys.Fs.lstat(script)).is_ok()
+        assert tap(mut a, in_buttons(.OpenCode, "connect"))
+        drain(mut a, mut jobs, facts)
+        assert tap(mut a, plan.child("buttons").child("confirm"))
+        drain(mut a, mut jobs, facts)
+        assert (try std.sys.Fs.lstat(script)).is_ok()
+        assert drawn(a, part(.OpenCode, "notice")) && a.connect.notice.starts_with("Verbunden.")
+        assert drawn(a, in_buttons(.OpenCode, "test")) && drawn(a, in_buttons(.OpenCode, "disconnect"))
+        assert tap(mut a, in_buttons(.OpenCode, "disconnect"))
+        drain(mut a, mut jobs, facts)
+        assert drawn(a, plan.child("nothing")) && (try std.sys.Fs.lstat(script)).is_ok()
+        // The longest texts of a plan stay in the narrowest window, together with a long reply.
+        a.connect.trial = ConnectTest { phase: .Failed, tool: .OpenCode, model: "qwen4-35b", text: long_text() }
+        assert fits(a, [part(.OpenCode, "plan"), plan.child("buttons").child("confirm"), part(.OpenCode, "trial").child("reply")])
+        connect_shutdown(move jobs)
+    }
+}
+
+test "notice and error appear on the card that was clicked" {
+    let a = connections([linked(.OpenCode, .Connected)])
+    a.connect.notice = "Verbunden."
+    a.connect.error = "Nein."
+    let intro = main_id("connections").child("intro")
+    assert drawn(a, intro.child("notice")) && drawn(a, intro.child("error")) && !drawn(a, part(.OpenCode, "notice"))
+    a.connect_at = .Some(.OpenCode)
+    assert drawn(a, part(.OpenCode, "notice")) && drawn(a, part(.OpenCode, "error")) && !drawn(a, intro.child("notice"))
+}
+
+test "a test shows its progress, can be cancelled, and shows its result" {
+    let a = connections([linked(.OpenCode, .Connected), linked(.OpenAi, .Connected)])
+    let trial = part(.OpenCode, "trial")
+    assert !drawn(a, trial)
+    a.session.start_detail = "Container wird gestartet."
+    for phase in [TestPhase.Waiting, TestPhase.Running] {
+        a.connect.trial = ConnectTest { phase, tool: .OpenCode, model: "qwen4-35b", seconds: 12 }
+        assert drawn(a, trial.child("progress").child("text")) && !drawn(a, trial.child("result"))
+        // One test at a time.
+        assert !drawn(a, in_buttons(.OpenAi, "test")) && drawn(a, in_buttons(.OpenAi, "test-off"))
+        assert tap(mut a, trial.child("progress").child("cancel")) && asked(mut a) == "cancel test"
+    }
+    a.connect.trial = ConnectTest { phase: .Passed, tool: .OpenCode, model: "qwen4-35b", seconds: 75, text: "OK" }
+    assert drawn(a, trial.child("result")) && drawn(a, trial.child("reply")) && drawn(a, in_buttons(.OpenAi, "test"))
+    assert trial_text(a.connect.trial) == "Test mit qwen4-35b bestanden (1 min 15 s)."
+    a.connect.trial.phase = .Failed
+    assert trial_text(a.connect.trial).contains("fehlgeschlagen")
+    a.connect.trial.phase = .Cancelled
+    assert trial_text(a.connect.trial).contains("abgebrochen") && !drawn(a, part(.OpenAi, "trial"))
+}
+
+fn long_text() -> str {
+    let long = ""
+    for _ in 0..100 { long.push("sehrlangesWortohneLeerzeichen/") }
+    for _ in 0..200 { long.push("\nZeile") }
+    long
+}
+
+// Whether all of them are drawn within the width of the narrowest window allowed.
+fn fits(a: App, ids: Vec<ui.Id>) -> bool {
+    let w = ui.Scene.open<Msg>(4096, 900.0, 6000.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+    for id in ids {
+        let .Some(r) = w.rect_of(id) else { return false }
+        if r.x < 0.0 || r.x + r.w > 900.0 { return false }
+    }
+    true
+}
+
+test "the OpenCode card says how OpenCode Desktop is" {
+    let c = linked(.OpenCode, .Connected)
+    let a = connections([c.clone()])
+    assert !drawn(a, part(.OpenCode, "desktop"))
+    c.desktop_note = "OpenCode Desktop vollständig beenden und neu starten."
+    a.connect.cards = [c]
+    assert drawn(a, part(.OpenCode, "desktop"))
+}
+
+test "long output and long paths do not break the layout" {
+    let long = long_text()
+    let c = linked(.OpenCode, .Outdated)
+    c.detail = long[..600].clone()
+    c.command = long[..600].clone()
+    let a = connections([c])
+    a.connect.trial = ConnectTest { phase: .Failed, tool: .OpenCode, model: "m", text: long.clone() }
+    assert fits(a, [main_id("connections").child("opencode"), part(.OpenCode, "detail"), part(.OpenCode, "trial").child("reply")])
+    let w = ui.Scene.open<Msg>(4096, 900.0, 6000.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+    let .Some(reply) = w.rect_of(part(.OpenCode, "trial").child("reply")) else { return }
+    assert reply.h <= 200.0
+}

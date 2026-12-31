@@ -1,0 +1,625 @@
+// The page «Modelle»: what only the window knows about it, its messages and the rules for what it
+// offers. view_models_draw.blood draws it. Changes go to the backend as `Command.Model`.
+namespace dashboard
+
+@derive(Copy, Eq)
+pub enum ModelView {
+    List
+    Add       // search Hugging Face, presets
+    Form      // add or edit
+}
+
+@derive(Copy, Eq)
+pub enum FormField {
+    Name
+    Repo
+    Revision
+    Files
+    Context
+    Scaledown
+}
+
+/// What a card of the list offers.
+@derive(Copy, Eq, Show)
+pub enum RowAct {
+    Start
+    Stop
+    StopWaiting
+    Activate
+    Download
+    CancelDownload
+    Deploy
+    CancelDeploy
+    Edit
+    Remove
+}
+
+pub enum ModelMsg {
+    Row { act: RowAct, app: str }
+    RemoveConfirm
+    RemoveBack
+    CheckFiles
+    OpenAdd
+    OpenList
+    Manual                          // an empty form
+    Preset { index: u64 }
+    SearchDraft { text: str }
+    Search
+    SearchClose
+    OpenRepo { repo: str }
+    PickFile { index: u64 }
+    TokenDraft { text: str }
+    TokenSend
+    TokenRemove
+    Text { field: FormField, text: str }
+    Gpu { name: str }
+    GpuCount { up: bool }
+    AutoGpu
+    Browse                          // from the form to the files of its repo
+    Submit
+    Back                            // from the search back to the form
+    Cancel                          // leaves the form
+}
+
+/// The add and edit form, as typed.
+pub struct Form {
+    pub editing: str = ""           // the present id; empty for a new model
+    pub id: str = ""                // empty: made from the file when saved
+    pub app: str = ""
+    pub name: str = ""
+    pub repo: str = ""
+    pub revision: str = ""
+    pub files: str = ""             // paths or a pattern, see `form_files`
+    pub gpu: str = "L40S"
+    pub context: str = "32768"
+    pub scaledown: str = "120"
+    pub bytes: u64 = 0              // size of the files named by `bytes_of`
+    pub bytes_of: str = ""
+    pub auto_gpu: bool = true       // the GPU follows the estimate until one is chosen
+    pub was: Option<ModelEntry> = .None  // the entry it was opened with, when editing
+    pub sent: Option<u64> = .None   // `models.changes` when it was sent
+}
+
+pub struct ModelsPage {
+    pub view: ModelView = .List
+    pub form: Form = Form {}
+    pub form_live: bool = false     // a form is being filled in
+    pub remove_asked: str = ""      // the app whose removal waits for a second click
+    pub search_draft: str = ""
+    pub token_draft: str = ""       // cleared as soon as it is sent
+}
+
+// ---- What a row says and offers ----
+
+pub fn row_status_text(row: ModelRow) -> str {
+    if row.stopping { return "Wird gestoppt …" }
+    if row.deploying { return "Wird bereitgestellt …" }
+    match row.status {
+        .Unknown => "Unbekannt"
+        .NotDeployed => "Nicht bereitgestellt"
+        .Off => if row.starting { "Startet" } else if row.woken { "Wurde geweckt" } else { "Aus" }
+        .Starting => "Startet"
+        .Ready => "Bereit"
+    }
+}
+
+pub fn row_busy(row: ModelRow) -> bool {
+    row.stopping || row.deploying || row.starting || row.status is .Starting
+}
+
+/// Whether it runs, or nobody can say that it does not.
+pub fn row_runs(row: ModelRow) -> bool {
+    row.containers > 0 || row.stopping || !row.stop_error.is_empty() || row.woken || row.unsure > 0
+}
+
+pub fn running_rows(s: Session) -> Vec<ModelRow> {
+    let out: Vec<ModelRow> = []
+    for row in s.models.rows {
+        if row_runs(row) { out.push(row.clone()) }
+    }
+    out
+}
+
+/// The estimate over all models; before the first list only the active one is known.
+pub fn session_cost(s: Session) -> f64 {
+    if s.models.rows.is_empty() { return s.cost_usd }
+    let total = 0.0
+    for row in s.models.rows { total += row.cost_usd }
+    total
+}
+
+pub fn price_text(price: Option<f64>) -> str {
+    if price is .Some(usd) { "≈ ${money_text(usd)} USD/h" } else { "Preis noch unbekannt" }
+}
+
+pub fn row_price(s: Session, row: ModelRow) -> Option<f64> {
+    if row.usd_per_hour.is_some() { return row.usd_per_hour }
+    gpu_usd_per_hour(s.models.rates, row.entry.gpu)
+}
+
+/// The price of what runs; that of the entry's GPU if nothing does yet.
+pub fn running_rate(s: Session, row: ModelRow) -> Option<f64> {
+    if row.running_usd_per_hour.is_some() { row.running_usd_per_hour } else { row_price(s, row) }
+}
+
+pub fn files_text(row: ModelRow, loading: bool) -> str {
+    let size = if row.file_bytes > 0 { " (${model_gb(row.file_bytes)} GB)" } else { "" }
+    let state = match row.files {
+        .Unknown => if loading { "werden geprüft …" } else { "Stand unbekannt" }
+        .Missing => "noch nicht heruntergeladen"
+        .Partial => "unvollständig"
+        .OtherSize => "vorhanden, aber mit anderer Grösse als bei Hugging Face"
+        .Present => "vorhanden"
+    }
+    "Dateien: $state$size"
+}
+
+/// What stands in the way of believing in the files, empty if nothing does.
+pub fn source_text(row: ModelRow) -> str {
+    if row.files is .Unknown | .Missing { return "" }
+    match row.source {
+        .Confirmed => ""
+        .Other => "Die Dateien stammen aus einer anderen Revision als der angegebenen. Der Server würde die alten verwenden: bitte erneut herunterladen."
+        .Unknown => "Ob die Dateien aus der angegebenen Revision stammen, ist nicht bestätigt. Erneut herunterladen schafft Klarheit."
+    }
+}
+
+/// What the running container is, where that is not what the card names.
+pub fn running_text(row: ModelRow) -> str {
+    let gpu = if row.running_gpu.is_empty() || row.running_gpu == row.entry.gpu { "" } else { " auf ${row.running_gpu}, ${price_text(row.running_usd_per_hour)}," }
+    "Läuft seit ${duration_text(row.uptime_seconds)}$gpu und kostet Geld. Sitzung ≈ ${money_text(row.cost_usd)} USD"
+}
+
+/// An action of a card; `off` says why it cannot be used just now, empty if it can.
+pub struct Offer {
+    pub act: RowAct
+    pub label: str
+    pub off: str
+}
+
+fn offer(act: RowAct, label: str, off: str) -> Offer {
+    Offer { act, label: label.clone(), off: off.clone() }
+}
+
+fn start_offer(app: App, row: ModelRow) -> Offer {
+    let missing = row.containers == 0 && row.files is .Missing | .Partial
+    let off = if row.stopping {
+        "Wird gerade gestoppt."
+    } else if row.deploying {
+        "Wird gerade bereitgestellt."
+    } else if row.starting || row.status is .Starting {
+        "Startet bereits."
+    } else if row.status is .Ready {
+        "Läuft schon."
+    } else if row.status is .NotDeployed {
+        "Zuerst bereitstellen."
+    } else if missing {
+        "Zuerst herunterladen."
+    } else {
+        ""
+    }
+    offer(.Start, "Starten", off)
+}
+
+fn stop_offer(app: App, row: ModelRow) -> Offer {
+    if row.stopping {
+        if row.stop_seconds >= STOP_PATIENCE_S { return offer(.StopWaiting, "Nicht mehr warten", "") }
+        return offer(.Stop, "Stoppen", "Der Stopp läuft schon.")
+    }
+    let runs = row_runs(row) || row.starting || row.status is .Starting | .Ready
+    // A message under way wakes the active model.
+    let can = runs || row.active && app.session.sending
+    offer(.Stop, "Stoppen", if can { "" } else { "Läuft nicht." })
+}
+
+fn deploy_offer(app: App, row: ModelRow) -> Offer {
+    if row.deploying { return offer(.CancelDeploy, "Bereitstellen abbrechen", "") }
+    let other = ""
+    for r in app.session.models.rows {
+        if r.deploying { other = r.entry.name.clone() }
+    }
+    let off = if row.stopping {
+        "Zuerst das Stoppen abwarten."
+    } else if !other.is_empty() {
+        "Es wird gerade «$other» bereitgestellt."
+    } else if app.context_bad {
+        "LLM_CONTEXT ist keine positive ganze Zahl."
+    } else {
+        ""
+    }
+    offer(.Deploy, "Bereitstellen", off)
+}
+
+fn download_offer(app: App, row: ModelRow) -> Offer {
+    if row.downloading {
+        return offer(.CancelDownload, "Download abbrechen", if row.download_cancelling { "Wird abgebrochen …" } else { "" })
+    }
+    let other = ""
+    for r in app.session.models.rows {
+        if r.downloading { other = r.entry.name.clone() }
+    }
+    let off = if other.is_empty() { "" } else { "Es lädt gerade «$other»." }
+    // Always possible: files that are there may be another version. What is right is not loaded twice.
+    offer(.Download, if row.files is .Present | .OtherSize { "Erneut herunterladen" } else { "Herunterladen" }, off)
+}
+
+fn remove_offer(app: App, row: ModelRow) -> Offer {
+    let listed = app.session.models.list.models.len()
+    let off = if row.active {
+        "Zuerst ein anderes Modell aktivieren."
+    } else if listed == 1 {
+        "Das letzte Modell bleibt in der Liste."
+    } else if row.woken && !row.stopping && row.containers == 0 {
+        "Wurde geweckt und startet vielleicht noch. Zuerst stoppen."
+    } else if row_runs(row) || row.starting || row.deploying {
+        "Zuerst stoppen und das Ende abwarten."
+    } else if row.guarding {
+        "Erst 5 Minuten nach dem Stoppen; so lange werden Nachzügler noch gestoppt."
+    } else if row.downloading {
+        "Zuerst den Download abbrechen."
+    } else {
+        ""
+    }
+    offer(.Remove, "Entfernen", off)
+}
+
+/// The actions of a card, in the order shown. An app without an entry can only be stopped.
+pub fn row_offers(app: App, row: ModelRow) -> Vec<Offer> {
+    if !row.listed { return [stop_offer(app, row)] }
+    let out: Vec<Offer> = [start_offer(app, row), stop_offer(app, row)]
+    if !row.active { out.push(offer(.Activate, "Aktivieren", "")) }
+    out.push(deploy_offer(app, row))
+    out.push(download_offer(app, row))
+    out.push(offer(.Edit, "Bearbeiten", ""))
+    out.push(remove_offer(app, row))
+    out
+}
+
+fn row_of(s: Session, name: str) -> Option<ModelRow> {
+    for row in s.models.rows {
+        if row.entry.app == name { return .Some(row.clone()) }
+    }
+    .None
+}
+
+fn offered(app: App, row: ModelRow, act: RowAct) -> bool {
+    for o in row_offers(app, row) {
+        if o.act == act { return o.off.is_empty() }
+    }
+    false
+}
+
+/// What a tight choice leaves open: « · sicher passt erst H200: +3.00 USD/h».
+pub fn safe_text(rates: GpuRates, choice: GpuChoice) -> str {
+    if choice.safe.is_empty() { return "" }
+    let more = if gpu_usd_per_hour(rates, choice.safe) is .Some(safe) && gpu_usd_per_hour(rates, choice.gpu) is .Some(chosen) { ": ${difference_text(safe - chosen)}" } else { "" }
+    " · sicher passt erst ${choice.safe}$more"
+}
+
+pub fn choice_text(rates: GpuRates, choice: GpuChoice) -> str {
+    "${choice.gpu}${if choice.tight { ", knapp" } else { "" }}${safe_text(rates, choice)}"
+}
+
+fn difference_text(usd: f64) -> str {
+    if usd < 0.0 { "-${money_text(0.0 - usd)} USD/h" } else { "+${money_text(usd)} USD/h" }
+}
+
+/// What saving would do to the GPU and its price; empty unless an edit changes it.
+pub fn gpu_change_text(rates: GpuRates, f: Form) -> str {
+    let .Some(was) = f.was else { return "" }
+    if was.gpu == f.gpu || f.gpu.is_empty() { return "" }
+    let old = gpu_usd_per_hour(rates, was.gpu)
+    let new = gpu_usd_per_hour(rates, f.gpu)
+    let more = if old is .Some(before) && new is .Some(now) { ", ${difference_text(now - before)}" } else { "" }
+    "GPU geändert: ${was.gpu}, ${price_text(old)} → ${f.gpu}, ${price_text(new)}$more"
+}
+
+// ---- The form ----
+
+/// The file paths of the field: separated by spaces or commas. One part of a split model, or a
+/// pattern like `name-*-of-00004.gguf`, stands for all its parts.
+pub fn form_files(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for piece in text.replace(",", " ").split(" ") {
+        if !piece.trim().is_empty() { out.push(piece.trim().clone()) }
+    }
+    if out.len() != 1 { return out }
+    let first = out[0].replace("-*-of-", "-00001-of-")
+    if model_part_of(first) is .Some(p) && p.total <= MODEL_FILES_MAX {
+        let parts: Vec<str> = []
+        for i in 1..=p.total { parts.push(model_part_name(p.stem, i, p.total)) }
+        return parts
+    }
+    out
+}
+
+fn files_key(repo: str, revision: str, files: Vec<str>) -> str {
+    "$repo|$revision|${std.text.join(files, " ")}"
+}
+
+fn number(text: str) -> Option<u64> {
+    let n = std.num.parse_u64(text.trim()) catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    .Some(n)
+}
+
+/// The size of the files the form names, 0 if unknown.
+pub fn form_bytes(s: Session, f: Form) -> u64 {
+    let repo = f.repo.trim().clone()
+    let revision = f.revision.trim().clone()
+    let files = form_files(f.files)
+    let key = files_key(repo, revision, files)
+    if f.bytes > 0 && key == f.bytes_of { return f.bytes }
+    if s.models.repo is .Some(found) && found.repo == repo && found.revision == revision {
+        for file in found.files {
+            if files_key(repo, revision, file.files) == key { return file.size }
+        }
+    }
+    for p in model_presets() {
+        if files_key(p.entry.repo, p.entry.revision, p.entry.files) == key { return p.bytes }
+    }
+    0
+}
+
+/// The context to estimate with while the field holds something else.
+pub fn form_context(f: Form) -> u64 { number(f.context) ?? 32768 }
+
+/// The entry the form describes, or the first thing that is wrong with it.
+pub fn form_entry(s: Session, f: Form) -> Result<ModelEntry, str> {
+    let name = f.name.trim().clone()
+    let repo = f.repo.trim().clone()
+    let revision = f.revision.trim().clone()
+    let files = form_files(f.files)
+    if name.is_empty() { return .Err("Der Anzeigename fehlt.") }
+    if !model_is_safe_repo(repo) { return .Err("Das Repository muss die Form «besitzer/name» haben.") }
+    if !model_is_commit(revision) { return .Err("Die Revision muss ein Commit mit 40 Hex-Zeichen sein.") }
+    if files.is_empty() { return .Err("Es ist keine GGUF-Datei angegeben.") }
+    let .Some(context) = number(f.context) else { return .Err("Die Kontextgrösse muss eine ganze Zahl sein.") }
+    let .Some(scaledown) = number(f.scaledown) else { return .Err("Die Leerlaufzeit muss eine ganze Zahl sein.") }
+    let made = model_suggest(s.models.list, repo, revision, files)
+    let entry = ModelEntry {
+        id: if f.id.is_empty() { made.id.clone() } else { f.id.clone() },
+        name,
+        app: if f.app.is_empty() { made.app.clone() } else { f.app.clone() },
+        repo,
+        revision,
+        files,
+        gpu: f.gpu.clone(),
+        context,
+        scaledown,
+    }
+    if f.gpu.is_empty() { return .Err("Laut Schätzung passt das Modell auf keine GPU. Eine kleinere Datei oder weniger Kontext wählen, oder selbst eine GPU wählen.") }
+    let problem = model_problem(entry)
+    if !problem.is_empty() { return .Err(problem) }
+    // Names that are taken and files shared with another model show only against the list.
+    let list = ModelList { active: s.models.list.active.clone(), models: s.models.list.models.clone() }
+    try {
+        if f.editing.is_empty() { model_list_add(mut list, entry)? } else { model_list_edit(mut list, f.editing, entry)? }
+    } catch { ModelError { text } => return .Err(text.clone()) }
+    .Ok(entry)
+}
+
+fn follow_estimate(s: Session, mut f: Form) {
+    let bytes = form_bytes(s, f)
+    // None fits: then none is chosen, as the largest ones are very expensive.
+    if f.auto_gpu && bytes > 0 { f.gpu = model_pick_gpu(bytes, form_context(f), s.models.rates) ?? "" }
+}
+
+fn form_of(entry: ModelEntry, bytes: u64) -> Form {
+    Form {
+        id: entry.id.clone(),
+        app: entry.app.clone(),
+        name: entry.name.clone(),
+        repo: entry.repo.clone(),
+        revision: entry.revision.clone(),
+        files: std.text.join(entry.files, " "),
+        gpu: entry.gpu.clone(),
+        context: "${entry.context}",
+        scaledown: "${entry.scaledown}",
+        bytes,
+        bytes_of: files_key(entry.repo, entry.revision, entry.files),
+    }
+}
+
+fn open_form(mut app: App, move f: Form) {
+    app.models.form = move f
+    app.models.form_live = true
+    app.models.view = .Form
+}
+
+fn close_form(mut app: App) {
+    app.models.form = Form {}
+    app.models.form_live = false
+    app.models.view = .List
+}
+
+// Closes the form once its change has been saved.
+fn check_form(mut app: App) {
+    if app.models.form.sent is .Some(before) && app.session.models.changes > before { close_form(mut app) }
+}
+
+/// The name of a GPU with its count, `""` if Modal has no such GPU.
+pub fn gpu_with(name: str, count: u64) -> str {
+    let text = if count <= 1 { name.clone() } else { "$name:$count" }
+    if model_gpu_of(text).is_some() { text } else { "" }
+}
+
+pub fn gpu_count(gpu: str) -> u64 {
+    if model_gpu_of(gpu) is .Some(g) { g.count } else { 1 }
+}
+
+// ---- Messages ----
+
+fn model_run(mut app: App, move ask: ModelCommand, run: |mut Session, move Command| -> ()) {
+    run(mut app.session, .Model { ask: move ask })
+}
+
+fn row_act(mut app: App, act: RowAct, name: str, run: |mut Session, move Command| -> ()) {
+    let .Some(row) = row_of(app.session, name) else { return }
+    if !offered(app, row, act) { return }
+    app.models.remove_asked = ""
+    let id = row.entry.id.clone()
+    match act {
+        .Start => model_run(mut app, .Start { id }, run)
+        .Stop => model_run(mut app, .Stop { app: name.clone() }, run)
+        .StopWaiting => model_run(mut app, .StopWaiting { app: name.clone() }, run)
+        .Activate => model_run(mut app, .SetActive { id }, run)
+        .Download => model_run(mut app, .Download { id }, run)
+        .CancelDownload => model_run(mut app, .CancelDownload, run)
+        .Deploy => model_run(mut app, .Deploy { id }, run)
+        .CancelDeploy => model_run(mut app, .CancelDeploy { app: name.clone() }, run)
+        .Edit => {
+            let f = form_of(row.entry, row.file_bytes)
+            f.editing = id
+            f.auto_gpu = false
+            f.was = .Some(row.entry.clone())
+            open_form(mut app, move f)
+        }
+        .Remove => app.models.remove_asked = name.clone()
+    }
+}
+
+fn pick_file(mut app: App, index: u64) {
+    let .Some(found) = app.session.models.repo else { return }
+    if index >= found.files.len() || !found.files[index].addable { return }
+    let file = found.files[index].clone()
+    if app.models.form_live {
+        // A new model gets its names from the file that is chosen last.
+        if app.models.form.editing.is_empty() {
+            app.models.form.id = ""
+            app.models.form.app = ""
+            if app.models.form.name.trim().is_empty() {
+                app.models.form.name = model_suggest(app.session.models.list, found.repo, found.revision, file.files).name.clone()
+            }
+        }
+        app.models.form.repo = found.repo.clone()
+        app.models.form.revision = found.revision.clone()
+        app.models.form.files = std.text.join(file.files, " ")
+        app.models.form.bytes = file.size
+        app.models.form.bytes_of = files_key(found.repo, found.revision, file.files)
+        follow_estimate(app.session, mut app.models.form)
+        app.models.view = .Form
+    } else {
+        let entry = propose_entry(app.session.models, found.repo, found.revision, file.files, file.size)
+        open_form(mut app, form_of(entry, file.size))
+    }
+}
+
+fn pick_preset(mut app: App, index: u64) {
+    let presets = model_presets()
+    if index >= presets.len() { return }
+    let p = presets[index]
+    let f = form_of(p.entry, p.bytes)
+    // A name already taken gets a free one.
+    let free = model_suggest(app.session.models.list, p.entry.repo, p.entry.revision, p.entry.files)
+    for m in app.session.models.list.models {
+        if m.id == p.entry.id || m.app == p.entry.app {
+            f.id = free.id.clone()
+            f.app = free.app.clone()
+        }
+    }
+    // The preset's own GPU was picked without prices.
+    follow_estimate(app.session, mut f)
+    open_form(mut app, move f)
+}
+
+fn submit(mut app: App, run: |mut Session, move Command| -> ()) {
+    let checked = form_entry(app.session, app.models.form)
+    let .Ok(entry) = move checked else { return }
+    app.models.form.sent = .Some(app.session.models.changes)
+    let editing = app.models.form.editing.clone()
+    if editing.is_empty() {
+        model_run(mut app, .Add { entry }, run)
+    } else {
+        let was = app.models.form.was.clone()
+        model_run(mut app, .Edit { id: editing, entry, was }, run)
+    }
+    check_form(mut app)
+    // A refused change keeps the form, and no later one may close it.
+    if !app.session.models.error.is_empty() { app.models.form.sent = .None }
+}
+
+fn update_models(mut app: App, move msg: ModelMsg, run: |mut Session, move Command| -> ()) {
+    match move msg {
+        .Row { act, app: name } => row_act(mut app, act, name, run)
+        .RemoveConfirm => {
+            let name = std.mem.replace(mut app.models.remove_asked, "")
+            if row_of(app.session, name) is .Some(row) && offered(app, row, .Remove) {
+                model_run(mut app, .Remove { id: row.entry.id.clone() }, run)
+            }
+        }
+        .RemoveBack => app.models.remove_asked = ""
+        .CheckFiles => model_run(mut app, .CheckFiles, run)
+        .OpenAdd => {
+            app.models.form = Form {}
+            app.models.form_live = false
+            app.models.remove_asked = ""
+            app.models.view = .Add
+        }
+        .OpenList => {
+            app.models.view = .List
+            app.models.token_draft = ""
+            model_run(mut app, .CloseSearch, run)
+        }
+        .Back => app.models.view = .Form
+        .Manual => open_form(mut app, Form {})
+        .Preset { index } => pick_preset(mut app, index)
+        .SearchDraft { text } => app.models.search_draft = move text
+        .Search => {
+            let text = app.models.search_draft.trim().clone()
+            if !text.is_empty() { model_run(mut app, .Search { text }, run) }
+        }
+        .SearchClose => model_run(mut app, .CloseSearch, run)
+        .OpenRepo { repo } => model_run(mut app, .OpenRepo { repo: move repo }, run)
+        .PickFile { index } => pick_file(mut app, index)
+        .TokenDraft { text } => app.models.token_draft = move text
+        .TokenSend => {
+            let text = std.mem.replace(mut app.models.token_draft, "")
+            if !text.trim().is_empty() { model_run(mut app, .SetToken { text: text.trim().clone() }, run) }
+        }
+        .TokenRemove => model_run(mut app, .SetToken { text: "" }, run)
+        .Text { field, text } => {
+            match field {
+                .Name => app.models.form.name = move text
+                .Repo => app.models.form.repo = move text
+                .Revision => app.models.form.revision = move text
+                .Files => app.models.form.files = move text
+                .Context => app.models.form.context = move text
+                .Scaledown => app.models.form.scaledown = move text
+            }
+            follow_estimate(app.session, mut app.models.form)
+        }
+        .Gpu { name } => {
+            app.models.form.gpu = name.clone()
+            app.models.form.auto_gpu = false
+        }
+        .GpuCount { up } => {
+            let count = gpu_count(app.models.form.gpu)
+            let next = if up { count + 1 } else if count > 1 { count - 1 } else { 1 }
+            let with = gpu_with(app.models.form.gpu.split(":")[0], next)
+            if !with.is_empty() {
+                app.models.form.gpu = with
+                app.models.form.auto_gpu = false
+            }
+        }
+        .AutoGpu => {
+            app.models.form.auto_gpu = true
+            follow_estimate(app.session, mut app.models.form)
+        }
+        .Browse => {
+            let repo = app.models.form.repo.trim().clone()
+            if model_is_safe_repo(repo) {
+                app.models.view = .Add
+                app.models.search_draft = repo.clone()
+                model_run(mut app, .OpenRepo { repo }, run)
+            }
+        }
+        .Submit => submit(mut app, run)
+        .Cancel => {
+            close_form(mut app)
+            model_run(mut app, .CloseSearch, run)
+        }
+    }
+}

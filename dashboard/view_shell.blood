@@ -1,0 +1,326 @@
+// The frame: sidebar with state and navigation, and the main view with its messages.
+namespace dashboard
+
+pub const SIDEBAR_W: f32 = 224.0
+
+pub fn draw(app: App, mut v: ui.View<Msg>) {
+    let root = v.style(ui.Style { bg: .Some(ground()) })
+    v.row("root", ui.Box { h: .Fill, style: root }) { mut v =>
+        draw_sidebar(app, mut v)
+        draw_main(app, mut v)
+    }
+}
+
+pub fn page_title(p: Page) -> str {
+    match p {
+        .Chat => "Chat"
+        .Models => "Modelle"
+        .Status => "Status"
+        .Usage => "Verbrauch & Guthaben"
+        .Connections => "Verbindungen"
+        .Settings => "Einstellungen"
+    }
+}
+
+fn badge_color(s: Session) -> ui.Color {
+    if s.stopping || s.deploying || s.starting { return amber() }
+    match s.status {
+        .NotDeployed => danger_ink()
+        .Unknown | .Off => faint()
+        .Starting => amber()
+        .Ready => accent()
+    }
+}
+
+fn busy(s: Session) -> bool {
+    s.stopping || s.deploying || s.starting || s.status is .Starting
+}
+
+fn draw_sidebar(app: App, mut v: ui.View<Msg>) {
+    let s = app.session
+    let st = v.style(ui.Style { bg: .Some(surface()), pad: ui.Insets.all(14.0) })
+    v.col("side", ui.Box { w: .Fixed { pt: SIDEBAR_W }, h: .Fill, gap: 6.0, style: st }) { mut v =>
+        brand(mut v)
+        caption("model", s.model.name, mut v)
+        let pill = v.style(ui.Style { bg: .Some(raised()), pad: pad(12.0, 10.0), radius: CARD_RADIUS })
+        v.row("badge", ui.Box { gap: 8.0, align: .Center, style: pill }) { mut v =>
+            // While something runs, the spinner takes the dot's place.
+            if busy(s) { ui.kit.spinner(mut v, "spin", 14.0, badge_color(s)) }
+            let text = v.style(ui.Style { color: .Some(badge_color(s)), font: ui.Font.sized(13.0, ui.FACE_MEDIUM) })
+            let state = if busy(s) { status_text(s) } else { "● ${status_text(s)}" }
+            v.text_box("state", state, .Fill, .Hug, text)
+        }
+        let offered = actions(s)
+        // Always first and always there: usable, or only its place.
+        if offered.contains(.Stop) {
+            button("stop", "Stoppen", .Destructive, .Fill, .Stop, mut v)
+        } else {
+            let (key, text) = if s.stopping { ("waiting", "Stoppt seit ${duration_text(s.stop_seconds)}") } else { ("stop-off", "Stoppen") }
+            off_box(key, text, mut v)
+        }
+        // «Nicht mehr warten» must not be where «Starten» appears next.
+        if offered.contains(.StopWaiting) && !offered.contains(.Cancel) { v.rect("place", ui.Box { h: .Fixed { pt: 36.0 } }) }
+        for action in offered {
+            match action {
+                .Stop | .Waiting => {}
+                .Start => button("start", "Starten", .Primary, .Fill, .Start, mut v)
+                .Deploy => button("deploy", "Bereitstellen", .Primary, .Fill, .Deploy, mut v)
+                .Cancel => button("cancel", "Bereitstellen abbrechen", .Secondary, .Fill, .CancelDeploy, mut v)
+                .StopWaiting => {
+                    button("stop-waiting", "Nicht mehr warten", .Secondary, .Fill, .StopWaiting, mut v)
+                    caption("still-costs", STILL_COSTS, mut v)
+                }
+            }
+        }
+        v.rect("gap", ui.Box { h: .Fixed { pt: 8.0 } })
+        nav_item(app.page, "nav-chat", .Chat, mut v)
+        nav_item(app.page, "nav-models", .Models, mut v)
+        nav_item(app.page, "nav-status", .Status, mut v)
+        nav_item(app.page, "nav-usage", .Usage, mut v)
+        nav_item(app.page, "nav-connections", .Connections, mut v)
+        nav_item(app.page, "nav-settings", .Settings, mut v)
+        v.rect("rest", ui.Box { h: .Fill })
+        caption("hint", "«Starten» und jede Nachricht wecken den Server und kosten Geld.", mut v)
+    }
+}
+
+// The mark of assets/modal-app.svg and the name. The dot grid's lit dots point right: start.
+fn brand(mut v: ui.View<Msg>) {
+    v.row("brand", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+        let tile = v.style(ui.Style { bg: .Some(ground()), pad: ui.Insets.all(4.0), radius: FIELD_RADIUS })
+        v.col("mark", ui.Box { w: .Fixed { pt: 32.0 }, h: .Fixed { pt: 32.0 }, gap: 1.0, style: tile }) { mut v =>
+            for y in 0u64..5 {
+                v.row_ix(y, ui.Box { gap: 1.0 }) { mut v =>
+                    for x in 0u64..5 {
+                        let color = if lit(x, y) { accent() } else { rgb(0x3A3D38) }
+                        let dot = v.style(ui.Style { bg: .Some(color), radius: 2.0 })
+                        v.rect("dot-$x", ui.Box { w: .Fixed { pt: 4.0 }, h: .Fixed { pt: 4.0 }, style: dot })
+                    }
+                }
+            }
+        }
+        heading("title", "Modal", 18.0, mut v)
+    }
+}
+
+// Columns 1 to 3 of the grid hold 5, 3 and 1 dots around the middle row.
+fn lit(x: u64, y: u64) -> bool {
+    match x {
+        1 => true
+        2 => y >= 1 && y <= 3
+        3 => y == 2
+        _ => false
+    }
+}
+
+fn nav_item(current: Page, key: str, page: Page, mut v: ui.View<Msg>) {
+    let look: Look = if current == page { .NavActive } else { .Nav }
+    button(key, page_title(page), look, .Fill, .Show { page }, mut v)
+}
+
+fn draw_main(app: App, mut v: ui.View<Msg>) {
+    let s = app.session
+    let st = v.style(ui.Style { pad: ui.Insets.all(16.0) })
+    v.col("main", ui.Box { h: .Fill, gap: 12.0, style: st }) { mut v =>
+        v.row("head", ui.Box { gap: 8.0, align: .Center, min_h: 36.0 }) { mut v =>
+            heading("title", page_title(app.page), 22.0, mut v)
+            if app.page is .Chat && !s.sending && !s.chat.is_empty() {
+                button("new", "Neuer Chat", .Secondary, .Fixed { pt: 120.0 }, .NewChat, mut v)
+            }
+            // Here, so that it does not change the height of the conversation.
+            if app.page is .Chat && app.chat_top.is_some() {
+                button("latest", "Zu den neuesten", .Secondary, .Fixed { pt: 150.0 }, .ChatLatest, mut v)
+            }
+            if app.page is .Usage {
+                if s.billing.loading {
+                    ui.kit.spinner(mut v, "spin", 18.0, faint())
+                } else {
+                    button("refresh", "Aktualisieren", .Secondary, .Fixed { pt: 130.0 }, .RefreshBilling, mut v)
+                }
+                button("open", "Nutzung bei Modal öffnen", .Secondary, .Fixed { pt: 210.0 }, .OpenUsage, mut v)
+            }
+        }
+        let crowded = app.page is .Chat && v.height() < CROWDED_BELOW && shows_problem(app)
+        draw_containers(app, crowded, mut v)
+        draw_messages(app, mut v)
+        match app.page {
+            .Chat => draw_chat(app, mut v)
+            .Models => draw_models(app, mut v)
+            .Status => draw_status(s, mut v)
+            .Usage => draw_usage(s, mut v)
+            .Connections => draw_connections(app, mut v)
+            .Settings => draw_settings(app, mut v)
+        }
+    }
+}
+
+fn is_last_failure(s: Session, text: str) -> bool {
+    if s.chat.is_empty() { return false }
+    s.chat.get_view(s.chat.len() - 1) is .Some(last) && last.role is .Failure && last.text == text
+}
+
+// Room for two rows with their buttons; on «Status», where one looks for them, for nine.
+const CONTAINERS_H: f32 = 50.0
+const CONTAINERS_STATUS_H: f32 = 220.0
+// With the reason a stop failed below its row.
+const CONTAINERS_FAILED_H: f32 = 80.0
+const CONTAINERS_CROWDED_H: f32 = 22.0
+const ROW_BUTTON_H: f32 = 22.0
+const ROW_BUTTON_W: f32 = 88.0
+// Below this height, an error on the chat page leaves room for one row of the list only, and
+// the error itself gets less of it.
+const CROWDED_BELOW: f32 = 760.0
+const PROBLEM_H: f32 = 190.0
+// Low enough that the list's title may take two lines.
+const PROBLEM_CROWDED_H: f32 = 84.0
+
+// The running containers, at the top of every page. One is a fact; more than one costs more than
+// expected and is amber. A long list scrolls, so that it does not push the page away.
+fn draw_containers(app: App, crowded: bool, mut v: ui.View<Msg>) {
+    let s = app.session
+    if s.containers.is_empty() && s.containers_unsure == 0 { return }
+    let several = s.containers.len() > 1 || s.containers.is_empty()
+    let rim = if several { amber() } else { raised() }
+    let width: f32 = if several { 2.0 } else { 1.0 }
+    let st = v.style(ui.Style { bg: .Some(surface()), border: .Some(rim), border_w: width, pad: pad(12.0, if crowded { 4.0 } else { 8.0 }), radius: CARD_RADIUS })
+    let failed = false
+    for c in s.containers {
+        if !c.stop_error.is_empty() { failed = true }
+    }
+    let most = if app.page is .Status {
+        CONTAINERS_STATUS_H
+    } else if crowded {
+        CONTAINERS_CROWDED_H
+    } else if failed {
+        CONTAINERS_FAILED_H
+    } else {
+        CONTAINERS_H
+    }
+    // The window less the sidebar, the paddings of page and box, and the button.
+    let room = v.width() - SIDEBAR_W - 60.0 - ROW_BUTTON_W - 8.0
+    v.col("containers", ui.Box { gap: 4.0, style: st }) { mut v =>
+        let size: f32 = if several && !crowded { 15.0 } else { 13.0 }
+        let head = v.style(ui.Style { color: .Some(if several { amber() } else { ink() }), font: ui.Font.sized(size, ui.FACE_MEDIUM) })
+        v.text_box("title", containers_head(s, crowded), .Fill, .Hug, head)
+        if !s.containers.is_empty() {
+            v.scroll("list", ui.Box { max_h: most, gap: 2.0 }) { mut v =>
+                for i in 0..s.containers.len() {
+                    if s.containers.get_view(i) is .Some(c) {
+                        v.col("c-${c.id}", ui.Box { gap: 2.0 }) { mut v => container_row_box(c, room, mut v) }
+                    }
+                }
+            }
+        }
+        if crowded { return }
+        if !s.containers.is_empty() { caption("hint", single_stop_hint(s), mut v) }
+        let note = containers_note(s)
+        if !note.is_empty() {
+            if s.containers_stale { small("note", note, amber(), mut v) } else { caption("note", note, mut v) }
+        }
+    }
+}
+
+// One container with its button, and below it why stopping it did not work.
+fn container_row_box(c: RunningContainer, room: f32, mut v: ui.View<Msg>) {
+    v.row("line", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        small("row", fitted_row(c, room, mut v), ink(), mut v)
+        let w: ui.Sizing = .Fixed { pt: ROW_BUTTON_W }
+        match c.stop {
+            .Idle => sized_button("stop", "Stoppen", .Destructive, w, ROW_BUTTON_H, 12.0, .StopContainer { id: c.id.clone() }, mut v)
+            .Queued => row_state("queued", "Wartet …", w, mut v)
+            .Stopping => row_state("stopping", "Stoppt …", w, mut v)
+            .WithApp => row_state("with-app", "App stoppt …", w, mut v)
+        }
+    }
+    if !c.stop_error.is_empty() { small("error", c.stop_error, danger_ink(), mut v) }
+}
+
+// Where the button was: nothing to press.
+fn row_state(key: str, text: str, w: ui.Sizing, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { color: .Some(amber()), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
+    v.text_box(key, text, w, .Hug, st)
+}
+
+// The row on one line: a model's long name is cut off as far as needed, and where that is not
+// enough, the rest is put more briefly.
+fn fitted_row(c: RunningContainer, room: f32, mut v: ui.View<Msg>) -> str {
+    let font = ui.Font.sized(12.0, ui.FACE_REGULAR)
+    let full = container_text(c)
+    if v.measure_text(full, font) <= room { return full }
+    let brief = false
+    let shorter = c.clone()
+    loop (end: u64 = c.model.len()) {
+        let cut = if end > 0 { c.model.floor_char_boundary(end - 1) } else { 0 }
+        shorter.model = "${c.model[0..cut]}…"
+        let text = row_text(shorter, brief)
+        if v.measure_text(text, font) <= room { return text }
+        if cut == 0 {
+            if brief { return text }
+            brief = true
+            continue(c.model.len())
+        }
+        continue(cut)
+    }
+}
+
+// Whether the current problem gets its box or red text above the page. On the chat page, what the
+// conversation says is not repeated.
+fn shows_problem(app: App) -> bool {
+    let problem = problem_text(app.session)
+    !problem.is_empty() && !(app.page is .Chat && is_last_failure(app.session, problem))
+}
+
+// Errors and progress, at the top of every page.
+fn draw_messages(app: App, mut v: ui.View<Msg>) {
+    let s = app.session
+    let problem = problem_text(s)
+    // On the chat page an error is small red text, and what the conversation says is not repeated.
+    let chat = app.page is .Chat
+    if shows_problem(app) {
+        let boxed = if chat { v.style(ui.Style {}) } else { alarm(pad(12.0, 10.0), mut v) }
+        let (main, between) = problem_parts(problem)
+        // The headline and the last lines come first and fit; only what came before them may need
+        // scrolling, so that long output does not push the page away.
+        let listed = !s.containers.is_empty() || s.containers_unsure > 0
+        let most = if chat && listed && v.height() < CROWDED_BELOW { PROBLEM_CROWDED_H } else { PROBLEM_H }
+        v.scroll("problem", ui.Box { max_h: most, gap: 6.0, style: boxed }) { mut v =>
+            if chat { small("text", main, danger_ink(), mut v) } else { line("text", main, mut v) }
+            if !between.is_empty() {
+                caption("earlier", "Davor:", mut v)
+                if chat { small("between", between, danger_ink(), mut v) } else { line("between", between, mut v) }
+            }
+        }
+    }
+    // The settings page has the key card itself.
+    let hint = key_hint(s.key)
+    if !hint.is_empty() && !(app.page is .Settings) {
+        v.row("keyhint", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            // A refused message already says it in the box above.
+            if problem == NOTICE_NO_KEY || problem == NOTICE_BAD_KEY {
+                v.rect("space", ui.Box { h: .Fixed { pt: 1.0 } })
+            } else {
+                colored("text", hint, danger_ink(), mut v)
+            }
+            button("open-settings", "Einstellungen öffnen", .Secondary, .Fixed { pt: 180.0 }, .Show { page: .Settings }, mut v)
+        }
+    }
+    for row in running_others(s) {
+        v.row("other-${row.entry.app}", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            colored("text", other_text(row), amber(), mut v)
+            if !row.stopping {
+                button("stop", "Stoppen", .Destructive, .Fixed { pt: 100.0 }, .StopOther { app: row.entry.app.clone() }, mut v)
+            } else if row.stop_seconds >= STOP_PATIENCE_S {
+                button("stop-waiting", "Nicht mehr warten", .Secondary, .Fixed { pt: 170.0 }, .StopOtherWaiting { app: row.entry.app.clone() }, mut v)
+            }
+        }
+    }
+    let progress = progress_text(s)
+    if !progress.is_empty() {
+        v.row("progress", ui.Box { gap: 8.0 }) { mut v =>
+            ui.kit.spinner(mut v, "spin", 16.0, amber())
+            colored("text", progress, amber(), mut v)
+        }
+    }
+    let notice = notice_text(s)
+    if !notice.is_empty() { colored("notice", notice, amber(), mut v) }
+}

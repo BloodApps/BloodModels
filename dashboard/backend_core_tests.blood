@@ -1,0 +1,1260 @@
+const LIST_ONE: str = r#"[{"container_id":"ta-1","app_id":"ap-1","app_name":"qwen4-35b","start_time":"2026-12-28 17:00:00+01:00","neu":{"x":[1]}}]"#
+const LIST_PENDING: str = r#"[{"container_id":"ta-1","app_id":"ap-1","app_name":"qwen4-35b","start_time":null}]"#
+const LIST_TWO: str = r#"[{"container_id":"ta-1","app_id":"ap-1","app_name":"qwen4-35b","start_time":"2026-12-28 17:00:00+01:00"},{"container_id":"ta-2","app_id":"ap-1","app_name":"qwen4-35b","start_time":"2026-12-28 17:00:10+01:00"}]"#
+// 2026-12-28 16:00:00 UTC
+const T0: i64 = 1798473600
+
+priv fn blank_session() -> Session needs { std.sys.Env } { session_new() }
+
+/// The default app, known to be deployed as ap-1.
+priv fn deployed_track() -> Track { Track { app_ids: ["ap-1"] } }
+
+priv fn out(stdout: str) -> JobResult { .Exited { code: 0, stdout: stdout.clone() } }
+
+priv fn is_off(s: Session) -> bool { s.status is .Off }
+priv fn is_starting(s: Session) -> bool { s.status is .Starting }
+priv fn is_ready(s: Session) -> bool { s.status is .Ready }
+
+priv fn list_at(mut s: Session, mut t: Track, json: str, at_s: u64) {
+    t.list_began_ns = after(0, at_s)
+    on_list(mut s, mut t, out(json), after(0, at_s), T0 + at_s.to_i64())
+    refresh(mut s, t, after(0, at_s), T0 + at_s.to_i64())
+}
+
+test "container list: other apps are skipped, null and odd start times are kept" {
+    let found = parse_containers(r#"[
+        {"container_id":"ta-9","app_id":"ap-2","app_name":"mein-modell","start_time":null},
+        {"container_id":"ta-1","app_id":"ap-1","app_name":"qwen4-35b","start_time":"2026-12-28 17:00:00+01:00"},
+        {"container_id":"ta-2","app_id":"ap-1","app_name":"qwen4-35b","start_time":null},
+        {"container_id":"ta-3","app_id":"ap-1","app_name":"qwen4-35b","start_time":"Pending"}]"#, ["ap-1"])?
+    assert found.len() == 3
+    assert found[0].id == "ta-1"
+    assert found[0].start_s == .Some(T0)
+    assert found[1].start_s.is_none()
+    assert found[2].start_s.is_none()
+    assert parse_containers("[]", ["ap-1"])?.is_empty()
+}
+
+test "container list: an id that could be an option is dropped, garbage fails" {
+    assert parse_containers(r#"[{"container_id":"--all","app_id":"ap-1","app_name":"qwen4-35b","start_time":null}]"#, ["ap-1"])?.is_empty()
+    assert (try parse_containers("Error: not logged in", ["ap-1"])).is_err()
+    assert (try parse_containers("", ["ap-1"])).is_err()
+}
+
+test "start time" {
+    assert parse_start_time("2026-12-28 16:00:00+00:00") == .Some(T0)
+    assert parse_start_time("").is_none()
+    assert parse_start_time("gestern").is_none()
+}
+
+test "amounts from the environment" {
+    assert parse_amount(" 2.5 ") == .Some(2.5)
+    assert parse_amount("0") == .Some(0.0)
+    assert parse_amount("-1").is_none()
+    assert parse_amount("2,5").is_none()
+    assert parse_amount("nan").is_none()
+    assert parse_amount("inf").is_none()
+    assert parse_amount("").is_none()
+}
+
+test "curl config escapes and carries the request" {
+    assert curl_quote("a\"b\\c\nd\r\t") == "a\\\"b\\\\c\\nd\\r\\t"
+    let c = curl_config("http://x/health", "k\"1", "", 30)
+    assert c.contains("url = \"http://x/health\"\n")
+    assert c.contains("header = \"Authorization: Bearer k\\\"1\"\n")
+    assert c.contains("max-time = 30\n")
+    assert c.contains("write-out = \"\\n%{http_code}\"\n")
+    assert !c.contains("data-binary")
+    assert curl_config("http://x", "k", "{\"a\":\"\\n\"}", 30).contains("data-binary = \"{\\\"a\\\":\\\"\\\\n\\\"}\"\n")
+}
+
+test "http classification" {
+    assert classify_http(out("a\nb\n200")) is .Answer { status: 200, body: "a\nb" }
+    assert classify_http(out("\n503")) is .Answer { status: 503, body: "" }
+    assert classify_http(out("\n000")) is .Unreachable
+    assert classify_http(out("")) is .Unreachable
+    assert classify_http(.Exited { code: 28, stdout: "\n000" }) is .TimedOut
+    assert classify_http(.Exited { code: 7, stdout: "\n000" }) is .Unreachable
+    assert classify_http(.Exited { code: 60, stdout: "\n000" }) is .CurlError { code: 60 }
+    assert classify_http(.TimedOut) is .TimedOut
+    assert classify_http(.NotFound) is .NoCurl
+}
+
+test "health verdicts" {
+    assert health_verdict(.Answer { status: 200, body: "" }) is .Ready
+    assert health_verdict(.Answer { status: 503, body: "no upstreams available" }) is .Retry { .. }
+    assert health_verdict(.Answer { status: 502, body: "" }) is .Retry { .. }
+    assert health_verdict(.Unreachable) is .Retry { .. }
+    assert health_verdict(.TimedOut) is .Retry { .. }
+    assert health_verdict(.Answer { status: 401, body: "" }) is .GiveUp { .. }
+    assert health_verdict(.Answer { status: 404, body: "" }) is .GiveUp { .. }
+    assert health_verdict(.NoCurl) is .GiveUp { .. }
+}
+
+test "chat body has only user and assistant lines and survives a round trip" {
+    let odd = "Grüsse \"du\"\n\\ 😀\t"
+    let chat = [Line { role: .User, text: odd.clone() }, Line { role: .Assistant, text: "ja" }, Line { role: .User, text: "weiter" }]
+    let back = std.json.decode<ChatRequest>(chat_body(chat, "m"))?
+    assert back.messages.len() == 3
+    assert back.messages[0].role == "user"
+    assert back.messages[0].content == odd
+    assert back.messages[1].role == "assistant"
+    assert back.stream && back.stream_options.include_usage
+}
+
+test "a question that failed is not sent again" {
+    let chat = [
+        Line { role: .User, text: "Frage 1" },
+        Line { role: .Failure, text: "kaputt" },
+        Line { role: .User, text: "Frage 2" },
+        Line { role: .Assistant, text: "ja" },
+        Line { role: .User, text: "Frage 3" },
+        Line { role: .Failure, text: "kaputt" },
+        Line { role: .User, text: "Frage 3" },
+    ]
+    let back = std.json.decode<ChatRequest>(chat_body(chat, "m"))?
+    let sent: Vec<str> = []
+    for m in back.messages { sent.push(m.content.clone()) }
+    assert sent == ["Frage 2", "ja", "Frage 3"]
+}
+
+test "every other chat answer is a German failure text without the server's words" {
+    let read = Reply { events: true, complete: true, content: "geheim" }
+    assert chat_problem(.Answer { status: 200, body: "" }, read, 1) == ""
+    let cases: Vec<(Http, str)> = [
+        (.Answer { status: 400, body: "geheim" }, "zu lang (Kontext: 70000 Tokens)"),
+        (.Answer { status: 401, body: "geheim" }, "401"),
+        (.Answer { status: 503, body: "geheim" }, "503"),
+        (.Answer { status: 500, body: "geheim" }, "500"),
+        (.Answer { status: 200, body: "geheim" }, "nicht lesbar"),
+        (.TimedOut, "rechtzeitig"),
+        (.Unreachable, "nicht erreichbar"),
+        (.NoCurl, "curl"),
+        (.CurlError { code: 3 }, "curl-Fehler 3"),
+    ]
+    for c in cases {
+        let problem = chat_problem(c.0, Reply {}, 70000)
+        assert problem.contains(c.1)
+        assert !problem.contains("geheim")
+        assert !problem.contains("ß")
+    }
+    let streams: Vec<(Reply, str)> = [
+        (Reply { events: true, errored: true, content: "geheim" }, CHAT_FAILED_IN_STREAM),
+        (Reply { events: true, content: "geheim" }, CHAT_INCOMPLETE),
+        (Reply { events: true, complete: true, unreadable: true }, CHAT_UNREADABLE),
+        (Reply { events: true, complete: true, reasoning: "hm" }, "Das Modell hat eine leere Antwort geliefert."),
+    ]
+    for c in streams {
+        assert chat_problem(.Answer { status: 200, body: "" }, c.0, 1) == c.1
+        assert !c.1.contains("ß")
+    }
+}
+
+test "start: 503 waits, 200 ends the health loop and the container is ready" {
+    provide { std.sys.Env.Empty } {
+        let s = blank_session()
+        let t = deployed_track()
+        begin_start(mut s, mut t, 0)
+        refresh(mut s, t, 0, T0)
+        assert is_starting(s)
+        on_health(mut s, mut t, out("no upstreams available\n503"), after(0, 1))
+        assert s.starting
+        assert t.next_health_ns == after(0, 6)
+        list_at(mut s, mut t, LIST_ONE, 5)
+        assert is_starting(s)
+        on_health(mut s, mut t, out("{\"status\":\"ok\"}\n200"), after(0, 7))
+        refresh(mut s, t, after(0, 7), T0 + 7)
+        assert !s.starting
+        assert is_ready(s)
+        assert s.notice == ""
+    }
+}
+
+test "start: a wrong key ends it with a notice" {
+    provide { std.sys.Env.Empty } {
+        let s = blank_session()
+        let t = deployed_track()
+        begin_start(mut s, mut t, 0)
+        on_health(mut s, mut t, out("\n401"), 1)
+        assert !s.starting
+        assert s.wake_error == NOTICE_BAD_KEY
+    }
+}
+
+test "ready before the container is listed: an older list does not undo it, a newer empty one does" {
+    provide { std.sys.Env.Empty } {
+        let s = blank_session()
+        let t = deployed_track()
+        note_served(mut t, after(0, 10))
+        t.list_began_ns = after(0, 9)
+        on_list(mut s, mut t, out("[]"), after(0, 11), T0)
+        refresh(mut s, t, after(0, 11), T0)
+        assert is_ready(s)
+        let later = t.clone()
+        list_at(mut s, mut later, "[]", 15)
+        assert is_off(s)
+        list_at(mut s, mut t, LIST_ONE, 15)
+        assert is_ready(s)
+    }
+}
+
+test "readiness belongs to one container and is forgotten with it" {
+    provide { std.sys.Env.Empty } {
+        let s = blank_session()
+        let t = deployed_track()
+        list_at(mut s, mut t, LIST_ONE, 0)
+        assert is_starting(s)
+        note_served(mut t, 1)
+        refresh(mut s, t, 1, T0)
+        assert is_ready(s)
+        list_at(mut s, mut t, "[]", 5)
+        assert is_off(s)
+        list_at(mut s, mut t, LIST_ONE, 10)
+        assert is_starting(s)
+    }
+}
+
+test "a found container becomes ready through its log only" {
+    provide { std.sys.Env.Empty } {
+        let s = blank_session()
+        let t = deployed_track()
+        list_at(mut s, mut t, LIST_PENDING, 0)
+        assert logs_candidate(s, t).is_none()
+        list_at(mut s, mut t, LIST_ONE, 5)
+        assert logs_candidate(s, t) == .Some("ta-1")
+        t.logs_id = "ta-1"
+        on_logs(mut t, out(""))
+        on_logs(mut t, out("no match for \"listening on\""))
+        on_logs(mut t, .TimedOut)
+        refresh(mut s, t, 0, T0)
+        assert is_starting(s)
+        on_logs(mut t, out("main: server is listening\non http://0.0.0.0:8000\n"))
+        refresh(mut s, t, 0, T0)
+        assert is_ready(s)
+        assert logs_candidate(s, t).is_none()
+    }
+}
+
+test "the log of llama.cpp proves readiness, in the current wording and in the old one" {
+    provide { std.sys.Env.Empty } {
+        for line in [
+            "2.07.200.483 I srv  server_on_li: listening on http://0.0.0.0:8000\n",
+            "2.07.200.483 I srv  server_on_li: listening\non http://0.0.0.0:8000\n",
+            "main: server is listening on http://0.0.0.0:8000\n",
+        ] {
+            let s = blank_session()
+            let t = deployed_track()
+            list_at(mut s, mut t, LIST_ONE, 0)
+            t.logs_id = "ta-1"
+            on_logs(mut t, out(line))
+            refresh(mut s, t, 0, T0)
+            assert is_ready(s)
+        }
+    }
+}
+
+test "a failing list keeps the status and says so until it works again" {
+    provide { std.sys.Env.Empty } {
+        let s = blank_session()
+        let t = deployed_track()
+        list_at(mut s, mut t, LIST_ONE, 0)
+        note_served(mut t, 1)
+        for r in [JobResult.Exited { code: 1, stdout: "" }, .TimedOut, .Broken, out("kein JSON")] {
+            on_list(mut s, mut t, r, after(0, 5), T0 + 5)
+            refresh(mut s, t, after(0, 5), T0 + 5)
+            assert is_ready(s)
+            assert s.notice == NOTICE_LIST_FAILED
+        }
+        on_list(mut s, mut t, .NotFound, after(0, 5), T0 + 5)
+        assert s.notice == NOTICE_NO_MODAL
+        list_at(mut s, mut t, LIST_ONE, 10)
+        assert s.notice == ""
+    }
+}
+
+priv fn streamed(content: str) -> str {
+    "data: {\"choices\":[{\"delta\":{\"content\":\"$content\"},\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":7},\"timings\":{\"predicted_per_second\":20.5}}\n\ndata: [DONE]\n\n\n200"
+}
+
+test "chat: a 503 is tried again while the model loads, until the start limit" {
+    provide { std.sys.Env.Empty } {
+        let s = blank_session()
+        let t = deployed_track()
+        queue_chat(mut s, mut t, "Hallo", 0)
+        begin_chat(mut s, mut t, after(0, 1))
+        on_chat(mut s, mut t, out("no upstreams available\n503"), after(0, 2))
+        assert s.sending && t.loading && t.retry_ns is .Some(_) && s.chat.len() == 1
+        assert s.metrics.failures == 0
+        begin_chat(mut s, mut t, after(0, 7))
+        assert s.metrics.requests == 1
+        on_chat_data(mut s, mut t, std.bytes.of_str("data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"hm\"}}]}\n\n"), after(0, 8))
+        assert s.chat.len() == 2 && s.chat[1].reasoning == "hm" && s.chat[1].text == "" && !t.loading
+        on_chat(mut s, mut t, out(streamed("hoi")), after(0, 9))
+        assert !s.sending && s.chat[1].text == "hoi" && s.chat[1].reasoning == "hm"
+        assert s.metrics.failures == 0 && s.metrics.last_prompt_tokens == 5
+
+        queue_chat(mut s, mut t, "weiter", after(0, 10))
+        begin_chat(mut s, mut t, after(0, 10))
+        on_chat(mut s, mut t, out("loading\n503"), after(0, 10 + START_LIMIT_S))
+        assert !s.sending && t.retry_ns.is_none() && s.wake_error.contains("503")
+        assert s.metrics.requests == 2 && s.metrics.failures == 1
+    }
+}
+
+test "chat: cancel keeps what has arrived; a waiting message goes back to the input" {
+    provide { std.sys.Env.Empty } {
+        let s = blank_session()
+        let t = deployed_track()
+        queue_chat(mut s, mut t, "Hallo", 0)
+        cancel_chat(mut s, mut t)
+        assert !s.sending && s.chat.is_empty() && s.returned_draft == "Hallo"
+        queue_chat(mut s, mut t, "Hallo", 1)
+        begin_chat(mut s, mut t, 1)
+        on_chat_data(mut s, mut t, std.bytes.of_str("data: {\"choices\":[{\"delta\":{\"content\":\"ha\"}}]}\n\n"), 2)
+        cancel_chat(mut s, mut t)
+        assert !s.sending && s.chat.len() == 3 && s.chat[1].text == "ha"
+        assert s.chat[2].role is .Notice && s.metrics.failures == 0
+    }
+}
+
+test "chat: reasoning is never sent, nor an answer of nothing but reasoning" {
+    let chat = [
+        Line { role: .User, text: "1" },
+        Line { role: .Assistant, text: "a", reasoning: "geheim" },
+        Line { role: .User, text: "2" },
+        Line { role: .Assistant, text: "", reasoning: "geheim" },
+        Line { role: .Notice, text: CHAT_CANCELLED },
+        Line { role: .User, text: "3" },
+    ]
+    let body = chat_body(chat, "m")
+    assert !body.contains("geheim")
+    let back = std.json.decode<ChatRequest>(body)?
+    let sent: Vec<str> = []
+    for m in back.messages { sent.push(m.content.clone()) }
+    assert sent == ["1", "a", "3"]
+}
+
+test "chat: a reply proves readiness and fills the metrics, a 503 takes readiness back" {
+    provide { std.sys.Env.Empty } {
+        let s = blank_session()
+        let t = deployed_track()
+        list_at(mut s, mut t, LIST_ONE, 0)
+        begin_chat(mut s, mut t, after(0, 1))
+        on_chat(mut s, mut t, out(streamed("hoi")), after(0, 3))
+        refresh(mut s, t, after(0, 3), T0 + 3)
+        assert is_ready(s)
+        assert !s.sending
+        assert s.metrics.requests == 1
+        assert s.metrics.failures == 0
+        assert s.metrics.last_reply_seconds == 2.0
+        assert s.metrics.last_tokens_per_second == 20.5
+        begin_chat(mut s, mut t, after(0, 4))
+        on_chat(mut s, mut t, out("no upstreams available\n503"), after(0, 5))
+        assert s.sending
+        cancel_chat(mut s, mut t)
+        refresh(mut s, t, after(0, 5), T0 + 5)
+        assert is_starting(s)
+        assert s.metrics.requests == 2
+        assert s.metrics.failures == 0
+        assert s.metrics.prompt_tokens == 5
+        assert s.metrics.completion_tokens == 7
+        assert s.chat.len() == 2
+        assert s.chat[1].role is .Notice
+    }
+}
+
+test "stop: every container is queued once, a failed stop is tried again, the empty list ends it" {
+    provide { std.sys.Env.Empty } {
+        let s = blank_session()
+        let t = deployed_track()
+        list_at(mut s, mut t, LIST_TWO, 0)
+        begin_stop(mut s, mut t, after(0, 1))
+        list_at(mut s, mut t, LIST_TWO, 2)
+        assert t.stop_queue == ["ta-1", "ta-2"]
+        t.stop_sent = move t.stop_queue
+        t.stop_queue = []
+        list_at(mut s, mut t, LIST_TWO, 3)
+        assert t.stop_queue.is_empty()
+        on_stop(mut t, "ta-1", out(""), after(0, 4))
+        on_stop(mut t, "ta-2", .Exited { code: 1, stdout: "" }, after(0, 4))
+        list_at(mut s, mut t, LIST_TWO, 5)
+        assert t.stop_queue == ["ta-2"]
+        assert s.stopping
+        list_at(mut s, mut t, "[]", 6)
+        assert !s.stopping
+        assert is_off(s)
+        assert s.notice == NOTICE_STOPPED_GUARDING
+    }
+}
+
+test "stop ends with the first empty list, and a container that appears late is stopped too" {
+    provide { std.sys.Env.Empty } {
+        let s = blank_session()
+        let t = deployed_track()
+        begin_start(mut s, mut t, 0)
+        s.sending = true
+        begin_stop(mut s, mut t, 0)
+        refresh(mut s, t, 0, T0)
+        assert s.stopping && !s.starting && !s.sending
+        assert s.stop_detail == DETAIL_LOOKING
+        assert s.chat[0].text == CHAT_ABORTED
+        list_at(mut s, mut t, "[]", 1)
+        assert !s.stopping
+        assert s.notice == NOTICE_STOPPED_GUARDING
+        list_at(mut s, mut t, LIST_PENDING, 120)
+        assert s.stopping
+        assert s.stop_seconds == 0
+        assert t.stop_queue == ["ta-1"]
+        assert unfinished_stops(t) == ["ta-1"]
+        list_at(mut s, mut t, "[]", 125)
+        assert !s.stopping
+        list_at(mut s, mut t, LIST_ONE, STOP_GUARD_S)
+        assert !s.stopping
+        assert t.stop_queue.is_empty()
+    }
+}
+
+/// Stands for the command that `launch_due` starts for the first id in the queue.
+priv fn answer_stop(mut t: Track, r: JobResult, at_s: u64) -> str {
+    let id = t.stop_queue.remove(0) ?? ""
+    t.stop_sent.push(id.clone())
+    on_stop(mut t, id, r, after(0, at_s))
+    id
+}
+
+test "a known container is stopped without waiting for a list, and again while it stays" {
+    provide { std.sys.Env.Empty } {
+        let s = blank_session()
+        let t = deployed_track()
+        list_at(mut s, mut t, LIST_PENDING, 0)
+        begin_stop(mut s, mut t, after(0, 1))
+        assert t.stop_queue == ["ta-1"]
+        assert answer_stop(mut t, out(""), 2) == "ta-1"
+        list_at(mut s, mut t, LIST_ONE, 1 + STOP_AGAIN_S)
+        assert t.stop_queue.is_empty()
+        assert s.stop_detail == DETAIL_ENDING
+        list_at(mut s, mut t, LIST_ONE, 2 + STOP_AGAIN_S)
+        assert t.stop_queue == ["ta-1"]
+        // Queued, but not twice.
+        list_at(mut s, mut t, LIST_ONE, 4 + STOP_AGAIN_S)
+        assert t.stop_queue == ["ta-1"]
+        assert s.stop_detail == DETAIL_SENDING
+        // Hours later it is still progress, not a failure.
+        assert answer_stop(mut t, out(""), 20) == "ta-1"
+        list_at(mut s, mut t, LIST_ONE, 7200)
+        assert s.stopping
+        assert s.stop_seconds == 7199
+        assert !is_stop_hopeless(t, after(0, 7200))
+        assert s.stop_error == ""
+    }
+}
+
+test "a failing stop command shows its own words, is repeated and then given up" {
+    provide { std.sys.Env.Empty } {
+        let s = blank_session()
+        let t = deployed_track()
+        let refused = JobResult.Exited { code: 1, stdout: "", stderr: "\u{1b}[31mPermission denied\u{1b}[0m\n" }
+        list_at(mut s, mut t, LIST_ONE, 0)
+        begin_stop(mut s, mut t, 0)
+        let _ = answer_stop(mut t, refused, 1)
+        assert s.stop_error == ""
+        list_at(mut s, mut t, LIST_ONE, 2)
+        assert s.stop_error.ends_with("wird wiederholt: Permission denied")
+        assert t.stop_queue == ["ta-1"]
+        let _ = answer_stop(mut t, refused, STOP_FAILING_LIMIT_S)
+        assert !is_stop_hopeless(t, after(0, STOP_FAILING_LIMIT_S))
+        assert is_stop_hopeless(t, after(0, STOP_FAILING_LIMIT_S + 1))
+        give_up_stop(mut s, mut t)
+        list_at(mut s, mut t, LIST_ONE, 100)
+        assert !s.stopping
+        assert s.stop_error.contains("Permission denied")
+        assert s.stop_error.contains(STILL_COSTS) && s.stop_error.ends_with("«modal app stop qwen4-35b --yes».")
+        list_at(mut s, mut t, "[]", 105)
+        assert s.stop_error == ""
+    }
+}
+
+test "a stop command that works after a failure clears the error" {
+    provide { std.sys.Env.Empty } {
+        let s = blank_session()
+        let t = deployed_track()
+        list_at(mut s, mut t, LIST_ONE, 0)
+        begin_stop(mut s, mut t, 0)
+        let _ = answer_stop(mut t, .TimedOut, 1)
+        list_at(mut s, mut t, LIST_ONE, 2)
+        assert s.stop_error.contains("nicht rechtzeitig")
+        let _ = answer_stop(mut t, .Exited { code: 1, stdout: "", stderr: "Container 'ta-1' is already stopped." }, 3)
+        list_at(mut s, mut t, LIST_ONE, 4)
+        assert s.stop_error == ""
+        assert s.stopping
+    }
+}
+
+test "output of modal becomes plain lines" {
+    let text = "\u{1b}[2K\u{1b}[1mBuilding\u{1b}[0m 1\rBuilding 2\n\n\u{1b}]8;;http://x\u{7}link\u{1b}]8;;\u{1b}\\\n╭─ Error ─────╮\n│ Grüezi\t1    │\n╰─────────────╯\n"
+    assert plain_lines(text) == ["Building 1", "Building 2", "link", "Error", "Grüezi 1"]
+    assert tail_text(text, 2) == "Error\nGrüezi 1"
+    assert tail_text("", 2) == ""
+    assert plain_lines("\u{1b}").is_empty()
+    assert plain_lines("\u{1b}[31").is_empty()
+    let long = ""
+    for _ in 0..400 { long.push("ü") }
+    assert std.text.char_count(tail_text(long, 1)) == 301
+}
+
+test "a deploy ends with the output's tail or with a new look at the app list" {
+    provide { std.sys.Env.Empty } {
+        let s = blank_session()
+        let t = deployed_track()
+        on_apps(mut s, mut t, out("[]"))
+        begin_deploy(mut s, mut t, after(0, 10))
+        refresh(mut s, t, after(0, 75), T0)
+        assert s.deploying
+        assert s.deploy_seconds == 65
+        on_deploy(mut s, mut t, .Exited { code: 1, stdout: "" }, "Schritt 1\nToken missing\n", after(0, 80))
+        refresh(mut s, t, after(0, 80), T0)
+        assert !s.deploying && s.deploy_seconds == 0
+        assert s.status is .NotDeployed
+        assert s.deploy_error.ends_with("Schritt 1\nToken missing")
+        assert t.next_apps_ns == after(0, 80)
+        begin_deploy(mut s, mut t, after(0, 90))
+        assert s.deploy_error == ""
+        on_deploy(mut s, mut t, out(""), "App deployed", after(0, 95))
+        refresh(mut s, t, after(0, 95), T0)
+        assert !(s.status is .NotDeployed)
+        assert s.notice == NOTICE_DEPLOYED
+        assert t.next_apps_ns == after(0, 95)
+        begin_start(mut s, mut t, after(0, 96))
+        assert s.notice == ""
+    }
+}
+
+test "the data folder is the set one, else modal in the home folder" {
+    assert project_candidates("", "/home/u") == ["/home/u/modal"]
+    assert project_candidates("  ", "/home/u") == ["/home/u/modal"]
+    assert project_candidates("", "") == []
+    assert project_candidates("", "relativ") == []
+    assert project_candidates(" /anders ", "/home/u") == ["/anders"]
+}
+
+test "a missing data folder points to install.sh" {
+    assert no_project_text(["/home/u/modal"]).contains("Gesucht in: /home/u/modal. «./install.sh»")
+    assert no_project_text([]).contains("HOME ist nicht gesetzt")
+}
+
+test "a start or a message after a stop protects the new container" {
+    provide { std.sys.Env.Empty } {
+        for by_chat in [true, false] {
+            let s = blank_session()
+            let t = deployed_track()
+            begin_stop(mut s, mut t, 0)
+            list_at(mut s, mut t, "[]", 1)
+            assert !s.stopping
+            if by_chat { begin_chat(mut s, mut t, after(0, 2)) } else { begin_start(mut s, mut t, after(0, 2)) }
+            list_at(mut s, mut t, LIST_ONE, 5)
+            assert !s.stopping
+            assert t.stop_queue.is_empty()
+            assert unfinished_stops(t).is_empty()
+        }
+    }
+}
+
+/// One listed container with this id.
+priv fn one(id: str) -> str { "[{\"container_id\":\"$id\",\"app_id\":\"ap-1\",\"app_name\":\"qwen4-35b\",\"start_time\":null}]" }
+
+test "a container that comes back after a stop command ends the whole app" {
+    provide { std.sys.Env.Empty } {
+        // With the old container still listed or gone, during the Stop or within its guard time.
+        for (between, both) in [(false, false), (true, false), (false, true)] {
+            let s = blank_session()
+            let t = deployed_track()
+            list_at(mut s, mut t, one("ta-1"), 0)
+            begin_stop(mut s, mut t, after(0, 1))
+            assert answer_stop(mut t, out(""), 2) == "ta-1"
+            if between {
+                list_at(mut s, mut t, "[]", 3)
+                assert !s.stopping && t.app_stop is .Idle
+            }
+            list_at(mut s, mut t, if both { LIST_TWO } else { one("ta-2") }, 8)
+            assert s.stopping && is_app_stop_open(t)
+            assert s.stop_detail == DETAIL_APP_STOP
+            // Failing container stops do not end the Stop now.
+            t.stop_failing_ns = .Some(0)
+            assert !is_stop_hopeless(t, after(0, 1000))
+            t.stop_failing_ns = .None
+            // Sent, and more containers come meanwhile: nothing ends and nothing is sent twice.
+            t.app_stop = .Running
+            list_at(mut s, mut t, one("ta-3"), 10)
+            list_at(mut s, mut t, "[]", 12)
+            assert s.stopping && t.app_stop is .Running
+            on_app_stop(mut s, mut t, out(""), after(0, 14))
+            refresh(mut s, t, after(0, 14), T0 + 14)
+            assert s.status is .NotDeployed && s.stop_detail == DETAIL_APP_STOPPED
+            assert !is_app_stop_open(t) && unfinished_stops(t).is_empty()
+            list_at(mut s, mut t, one("ta-3"), 16)
+            assert s.stopping
+            list_at(mut s, mut t, "[]", 18)
+            assert !s.stopping && s.notice == NOTICE_APP_STOPPED && s.stop_error == ""
+            // Nothing of it is left to stop what a new deployment brings.
+            list_at(mut s, mut t, one("ta-4"), 30)
+            assert !s.stopping && t.stop_queue.is_empty()
+        }
+    }
+}
+
+test "a failed app stop says how to do it by hand and is tried again" {
+    provide { std.sys.Env.Empty } {
+        let s = blank_session()
+        let t = deployed_track()
+        list_at(mut s, mut t, one("ta-1"), 0)
+        begin_stop(mut s, mut t, 0)
+        let _ = answer_stop(mut t, out(""), 1)
+        list_at(mut s, mut t, one("ta-2"), 2)
+        t.app_stop = .Running
+        on_app_stop(mut s, mut t, .Exited { code: 1, stdout: "", stderr: "Connection lost" }, after(0, 3))
+        assert t.app_stop is .Due { at_ns } && at_ns == after(0, 3 + STOP_AGAIN_S)
+        list_at(mut s, mut t, "[]", 4)
+        assert s.stopping && is_app_stop_open(t)
+        assert s.stop_error.contains("Connection lost") && s.stop_error.contains(STILL_COSTS)
+        assert s.stop_error.contains("«modal app stop qwen4-35b --yes»")
+        abandon_stop(mut s, mut t, after(0, STOP_PATIENCE_S))
+        assert !s.stopping && !is_app_stop_open(t)
+        assert s.stop_error.contains("modal app stop qwen4-35b --yes")
+    }
+}
+
+test "no whole app is stopped for one container, for unsure ones or after a new start" {
+    provide { std.sys.Env.Empty } {
+        let s = blank_session()
+        let t = deployed_track()
+        list_at(mut s, mut t, one("ta-1"), 0)
+        begin_stop(mut s, mut t, 0)
+        let _ = answer_stop(mut t, out(""), 1)
+        list_at(mut s, mut t, one("ta-1"), 2)
+        list_at(mut s, mut t, "[]", 3)
+        assert !s.stopping && t.app_stop is .Idle && s.notice == NOTICE_STOPPED_GUARDING
+        // One that nobody could attribute at first may be a download.
+        on_unsure(mut s, mut t, ["ta-d"], after(0, 4))
+        list_at(mut s, mut t, one("ta-d"), 5)
+        assert s.stopping && t.app_stop is .Idle
+        list_at(mut s, mut t, "[]", 6)
+        // A new start releases all of it.
+        begin_start(mut s, mut t, after(0, 7))
+        list_at(mut s, mut t, one("ta-2"), 8)
+        assert !s.stopping && t.app_stop is .Idle && t.accepted_ns.is_none()
+        // And without a Stop there is nothing to escalate.
+        list_at(mut s, mut t, one("ta-3"), 9)
+        assert !s.stopping && t.app_stop is .Idle
+    }
+}
+
+test "a container that appears after the guard time ends a stop that has nothing left" {
+    provide { std.sys.Env.Empty } {
+        let s = blank_session()
+        let t = deployed_track()
+        list_at(mut s, mut t, one("ta-1"), 0)
+        begin_stop(mut s, mut t, 0)
+        let _ = answer_stop(mut t, .TimedOut, 1)
+        expire_guard(mut s, mut t, after(0, STOP_GUARD_S))
+        list_at(mut s, mut t, one("ta-2"), STOP_GUARD_S + 1)
+        assert !s.stopping && s.notice == NOTICE_WOKEN_AGAIN && t.app_stop is .Idle
+    }
+}
+
+test "after the guard time a failed stop is still tried again, a new container is left alone" {
+    provide { std.sys.Env.Empty } {
+        let s = blank_session()
+        let t = deployed_track()
+        begin_stop(mut s, mut t, 0)
+        list_at(mut s, mut t, LIST_ONE, 1)
+        t.stop_queue = []
+        t.stop_sent = ["ta-1"]
+        on_stop(mut t, "ta-1", .TimedOut, after(0, STOP_GUARD_S))
+        expire_guard(mut s, mut t, after(0, STOP_GUARD_S))
+        list_at(mut s, mut t, LIST_TWO, STOP_GUARD_S + 1)
+        assert s.stopping
+        assert t.stop_queue == ["ta-1"]
+        assert unfinished_stops(t) == ["ta-1"]
+    }
+}
+
+test "the notice names the guard time only while it runs" {
+    provide { std.sys.Env.Empty } {
+        let s = blank_session()
+        let t = deployed_track()
+        begin_stop(mut s, mut t, 0)
+        list_at(mut s, mut t, "[]", 1)
+        assert s.notice == NOTICE_STOPPED_GUARDING
+        let after_send = t.clone()
+        let sending = s.clone()
+        begin_chat(mut sending, mut after_send, after(0, 2))
+        assert sending.notice == NOTICE_STOPPED
+        expire_guard(mut s, mut t, after(0, STOP_GUARD_S))
+        assert s.notice == NOTICE_STOPPED
+    }
+}
+
+test "the status is unknown until a list succeeds, and stays known afterwards" {
+    provide { std.sys.Env.Empty } {
+        let s = blank_session()
+        let t = deployed_track()
+        assert s.status is .Unknown
+        on_list(mut s, mut t, .TimedOut, 0, T0)
+        refresh(mut s, t, 0, T0)
+        assert s.status is .Unknown
+        begin_start(mut s, mut t, 0)
+        refresh(mut s, t, 0, T0)
+        assert is_starting(s)
+        s.starting = false
+        list_at(mut s, mut t, "[]", 5)
+        assert is_off(s)
+        on_list(mut s, mut t, .TimedOut, after(0, 10), T0 + 10)
+        refresh(mut s, t, after(0, 10), T0 + 10)
+        assert is_off(s)
+    }
+}
+
+test "run time and cost count each container from its start and stop at its end" {
+    provide { std.sys.Env.Empty } {
+        let s = blank_session()
+        let t = deployed_track()
+        list_at(mut s, mut t, LIST_TWO, 60)
+        assert s.run_seconds == 110
+        assert s.metrics.containers == 2
+        assert s.metrics.uptime_seconds == 60
+        assert s.cost_usd == cost_of(110, 2.0)
+        // While lists fail, at most 15 s per container are added.
+        refresh(mut s, t, after(0, 500), T0 + 500)
+        assert s.run_seconds == 140
+        // A newer list without them: they ended where they were last seen.
+        list_at(mut s, mut t, "[]", 65)
+        assert s.run_seconds == 110
+        assert s.metrics.uptime_seconds == 0
+        refresh(mut s, t, after(0, 500), T0 + 500)
+        assert s.run_seconds == 110
+    }
+    assert cost_of(3600, 2.0) == 2.0
+    assert cost_of(1800, 2.5) == 1.25
+}
+
+test "without a start time the first sighting counts" {
+    provide { std.sys.Env.Empty } {
+        let s = blank_session()
+        let t = deployed_track()
+        list_at(mut s, mut t, LIST_PENDING, 100)
+        assert s.run_seconds == 0
+        list_at(mut s, mut t, LIST_PENDING, 110)
+        assert s.run_seconds == 10
+    }
+}
+
+test "app list: only a deployed row of this app counts" {
+    let stopped = r#"{"app_id":"ap-1","description":"qwen4-35b","state":"stopped","tasks":"0","stopped_at":"2026-12-28 16:57:08+01:00"}"#
+    let live = r#"{"app_id":"ap-2","description":"qwen4-35b","state":"deployed","tasks":"0","stopped_at":null}"#
+    let download = r#"{"app_id":"ap-4","description":"qwen4-35b","state":"ephemeral","tasks":"1"}"#
+    let other = r#"{"app_id":"ap-3","description":"mein-modell","state":"deployed","tasks":"0"}"#
+    assert deployed_id(parse_apps("[]")?, "qwen4-35b").is_none()
+    assert deployed_id(parse_apps("[$stopped,$other,$download]")?, "qwen4-35b").is_none()
+    assert deployed_id(parse_apps("[$stopped,$download,$live,$stopped]")?, "qwen4-35b") == .Some("ap-2")
+    assert deployed_id(parse_apps("[$live,$other]")?, "mein-modell") == .Some("ap-3")
+    assert (try parse_apps("Error")).is_err()
+    assert (try parse_apps(r#"[{"description":"qwen4-35b"}]"#)).is_err()
+}
+
+test "a failing app list never claims that the app is missing" {
+    provide { std.sys.Env.Empty } {
+        for r in [JobResult.Exited { code: 1, stdout: "[]" }, .TimedOut, .Broken, .NotFound, out("kein JSON")] {
+            let s = blank_session()
+            let t = deployed_track()
+            begin_start(mut s, mut t, 0)
+            on_apps(mut s, mut t, r)
+            list_at(mut s, mut t, "[]", 1)
+            assert s.starting
+            assert is_starting(s)
+            on_apps(mut s, mut t, out("[]"))
+            refresh(mut s, t, 0, T0)
+            assert !s.starting
+            assert s.status is .NotDeployed
+            on_apps(mut s, mut t, r)
+            refresh(mut s, t, 0, T0)
+            assert is_off(s)
+        }
+    }
+}
+
+test "a start waits for a recent app list" {
+    provide { std.sys.Env.Empty } {
+        let s = blank_session()
+        let t = deployed_track()
+        on_apps(mut s, mut t, out(r#"[{"description":"qwen4-35b","state":"deployed"}]"#))
+        begin_start(mut s, mut t, after(0, APPS_FRESH_S))
+        assert is_app_checked(t)
+        s.starting = false
+        begin_start(mut s, mut t, after(0, APPS_FRESH_S + 1))
+        assert !is_app_checked(t)
+        assert t.next_apps_ns == after(0, APPS_FRESH_S + 1)
+        refresh(mut s, t, after(0, APPS_FRESH_S + 1), T0)
+        assert s.start_detail == DETAIL_CHECKING
+    }
+}
+
+test "a waiting start shows the time and the last answer; its error outlives failing lists" {
+    provide { std.sys.Env.Empty } {
+        let s = blank_session()
+        let t = deployed_track()
+        begin_start(mut s, mut t, 0)
+        on_apps(mut s, mut t, out(r#"[{"description":"qwen4-35b","state":"deployed"}]"#))
+        on_health(mut s, mut t, out("no upstreams available\n503"), after(0, 70))
+        refresh(mut s, t, after(0, 70), T0)
+        assert s.start_seconds == 70
+        assert s.start_detail.contains("503")
+        on_health(mut s, mut t, out("modal-http: invalid function call\n404"), after(0, 75))
+        on_list(mut s, mut t, .TimedOut, after(0, 76), T0)
+        list_at(mut s, mut t, "[]", 80)
+        assert s.start_seconds == 0
+        assert s.start_detail == ""
+        assert s.notice == ""
+        assert s.wake_error == NOTICE_NO_SERVER
+    }
+}
+
+test "stop while a message still waits for the app list" {
+    provide { std.sys.Env.Empty } {
+        let s = blank_session()
+        let t = deployed_track()
+        queue_chat(mut s, mut t, "Hallo", 0)
+        begin_stop(mut s, mut t, 1)
+        on_apps(mut s, mut t, out("[]"))
+        assert !s.sending
+        assert s.returned_draft == ""
+        assert s.chat.len() == 2
+        assert s.metrics.failures == 0
+    }
+}
+
+test "a deploy releases what a stop left behind" {
+    provide { std.sys.Env.Empty } {
+        let s = blank_session()
+        let t = deployed_track()
+        list_at(mut s, mut t, one("ta-1"), 0)
+        begin_stop(mut s, mut t, 0)
+        let _ = answer_stop(mut t, out(""), 1)
+        list_at(mut s, mut t, "[]", 2)
+        t.app_stop = .Due { at_ns: 0 }
+        begin_deploy(mut s, mut t, after(0, 3))
+        assert t.guard_until_ns.is_none() && t.accepted_ns.is_none() && t.app_stop is .Idle
+        on_deploy(mut s, mut t, out(""), "", after(0, 4))
+        list_at(mut s, mut t, one("ta-2"), 8)
+        assert !s.stopping && t.stop_queue.is_empty()
+    }
+}
+
+/// Stop, container stop accepted, a second container, and the app stop goes through at 4 s.
+priv fn app_stopped(mut s: Session, mut t: Track) {
+    on_apps(mut s, mut t, out(APPS_AP1))
+    list_at(mut s, mut t, one("ta-1"), 0)
+    begin_stop(mut s, mut t, 0)
+    let _ = answer_stop(mut t, out(""), 1)
+    list_at(mut s, mut t, one("ta-2"), 2)
+    let _ = begin_app_stop(mut t)
+    on_app_stop(mut s, mut t, out(""), after(0, 4))
+}
+
+const APPS_AP1: str = r#"[{"app_id":"ap-1","description":"qwen4-35b","state":"deployed"}]"#
+const APPS_AP9: str = r#"[{"app_id":"ap-9","description":"qwen4-35b","state":"deployed"}]"#
+
+test "containers that outlast the app stop are stopped again" {
+    provide { std.sys.Env.Empty } {
+        let s = blank_session()
+        let t = deployed_track()
+        app_stopped(mut s, mut t)
+        list_at(mut s, mut t, one("ta-2"), 3 + APP_STOP_SETTLE_S)
+        assert s.stopping && t.stop_queue.is_empty() && s.stop_detail == DETAIL_APP_STOPPED
+        list_at(mut s, mut t, one("ta-2"), 4 + APP_STOP_SETTLE_S)
+        assert s.stopping && t.stop_queue == ["ta-2"] && t.app_stop is .Undone
+        let _ = answer_stop(mut t, out(""), 25)
+        list_at(mut s, mut t, "[]", 26)
+        assert !s.stopping && s.notice == NOTICE_STOPPED_GUARDING
+    }
+}
+
+test "only another app id says that an app stopped here is deployed again" {
+    provide { std.sys.Env.Empty } {
+        let s = blank_session()
+        let t = deployed_track()
+        app_stopped(mut s, mut t)
+        list_at(mut s, mut t, "[]", 5)
+        assert s.notice == NOTICE_APP_STOPPED
+        // Modal's list is behind.
+        on_apps(mut s, mut t, out(APPS_AP1))
+        refresh(mut s, t, after(0, 6), T0)
+        assert s.status is .NotDeployed && s.notice == NOTICE_APP_STOPPED
+        on_apps(mut s, mut t, out(APPS_AP9))
+        refresh(mut s, t, after(0, 7), T0)
+        assert !(s.status is .NotDeployed) && s.notice == "" && t.deployed_app_id == "ap-9"
+        // A deploy here says so too, whatever the id.
+        let again = blank_session()
+        let u = deployed_track()
+        app_stopped(mut again, mut u)
+        list_at(mut again, mut u, "[]", 5)
+        begin_deploy(mut again, mut u, after(0, 6))
+        on_deploy(mut again, mut u, out(""), "", after(0, 7))
+        on_apps(mut again, mut u, out(APPS_AP1))
+        refresh(mut again, u, after(0, 8), T0)
+        assert !(again.status is .NotDeployed)
+    }
+}
+
+test "a redeploy from elsewhere ends a stop that waits for a stopped app" {
+    provide { std.sys.Env.Empty } {
+        let s = blank_session()
+        let t = deployed_track()
+        app_stopped(mut s, mut t)
+        on_apps(mut s, mut t, out(APPS_AP9))
+        assert !s.stopping && s.notice == NOTICE_REDEPLOYED_ELSEWHERE && t.guard_until_ns.is_none()
+    }
+}
+
+test "the app is stopped by its deployed id, else by its name" {
+    provide { std.sys.Env.Empty } {
+        let s = blank_session()
+        let t = deployed_track()
+        assert app_stop_target(t) == "qwen4-35b"
+        on_apps(mut s, mut t, out(APPS_AP9))
+        assert app_stop_target(t) == "ap-9"
+    }
+}
+
+test "a list begun before the stop command was accepted does not count" {
+    provide { std.sys.Env.Empty } {
+        let s = blank_session()
+        let t = deployed_track()
+        list_at(mut s, mut t, one("ta-1"), 0)
+        begin_stop(mut s, mut t, 0)
+        let _ = answer_stop(mut t, out(""), 10)
+        t.list_began_ns = after(0, 9)
+        on_list(mut s, mut t, out(one("ta-2")), after(0, 11), T0 + 11)
+        assert s.stopping && t.app_stop is .Idle
+    }
+}
+
+test "a single late wake gets a container stop, and the app stop only if it comes back" {
+    provide { std.sys.Env.Empty } {
+        let s = blank_session()
+        let t = deployed_track()
+        list_at(mut s, mut t, one("ta-1"), 0)
+        begin_stop(mut s, mut t, 0)
+        let _ = answer_stop(mut t, out(""), 1)
+        list_at(mut s, mut t, "[]", 2)
+        list_at(mut s, mut t, one("ta-2"), 2 + CAME_BACK_WITHIN_S)
+        assert s.stopping && t.app_stop is .Idle && t.stop_queue == ["ta-2"]
+        let _ = answer_stop(mut t, out(""), 70)
+        list_at(mut s, mut t, "[]", 72)
+        list_at(mut s, mut t, one("ta-3"), 75)
+        assert t.app_stop is .Due { .. }
+    }
+}
+
+test "the guard time's end forgets which containers accepted a stop" {
+    provide { std.sys.Env.Empty } {
+        let s = blank_session()
+        let t = deployed_track()
+        list_at(mut s, mut t, one("ta-1"), 0)
+        begin_stop(mut s, mut t, 0)
+        let _ = answer_stop(mut t, out(""), 1)
+        list_at(mut s, mut t, "[]", 2)
+        assert t.accepted_ns.is_some()
+        expire_guard(mut s, mut t, after(0, STOP_GUARD_S))
+        assert t.accepted_ns.is_none()
+    }
+}
+
+test "failing container stops lead to the app stop, unless a container may be a download" {
+    provide { std.sys.Env.Empty } {
+        for unsure in [false, true] {
+            let s = blank_session()
+            let t = deployed_track()
+            // An old doubt about another container changes nothing; one about the listed one does.
+            on_unsure(mut s, mut t, [if unsure { "ta-1" } else { "ta-d" }], 0)
+            list_at(mut s, mut t, one("ta-1"), 0)
+            begin_stop(mut s, mut t, 0)
+            let _ = answer_stop(mut t, .TimedOut, 1)
+            assert is_stop_hopeless(t, after(0, 100))
+            on_stop_hopeless(mut s, mut t, after(0, 100))
+            if unsure {
+                assert !s.stopping && s.stop_error.contains("«modal app stop qwen4-35b --yes»")
+            } else {
+                assert s.stopping && t.app_stop is .Due { .. }
+                refresh(mut s, t, after(0, 100), T0)
+                assert s.stop_detail == DETAIL_APP_STOP_FAILING
+                t.app_stop = .Running
+                on_app_stop(mut s, mut t, out(""), after(0, 101))
+                list_at(mut s, mut t, "[]", 102)
+                assert s.notice == NOTICE_APP_STOPPED_FAILING
+            }
+        }
+    }
+}
+
+test "a closing window leaves the app stop behind only where containers are likely to come back" {
+    provide { std.sys.Env.Empty } {
+        for pending in [false, true] {
+            let s = blank_session()
+            let t = deployed_track()
+            list_at(mut s, mut t, one("ta-1"), 0)
+            if pending { begin_start(mut s, mut t, 0) }
+            begin_stop(mut s, mut t, 0)
+            assert leaves_app_stop(t) == pending
+            list_at(mut s, mut t, "[]", 1)
+            // The pending request may still wake it, as long as the guard runs.
+            assert !s.stopping && leaves_app_stop(t) == pending
+            let later = t.clone()
+            let quiet = s.clone()
+            expire_guard(mut quiet, mut later, after(0, STOP_GUARD_S))
+            assert !leaves_app_stop(later)
+            // A late wake after an accepted command is a container that came back.
+            if !pending {
+                begin_stop(mut s, mut t, after(0, 2))
+                list_at(mut s, mut t, one("ta-1"), 3)
+                let _ = answer_stop(mut t, out(""), 4)
+                list_at(mut s, mut t, one("ta-7"), 200)
+                assert t.app_stop is .Idle && leaves_app_stop(t)
+            }
+        }
+    }
+}
+
+test "a slow loop of replacements ends with the app stop too" {
+    provide { std.sys.Env.Empty } {
+        let s = blank_session()
+        let t = deployed_track()
+        list_at(mut s, mut t, one("ta-1"), 0)
+        begin_stop(mut s, mut t, 0)
+        let _ = answer_stop(mut t, out(""), 1)
+        list_at(mut s, mut t, "[]", 2)
+        list_at(mut s, mut t, one("ta-2"), 100)
+        assert t.app_stop is .Idle && t.stop_queue == ["ta-2"]
+        let _ = answer_stop(mut t, out(""), 101)
+        list_at(mut s, mut t, "[]", 102)
+        list_at(mut s, mut t, one("ta-3"), 200)
+        assert t.app_stop is .Due { .. }
+    }
+}
+
+test "only what the app stop was given counts as stopped" {
+    provide { std.sys.Env.Empty } {
+        for by_id in [true, false] {
+            let s = blank_session()
+            let t = deployed_track()
+            t.app_ids = ["ap-0", "ap-1"]
+            if by_id { t.deployed_app_id = "ap-1" }
+            begin_stop(mut s, mut t, 0)
+            t.app_stop = .Due { at_ns: 0 }
+            assert begin_app_stop(mut t) == if by_id { "ap-1" } else { "qwen4-35b" }
+            on_app_stop(mut s, mut t, out(""), after(0, 1))
+            assert t.stopped_ids == if by_id { ["ap-1"] } else { ["ap-0", "ap-1"] }
+        }
+    }
+}
+
+test "the server's info tells the deployed id as well" {
+    provide { std.sys.Env.Empty } {
+        let s = blank_session()
+        let t = deployed_track()
+        on_url(mut s, mut t, out(r#"{"app_id":"ap-9"}"#), 0)
+        assert app_stop_target(t) == "ap-9"
+    }
+}
+
+test "a new deployment while the app stop is due ends the Stop instead of being hit" {
+    provide { std.sys.Env.Empty } {
+        for by_info in [true, false] {
+            let s = blank_session()
+            let t = deployed_track()
+            on_apps(mut s, mut t, out(APPS_AP1))
+            begin_stop(mut s, mut t, 0)
+            t.app_stop = .Due { at_ns: 0 }
+            if by_info { on_url(mut s, mut t, out(r#"{"app_id":"ap-9"}"#), 1) } else { on_apps(mut s, mut t, out(APPS_AP9)) }
+            assert !s.stopping && s.notice == NOTICE_REDEPLOYED_ELSEWHERE
+            assert t.app_stop is .Idle && t.guard_until_ns.is_none()
+        }
+    }
+}
+
+test "chat: a cancelled request still counts as pending at a Stop" {
+    provide { std.sys.Env.Empty } {
+        let left: Vec<bool> = []
+        for cancel in [false, true] {
+            let s = session_new()
+            let t = Track { app_ids: ["ap-1"] }
+            queue_chat(mut s, mut t, "Hallo", 0)
+            begin_chat(mut s, mut t, 1)
+            t.woken_ns = .Some(1)
+            if cancel { cancel_chat(mut s, mut t) }
+            begin_stop(mut s, mut t, after(0, 3))
+            left.push(leaves_app_stop(t))
+        }
+        assert left == [true, true]
+    }
+}
+
+test "chat: after an answered message a Stop leaves the app alone, after a timeout it does not" {
+    provide { std.sys.Env.Empty } {
+        let left: Vec<bool> = []
+        for result in [out(streamed("hoi")), JobResult.TimedOut] {
+            let s = blank_session()
+            let t = deployed_track()
+            list_at(mut s, mut t, LIST_ONE, 0)
+            queue_chat(mut s, mut t, "Hallo", after(0, 1))
+            begin_chat(mut s, mut t, after(0, 1))
+            t.woken_ns = .Some(after(0, 1))
+            on_chat(mut s, mut t, result, after(0, 3))
+            assert !s.sending
+            begin_stop(mut s, mut t, after(0, 4))
+            assert unfinished_stops(t) == ["ta-1"]
+            left.push(leaves_app_stop(t))
+        }
+        assert left == [false, true]
+    }
+}
+
+test "chat: a retry keeps the error of a failed deploy" {
+    provide { std.sys.Env.Empty } {
+        let s = session_new()
+        let t = Track { app_ids: ["ap-1"] }
+        queue_chat(mut s, mut t, "Hallo", 0)
+        begin_chat(mut s, mut t, 1)
+        on_chat(mut s, mut t, .Exited { code: 0, stdout: "x\n503" }, after(0, 2))
+        begin_deploy(mut s, mut t, after(0, 3))
+        on_deploy(mut s, mut t, .Exited { code: 1, stdout: "" }, "kaputt", after(0, 4))
+        assert s.deploy_error.contains("kaputt")
+        begin_chat(mut s, mut t, after(0, 7))
+        assert s.deploy_error.contains("kaputt")
+    }
+}
+
+test "chat: a reply that reaches the time limit is called cut off" {
+    let read = Reply { events: true }
+    assert chat_problem(.TimedOut, read, 1) == CHAT_CUT_OFF
+    assert chat_problem(.TimedOut, Reply {}, 1) == "Der Server hat nicht rechtzeitig geantwortet."
+}
+
+test "two containers are listed, each with its own readiness, and an ended one leaves" {
+    provide { std.sys.Env.Empty } {
+        let s = blank_session()
+        let t = deployed_track()
+        list_at(mut s, mut t, LIST_TWO, 20)
+        for c in mut t.seen {
+            c.gpu = "H200"
+            c.usd_per_hour = .Some(3.6)
+        }
+        // With two, an answer does not say which one gave it: both logs are asked, in turn.
+        note_served(mut t, 1)
+        assert logs_candidate(s, t) == .Some("ta-1")
+        t.logs_id = "ta-1"
+        on_logs(mut t, out(""))
+        assert logs_candidate(s, t) == .Some("ta-2")
+        t.logs_id = "ta-2"
+        on_logs(mut t, out(""))
+        assert logs_candidate(s, t) == .Some("ta-1")
+        t.logs_id = "ta-1"
+        on_logs(mut t, out("srv: listening on http://0.0.0.0:8000\n"))
+        assert logs_candidate(s, t) == .Some("ta-2")
+        let rows = running_containers(t, "Modell", T0 + 20)
+        assert rows.len() == 2
+        assert rows[0].id == "ta-1" && rows[0].state is .Ready && rows[0].gpu == "H200" && rows[0].run_seconds == 20
+        assert rows[1].id == "ta-2" && rows[1].state is .Checking && rows[1].run_seconds == 10
+        assert rows[1].cost_usd == .Some(cost_of(10, 3.6))
+        // While lists fail, the cost is only counted shortly past the last sighting.
+        let later = running_containers(t, "Modell", T0 + 500)[0].clone()
+        assert later.run_seconds == 35 && later.cost_usd == .Some(cost_of(35, 3.6))
+        list_at(mut s, mut t, LIST_ONE, 25)
+        let left = running_containers(t, "Modell", T0 + 25)
+        assert left.len() == 1 && left[0].id == "ta-1" && left[0].state is .Ready
+    }
+}
+
+test "a container without a known price has no cost, and the only one that answered is ready" {
+    provide { std.sys.Env.Empty } {
+        let s = blank_session()
+        let t = deployed_track()
+        list_at(mut s, mut t, LIST_ONE, 0)
+        note_served(mut t, 1)
+        let rows = running_containers(t, "Modell", T0 + 60)
+        assert rows[0].state is .Ready && rows[0].gpu == "" && rows[0].usd_per_hour.is_none() && rows[0].cost_usd.is_none()
+        assert logs_candidate(s, t).is_none()
+    }
+}
+
+test "after a reply with two containers both are being checked, also the one that is left" {
+    provide { std.sys.Env.Empty } {
+        let s = blank_session()
+        let t = deployed_track()
+        list_at(mut s, mut t, LIST_TWO, 20)
+        assert running_containers(t, "Modell", T0 + 20)[0].state is .Starting
+        note_served(mut t, 1)
+        let rows = running_containers(t, "Modell", T0 + 20)
+        assert rows[0].state is .Checking && rows[1].state is .Checking
+        // The one that ended may have been the one that answered.
+        list_at(mut s, mut t, LIST_ONE, 25)
+        assert running_containers(t, "Modell", T0 + 25)[0].state is .Checking
+        assert logs_candidate(s, t) == .Some("ta-1")
+        begin_log_read(mut t, "ta-1", 0)
+        on_logs(mut t, out("srv: listening on http://0.0.0.0:8000\n"))
+        assert running_containers(t, "Modell", T0 + 25)[0].state is .Ready
+    }
+}
+
+test "a container without a start time waits and costs nothing yet" {
+    provide { std.sys.Env.Empty } {
+        let s = blank_session()
+        let t = deployed_track()
+        list_at(mut s, mut t, LIST_PENDING, 0)
+        for c in mut t.seen { c.usd_per_hour = .Some(3.6) }
+        let rows = running_containers(t, "Modell", T0 + 10)
+        assert rows[0].state is .Waiting && rows[0].cost_usd.is_none()
+        list_at(mut s, mut t, LIST_ONE, 15)
+        assert running_containers(t, "Modell", T0 + 15)[0].state is .Starting
+    }
+}
+
+test "logs of containers that only may have answered are soon asked seldom" {
+    provide { std.sys.Env.Empty } {
+        let s = blank_session()
+        let t = deployed_track()
+        list_at(mut s, mut t, LIST_TWO, 20)
+        // Still starting, they are asked at the usual pace, however often.
+        for _ in 0..10 {
+            begin_log_read(mut t, "ta-1", 0)
+            assert t.next_logs_ns == after(0, LOGS_EVERY_S)
+        }
+        note_served(mut t, 1)
+        for i in 0..2 * LOGS_QUICK_READS {
+            let .Some(id) = logs_candidate(s, t) else { fail std.NotFound {} }
+            begin_log_read(mut t, id, 0)
+            let slow = i + 1 == 2 * LOGS_QUICK_READS
+            assert t.next_logs_ns == after(0, if slow { LOGS_SLOW_EVERY_S } else { LOGS_EVERY_S })
+        }
+    }
+}
+
+test "a new container during the slow phase has its log asked at the usual pace" {
+    provide { std.sys.Env.Empty } {
+        let s = blank_session()
+        let t = deployed_track()
+        list_at(mut s, mut t, LIST_TWO, 20)
+        note_served(mut t, 1)
+        for c in mut t.seen { c.extra_reads = LOGS_QUICK_READS }
+        begin_log_read(mut t, "ta-1", 0)
+        assert t.next_logs_ns == after(0, LOGS_SLOW_EVERY_S)
+        assert !is_log_read_due(t, after(0, LOGS_EVERY_S))
+        t.seen.push(Seen { id: "ta-3", begin_s: T0, last_seen_s: T0, started: true, present: true, ready: false })
+        assert !is_log_read_due(t, after(0, LOGS_EVERY_S - 1))
+        assert is_log_read_due(t, after(0, LOGS_EVERY_S))
+        // The same when a 503 has taken the readiness back.
+        t.seen[2].ready = true
+        assert !is_log_read_due(t, after(0, LOGS_EVERY_S))
+        t.seen[0].ready = false
+        assert is_log_read_due(t, after(0, LOGS_EVERY_S))
+    }
+}
