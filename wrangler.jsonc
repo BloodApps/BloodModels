@@ -1,0 +1,9 @@
+// The website of BloodModels: a Cloudflare Worker with static files, built from site/ by `sh site/build.sh _site`.
+{
+  "$schema": "https://unpkg.com/wrangler/config-schema.json",
+  "name": "bloodmodels",
+  "compatibility_date": "2026-12-17",
+  "assets": { "directory": "./_site", "not_found_handling": "404-page" },
+  "previews": {},
+  "routes": [{ "pattern": "bloodmodels.bloodapps.org", "custom_domain": true }]
+}
