@@ -31,3 +31,12 @@ Every request to a model needs a proxy token of your Modal workspace, which is a
 create it with `modal workspace proxy-tokens create`, allow it with
 `modal workspace proxy-tokens allow wk-… main` and enter `wk-….ws-…` under “Settings”. Models
 deployed with an earlier version stay public until you deploy them again or stop them.
+
+## Contributing and security
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md). Changes are listed in the
+[changelog](CHANGELOG.md).
+
+## License
+
+[MIT](LICENSE)
