@@ -1,0 +1,81 @@
+// The app was called Modal before, and its folder below the configuration `modal-dashboard`. It is
+// moved by renaming, so that no key is ever copied and every step is done in full or not at all. The
+// old name then leads to the new folder: scripts written before still read the key file there.
+
+pub const FOLDER: str = "bloodcloud"
+pub const OLD_FOLDER: str = "modal-dashboard"
+/// Set while the folder moves, so that a start after a cut-off move still sets the link.
+pub const MOVE_MARK: str = ".moved-from-modal-dashboard"
+const LOCK_FILE: str = ".key.lock"
+
+/// Moves the folder of an earlier installation to its new name. To be called before anything reads
+/// or writes there. A step that fails leaves the files where they are, and the next start tries again.
+pub fn move_old_config() needs { std.sys.Fs, std.sys.Env } {
+    let xdg = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
+    if xdg.starts_with("/") { let _ = move_folder(xdg) }
+    // The folder of Claude Code is always below HOME.
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.starts_with("/") { let _ = move_folder("$home/.config") }
+}
+
+priv fn kind_at(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    if (try std.sys.Fs.lstat(path)).ok() is .Some(st) { .Some(st.kind) } else { .None }
+}
+
+/// `false` if a step failed; the next start tries again.
+priv fn move_folder(base: str) -> bool needs { std.sys.Fs } {
+    let old = std.path.join(base, OLD_FOLDER)
+    let new = std.path.join(base, FOLDER)
+    let mark = std.path.join(new, MOVE_MARK)
+    let old_mark = std.path.join(old, MOVE_MARK)
+    try {
+        match kind_at(old) {
+            .None => {}
+            .Some(.Symlink) => {
+                // A link of the user takes the new name; ours already leads there.
+                if kind_at(new).is_some() || std.sys.Fs.read_link(old)? == FOLDER { return true }
+                std.sys.write_text(old_mark, "")?
+                std.sys.Fs.rename(old, new)?
+            }
+            .Some(.Dir) => {
+                if kind_at(new).is_none() {
+                    std.sys.write_text(old_mark, "")?
+                    std.sys.Fs.rename(old, new)?
+                } else {
+                    if !merge_into(old, new)? { return true }
+                }
+            }
+            .Some(_) => return true
+        }
+        if std.sys.Fs.exists(mark)? {
+            if kind_at(old).is_none() { std.sys.Fs.symlink(FOLDER, old)? }
+            std.sys.Fs.remove(mark)?
+        }
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// Moves what `new` does not have yet, and removes `old` if nothing is left there.
+priv fn merge_into(old: str, new: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !(std.sys.Fs.stat(new)?.kind is .Dir) { return false }
+    std.sys.write_text(std.path.join(new, MOVE_MARK), "")?
+    let kept = false
+    for entry in std.sys.Fs.list(old)? {
+        let from = std.path.join(old, entry.name)
+        let to = std.path.join(new, entry.name)
+        if entry.name == MOVE_MARK || entry.name == LOCK_FILE {
+            // Empty files that hold nothing to keep.
+            std.sys.Fs.remove(from)?
+        } else if kind_at(to).is_none() {
+            std.sys.Fs.rename(from, to)?
+        } else {
+            kept = true
+        }
+    }
+    if kept {
+        std.sys.Fs.remove(std.path.join(new, MOVE_MARK))?
+        return false
+    }
+    std.sys.Fs.remove(old)?
+    true
+}

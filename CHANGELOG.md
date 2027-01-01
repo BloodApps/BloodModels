@@ -4,6 +4,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## Unreleased
 
+### Changed
+
+- The app is called BloodCloud everywhere: window, command `bloodcloud`, menu entry, icon and config folder. An existing installation keeps its models and API key; run `./install.sh` again.
+
 ### Added
 
 - A desktop window to deploy, start, stop and chat with your own models on Modal.

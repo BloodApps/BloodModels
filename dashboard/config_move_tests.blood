@@ -1,0 +1,187 @@
+// Moving the folder of an earlier installation, only ever in a temporary home.
+
+const OLD_KEY: str = "dummy-key-of-before-0001"
+
+priv fn move_world(dir: str) needs { std.sys.Fs, std.sys.Env.TestControl } {
+    let _ = try std.sys.Fs.make_dir_all("$dir/home/.config")
+    std.sys.Env.Test.set("HOME", "$dir/home")
+    std.sys.Env.Test.set("XDG_CONFIG_HOME", "")
+}
+
+/// A folder as the app had it under its earlier name.
+priv fn put_private(path: str, text: str) needs { std.sys.Fs } {
+    assert (try std.sys.write_text(path, text)).is_ok()
+}
+
+priv fn old_folder(at: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.make_dir_all("$at/claude")
+    put_private("$at/key", "$OLD_KEY\n")
+    put_private("$at/apps.json", "[]\n")
+    put_private("$at/claude/settings.json", "{}\n")
+}
+
+priv fn moved_text(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) ?? "(nothing)" }
+
+priv fn is_link_to_new(path: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.read_link(path)).ok() is .Some(target) && target == "bloodcloud"
+}
+
+priv fn is_there(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.lstat(path)).is_ok() }
+
+priv fn mode_bits(path: str) -> u16 needs { std.sys.Fs } {
+    if (try std.sys.Fs.lstat(path)).ok() is .Some(st) { st.mode & 0o777 } else { 0 }
+}
+
+/// The new folder holds all of the old one, the old name leads there, and no mark is left.
+priv fn assert_moved(config: str) needs { std.sys.Fs } {
+    assert moved_text("$config/bloodcloud/key") == "$OLD_KEY\n"
+    assert mode_bits("$config/bloodcloud/key") == 0o600
+    assert moved_text("$config/bloodcloud/apps.json") == "[]\n"
+    assert moved_text("$config/bloodcloud/claude/settings.json") == "{}\n"
+    assert is_link_to_new("$config/modal-dashboard")
+    assert !is_there("$config/bloodcloud/$MOVE_MARK")
+}
+
+test "move: the old folder becomes the new one, and the old name leads there" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let dir = std.r#test.TempDir.with_prefix("dash")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let d = dir.path()
+        move_world(d)
+        let config = "$d/home/.config"
+        old_folder("$config/modal-dashboard")
+        move_old_config()
+        assert_moved(config)
+        move_old_config()
+        assert_moved(config)
+        assert key_folder() == .Some("$config/bloodcloud")
+        // A script of before still reads the key where it did.
+        assert moved_text("$config/modal-dashboard/key") == "$OLD_KEY\n"
+    }
+}
+
+test "move: a fresh installation gets the new name and nothing else" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let dir = std.r#test.TempDir.with_prefix("dash")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let d = dir.path()
+        move_world(d)
+        move_old_config()
+        assert key_folder() == .Some("$d/home/.config/bloodcloud")
+        assert (std.sys.Fs.list("$d/home/.config") ?? []).is_empty()
+    }
+}
+
+test "move: a move that was cut off is finished by the next start" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let dir = std.r#test.TempDir.with_prefix("dash")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let d = dir.path()
+        move_world(d)
+        let config = "$d/home/.config"
+        // Cut off before the rename: only the mark is set.
+        old_folder("$config/modal-dashboard")
+        put_private("$config/modal-dashboard/$MOVE_MARK", "")
+        move_old_config()
+        assert_moved(config)
+        // Cut off after the rename: the link is missing.
+        let _ = try std.sys.Fs.remove("$config/modal-dashboard")
+        put_private("$config/bloodcloud/$MOVE_MARK", "")
+        move_old_config()
+        assert_moved(config)
+    }
+}
+
+test "move: two folders are merged file by file, and nothing is overwritten" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let dir = std.r#test.TempDir.with_prefix("dash")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let d = dir.path()
+        move_world(d)
+        let config = "$d/home/.config"
+        // As after a move that was cut off halfway, with a lock of each app.
+        old_folder("$config/modal-dashboard")
+        let _ = try std.sys.Fs.make_dir_all("$config/bloodcloud")
+        put_private("$config/bloodcloud/key-pending", "dummy-key-pending-0002\n")
+        put_private("$config/bloodcloud/.key.lock", "")
+        put_private("$config/modal-dashboard/.key.lock", "")
+        move_old_config()
+        assert_moved(config)
+        assert moved_text("$config/bloodcloud/key-pending") == "dummy-key-pending-0002\n"
+        // The same name in both: both stay as they are.
+        let _ = try std.sys.Fs.remove("$config/modal-dashboard")
+        let _ = try std.sys.Fs.make_dir_all("$config/modal-dashboard")
+        put_private("$config/modal-dashboard/key", "dummy-key-other-0003")
+        move_old_config()
+        assert moved_text("$config/bloodcloud/key") == "$OLD_KEY\n"
+        assert moved_text("$config/modal-dashboard/key") == "dummy-key-other-0003"
+    }
+}
+
+test "move: a folder that is a link of the user stays one" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let dir = std.r#test.TempDir.with_prefix("dash")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let d = dir.path()
+        move_world(d)
+        let config = "$d/home/.config"
+        old_folder("$d/dotfiles")
+        let _ = try std.sys.Fs.symlink("$d/dotfiles", "$config/modal-dashboard")
+        move_old_config()
+        assert (try std.sys.Fs.read_link("$config/bloodcloud")).ok() == .Some("$d/dotfiles")
+        assert is_link_to_new("$config/modal-dashboard")
+        assert moved_text("$config/modal-dashboard/key") == "$OLD_KEY\n"
+        assert !is_there("$d/dotfiles/$MOVE_MARK")
+        move_old_config()
+        assert moved_text("$config/bloodcloud/key") == "$OLD_KEY\n"
+    }
+}
+
+test "move: the folder under XDG_CONFIG_HOME and the one of Claude Code under HOME both move" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let dir = std.r#test.TempDir.with_prefix("dash")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let d = dir.path()
+        move_world(d)
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "$d/xdg")
+        old_folder("$d/xdg/modal-dashboard")
+        old_folder("$d/home/.config/modal-dashboard")
+        move_old_config()
+        assert_moved("$d/xdg")
+        assert_moved("$d/home/.config")
+    }
+}
+
+test "move: while the folder has not moved, the app keeps using it" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let dir = std.r#test.TempDir.with_prefix("dash")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let d = dir.path()
+        move_world(d)
+        old_folder("$d/home/.config/modal-dashboard")
+        assert key_folder() == .Some("$d/home/.config/modal-dashboard")
+    }
+}
+
+test "move: after it the key is found, and its file has not been copied" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.with_prefix("dash")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let d = dir.path()
+        let _ = try std.sys.Fs.make_dir_all("$d/run")
+        std.sys.Env.Test.set("PATH", "/usr/bin:/bin")
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "$d/config")
+        std.sys.Env.Test.set("XDG_RUNTIME_DIR", "$d/run")
+        old_folder("$d/config/modal-dashboard")
+        std.sys.Env.Test.set("HOME", "$d/home")
+        move_old_config()
+        let s = session_new()
+        let p = fakes("[ \"$$2\" = list ] && echo '[]'", "exit 99")
+        p.secret_tool = ["false"]
+        let jobs = jobs_with(move p)
+        assert check_until(mut s, mut jobs, 1000, is_idle)
+        shutdown(move jobs)
+        assert s.key.source is .File
+        assert s.key.masked == masked_key(OLD_KEY)
+    }
+}

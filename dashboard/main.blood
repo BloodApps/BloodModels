@@ -5,6 +5,8 @@ pub fn main() -> u8 {
 }
 
 fn run_window() -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Signals, ui.WindowHost } {
+    // First of all: what follows reads and writes in that folder.
+    move_old_config()
     let app = window_app(
         session_new(),
         std.sys.Env.var("DASHBOARD_PROJECT_DIR") ?? "",
@@ -25,7 +27,7 @@ fn run_window() -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.
         going = r.next(
             mut app,
             { _a, mut sh =>
-                sh.window_with(ui.app.MAIN, "Modal", ui.app.WindowSpec {
+                sh.window_with(ui.app.MAIN, "BloodCloud", ui.app.WindowSpec {
                     kind: .Standard { initial_size: ui.app.Size.new(1200.0, 780.0), min: .Some(ui.app.Size.new(900.0, 600.0)) }
                 })
                 sh.every("tick", std.time.millis(200), Msg.Tick)

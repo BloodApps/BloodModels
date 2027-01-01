@@ -16,9 +16,12 @@ pub enum ConnectTool {
 /// `modal` is an id of OpenCode's own catalogue.
 pub const CONNECT_ID: str = "modal-dashboard"
 /// Tells our entry from one that somebody else has given the same id.
-const CONNECT_NAME: str = "Modal (dashboard)"
+const CONNECT_NAME: str = "BloodCloud"
+/// The name of our entry and the line of our scripts under the earlier name of the app.
+const OLD_CONNECT_NAME: str = "Modal (dashboard)"
+const OLD_CONNECT_MARK: str = "# Erstellt von der App Modal (modal-dashboard, #6). «Trennen» löscht diese Datei."
 /// The second line of each of our scripts; one without it is never changed or deleted.
-const CONNECT_MARK: str = "# Erstellt von der App Modal (modal-dashboard, #6). «Trennen» löscht diese Datei."
+const CONNECT_MARK: str = "# Erstellt von der App BloodCloud. «Trennen» löscht diese Datei."
 pub const CONNECT_PROMPT: str = "Antworte nur mit OK"
 const JSON_DEPTH: u64 = 200
 
@@ -104,7 +107,7 @@ pub fn script_text(t: ConnectTool, m: ConnectModel, key_file: str) -> str {
         ]
         .ClaudeCode => [
             "unset ANTHROPIC_API_KEY CLAUDE_CODE_USE_BEDROCK CLAUDE_CODE_USE_VERTEX CLAUDE_CODE_USE_FOUNDRY",
-            "export CLAUDE_CONFIG_DIR=\"$$HOME/.config/modal-dashboard/claude\"",
+            "export CLAUDE_CONFIG_DIR=\"$$HOME/.config/bloodcloud/claude\"",
             "export ANTHROPIC_BASE_URL='${m.url}'",
             "export ANTHROPIC_AUTH_TOKEN=\"$$key\"",
             "export ANTHROPIC_MODEL='${m.id}'",
@@ -148,7 +151,7 @@ priv fn key_lines(key_file: str) -> Vec<str> {
 
 pub fn is_our_script(text: str) -> bool {
     let lines = text.lines()
-    lines.len() > 1 && lines[1] == CONNECT_MARK
+    lines.len() > 1 && (lines[1] == CONNECT_MARK || lines[1] == OLD_CONNECT_MARK)
 }
 
 /// What one of our scripts says about its model.
@@ -838,10 +841,14 @@ priv fn look_into(text: str) -> ConfigLook fails { ConnectRefused } {
         let plain = parts.j.plain[m.value_at..m.value_end].clone()
         let name: Option<str> = .None
         try { name = std.json.Cursor.new(plain).opt_str("name")? } catch { std.json.Bad { .. } => name = .None }
-        look.ours = name is .Some(n) && n == CONNECT_NAME
+        look.ours = name is .Some(n) && (n == CONNECT_NAME || n == OLD_CONNECT_NAME)
         look.model = entry_model(plain)
-        look.changed = plain != parts.j.text[m.value_at..m.value_end] || json_value(plain)? != json_value(entry_json(look.model))?
-        look.old = look.changed && json_value(plain)? == json_value(entry_form(look.model, ""))?
+        // Under the earlier name, an entry that the app wrote counts as one from an earlier version.
+        let renamed = name is .Some(n) && n == OLD_CONNECT_NAME
+        let now = if renamed { plain.replace("\"$OLD_CONNECT_NAME\"", "\"$CONNECT_NAME\"") } else { plain.clone() }
+        let edited = plain != parts.j.text[m.value_at..m.value_end] || json_value(now)? != json_value(entry_json(look.model))?
+        look.changed = renamed || edited
+        look.old = look.changed && (json_value(now)? == json_value(entry_form(look.model, ""))? || (renamed && !edited))
     }
     look
 }

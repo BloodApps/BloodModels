@@ -13,7 +13,6 @@ Modal is Python.
 What it cannot do yet:
 
 - The interface and the detailed manual in [dashboard/README.md](dashboard/README.md) are German only.
-- Inside the app and in the installed files it is still called "Modal".
 - There is no release; you build it yourself.
 
 ## Install
@@ -24,6 +23,6 @@ You need Blood 0.0.25, Clang 19 or newer, wgpu-native, curl and the Modal CLI, s
 ./install.sh
 ```
 
-Then start it with `modal-app` or from the application menu.
+Then start it with `bloodcloud` or from the application menu.
 
 **Running a model costs money** on your Modal account. The manual says which actions do.

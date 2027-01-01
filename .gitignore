@@ -3,4 +3,5 @@ __pycache__/
 .claude/
 .agents/
 dashboard/dashboard
+dashboard/bloodcloud
 dashboard/modell-dashboard

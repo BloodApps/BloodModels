@@ -286,7 +286,7 @@ priv struct Places {
 }
 
 /// `.None` without a home folder.
-priv fn places() -> Option<Places> needs { std.sys.Env } {
+priv fn places() -> Option<Places> needs { std.sys.Fs, std.sys.Env } {
     let home = std.sys.Env.var("HOME") ?? ""
     let key_file = in_folder("key")
     if !home.starts_with("/") || key_file.is_empty() { return .None }
@@ -835,7 +835,7 @@ priv fn change_of(s: FileSeen, kind: ChangeKind) -> ConnectChange needs { std.sy
 }
 
 priv fn free_backup(path: str) -> str needs { std.sys.Fs, std.sys.Clock } {
-    let base = "$path.modal-backup-${std.time.wall_ns() / 1_000_000_000}"
+    let base = "$path.bloodcloud-backup-${std.time.wall_ns() / 1_000_000_000}"
     let name = base.clone()
     let n: u64 = 2
     while (try std.sys.Fs.lstat(name)).is_ok() {
@@ -902,7 +902,7 @@ priv fn carry_out(change: ConnectChange) -> str needs { std.sys.Fs, std.sys.Cloc
         return if (try std.sys.Fs.remove(change.target)).is_ok() { "" } else { "Die Datei liess sich nicht löschen." }
     }
     let folder = std.path.parent(change.target) ?? "/"
-    let staged = "$folder/.modal-dashboard-${std.sys.Fs.read_link("/proc/self") ?? "0"}-${std.time.wall_ns()}"
+    let staged = "$folder/.bloodcloud-${std.sys.Fs.read_link("/proc/self") ?? "0"}-${std.time.wall_ns()}"
     if !write_new(staged, change.after, change.mode) { return "Die Datei liess sich nicht schreiben." }
     if (try std.sys.Fs.rename(staged, change.target)).is_err() {
         let _ = (try std.sys.Fs.remove(staged)).ok()
@@ -987,7 +987,7 @@ priv fn launch_test(mut c: Connect, mut jobs: ConnectJobs, facts: ConnectFacts, 
         finish(mut c, mut jobs, .Failed, NO_HOME)
         return
     }
-    let dir = "${std.sys.temp_dir()}/modal-dashboard-test-${std.sys.Fs.read_link("/proc/self") ?? "0"}-$now_ns"
+    let dir = "${std.sys.temp_dir()}/bloodcloud-test-${std.sys.Fs.read_link("/proc/self") ?? "0"}-$now_ns"
     if (try std.sys.Fs.create_dir_mode(dir, 0o700)).is_err() {
         finish(mut c, mut jobs, .Failed, "Der leere Ordner für den Test liess sich nicht anlegen: $dir")
         return

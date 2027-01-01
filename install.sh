@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Baut die App «Modal», richtet den eigenen Datenordner ein (Standard ~/modal) und legt den Befehl
-# `modal-app` und den Eintrag im Anwendungsmenü an. Nur im eigenen Benutzerordner: kein sudo, keine
+# Baut die App «BloodCloud», richtet den eigenen Datenordner ein (Standard ~/bloodcloud) und legt den Befehl
+# `bloodcloud` und den Eintrag im Anwendungsmenü an. Nur im eigenen Benutzerordner: kein sudo, keine
 # Systempakete, kein Modal.
 set -euo pipefail
 
@@ -8,20 +8,25 @@ set -euo pipefail
 
 # Das Repo ist der Ordner dieses Skripts, egal von wo es aufgerufen wird.
 repo=$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")
-binary=$repo/dashboard/modell-dashboard
+binary=$repo/dashboard/bloodcloud
 bin_dir=$HOME/.local/bin
 data_home=${XDG_DATA_HOME:-}
 [[ $data_home == /* ]] || data_home=$HOME/.local/share
-# Nie `modal`: so heisst die Modal-CLI.
-launcher=$bin_dir/modal-app
-entry=$data_home/applications/modal-app.desktop
-icon_source=$repo/assets/modal-app.svg
-icon=$data_home/icons/hicolor/scalable/apps/modal-app.svg
+launcher=$bin_dir/bloodcloud
+entry=$data_home/applications/bloodcloud.desktop
+icon_source=$repo/assets/bloodcloud.svg
+icon=$data_home/icons/hicolor/scalable/apps/bloodcloud.svg
 # Steht in den erzeugten Dateien: nur was diese Zeile hat, wird überschrieben.
-marker="# Erzeugt von install.sh (Modal)"
-# Die Dateien der früheren Fassung («Modell-Dashboard»), werden entfernt.
-old_marker="# Erzeugt von install.sh (Modell-Dashboard)"
-old_files=("$bin_dir/modell-dashboard" "$data_home/applications/modell-dashboard.desktop")
+marker="# Erzeugt von install.sh (BloodCloud)"
+# Die Dateien früherer Fassungen («Modal», davor «Modell-Dashboard») werden entfernt: Datei und die
+# Zeile, an der man sie als eigene erkennt.
+app_marker="# Erzeugt von install.sh (Modal)"
+first_marker="# Erzeugt von install.sh (Modell-Dashboard)"
+old_launcher=$bin_dir/modal-app
+first_launcher=$bin_dir/modell-dashboard
+old_files=("$old_launcher" "$data_home/applications/modal-app.desktop"
+    "$data_home/icons/hicolor/scalable/apps/modal-app.svg"
+    "$first_launcher" "$data_home/applications/modell-dashboard.desktop")
 
 die() {
     printf '%s\n' "$1" >&2
@@ -84,12 +89,20 @@ if [[ -f $icon_source && ( -e $icon || -L $icon ) ]] &&
     die "$icon gibt es schon und stammt nicht von install.sh. Bitte zuerst wegräumen."
 fi
 
-# Datenordner: die Variable, sonst der bei der letzten Installation gewählte, sonst ~/modal.
+# Datenordner: die Variable, sonst der bei der letzten Installation gewählte, sonst ein schon
+# vorhandenes ~/modal der früheren Fassung, sonst ~/bloodcloud.
 data=${DASHBOARD_PROJECT_DIR:-}
+chosen() { sed -n '/^# Datenordner: /{s///p;q;}' "$1"; }
 if [[ -z $data && -f $launcher ]] && ours "$launcher" "$marker"; then
-    data=$(sed -n '/^# Datenordner: /{s///p;q;}' "$launcher")
+    data=$(chosen "$launcher")
 fi
-[[ -n $data ]] || data=$HOME/modal
+if [[ -z $data && -f $old_launcher ]] && ours "$old_launcher" "$app_marker"; then
+    data=$(chosen "$old_launcher")
+fi
+if [[ -z $data ]]; then
+    data=$HOME/bloodcloud
+    [[ ! -f $HOME/modal/models.json ]] || data=$HOME/modal
+fi
 [[ $data == /* ]] || die "DASHBOARD_PROJECT_DIR muss ein absoluter Pfad sein, nicht «$data»."
 [[ $data != *$'\n'* ]] || die "Der Pfad des Datenordners darf keinen Zeilenumbruch enthalten."
 while [[ $data == */ && $data != / ]]; do data=${data%/}; done
@@ -129,7 +142,7 @@ echo "Baue die App (beim ersten Mal dauert das etwas) ..."
     cd -- "$repo/dashboard"
     # Auf einem Rechner, der das Projekt noch nie gebaut hat, fehlen sonst die Pakete.
     "$blood" pkg fetch
-    "$blood" build -o modell-dashboard
+    "$blood" build -o bloodcloud
 )
 [[ -x $binary ]] || die "Der Build hat kein Programm erzeugt: $binary"
 
@@ -174,7 +187,7 @@ icon_name=utilities-system-monitor
 if [[ -f $icon_source ]]; then
     mkdir -p -- "${icon%/*}"
     put "$icon" 644 < <(cat -- "$icon_source" && printf '\n<!--\n%s\n-->\n' "$marker")
-    icon_name=modal-app
+    icon_name=bloodcloud
 fi
 
 put "$launcher" 755 <<EOF
@@ -195,7 +208,7 @@ put "$entry" 644 <<EOF
 $marker
 [Desktop Entry]
 Type=Application
-Name=Modal
+Name=BloodCloud
 Comment=Sprachmodell auf Modal steuern und damit chatten
 Exec=$(desktop_quote "$launcher")
 Icon=$icon_name
@@ -207,12 +220,12 @@ EOF
 removed=()
 # Zeigte der frühere Befehl auf einen anderen Ordner, wurden dessen Modelle nicht übernommen.
 old_project=
-if [[ -f ${old_files[0]} ]] && ours "${old_files[0]}" "$old_marker"; then
-    old_project=$(sed -n '/^project=/{s///p;q;}' "${old_files[0]}")
+if [[ -f $first_launcher ]] && ours "$first_launcher" "$first_marker"; then
+    old_project=$(sed -n '/^project=/{s///p;q;}' "$first_launcher")
     [[ $old_project != "$(sh_quote "$repo")" ]] || old_project=
 fi
 for file in "${old_files[@]}"; do
-    if [[ -f $file ]] && ours "$file" "$old_marker"; then
+    if [[ -f $file ]] && { ours "$file" "$app_marker" || ours "$file" "$first_marker"; }; then
         rm -f -- "$file"
         removed+=("$file")
     fi
@@ -220,7 +233,7 @@ done
 
 echo "Fertig."
 echo "  Befehl:       $launcher"
-echo "  Menüeintrag:  $entry (Name: Modal)"
+echo "  Menüeintrag:  $entry (Name: BloodCloud)"
 echo "  Datenordner:  $data (deine Modelle und serve.py; nicht mit dem Repo verwechseln)"
 echo "  Repo:         $repo (bleibt nötig; nach dem Verschieben ./install.sh nochmals ausführen)"
 if [[ -n $backup ]]; then

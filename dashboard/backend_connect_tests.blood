@@ -118,7 +118,7 @@ test "connect: a preview writes nothing, confirm writes with a backup, disconnec
         assert connect_mode(config) == 0o640
         assert connect_mode(plan.changes[1].path) == 0o755
         let backup = plan.changes[0].backup
-        assert backup.starts_with("$config.modal-backup-")
+        assert backup.starts_with("$config.bloodcloud-backup-")
         assert connect_read(backup) == SOME_CONFIG && connect_mode(backup) == 0o600
         // A second time there is nothing to do.
         let _ = connect_step(mut c, mut jobs, facts, .PreviewConnect { tool: .OpenCode })
@@ -374,7 +374,7 @@ test "connect: the scripts run, with the key only in the environment or a pipe" 
                 .ClaudeCode => {
                     assert log.starts_with("arg:-p\narg:Antworte nur mit OK\n")
                     assert log.contains("\nANTHROPIC_AUTH_TOKEN=$CONNECT_KEY\n") && log.contains("\nANTHROPIC_BASE_URL=http://127.0.0.1:9\n")
-                    assert log.contains("\nCLAUDE_CONFIG_DIR=$dir/home/.config/modal-dashboard/claude\n")
+                    assert log.contains("\nCLAUDE_CONFIG_DIR=$dir/home/.config/bloodcloud/claude\n")
                     assert !log.contains("ANTHROPIC_API_KEY")
                 }
                 .OpenAi => {
@@ -387,7 +387,7 @@ test "connect: the scripts run, with the key only in the environment or a pipe" 
                 }
             }
             // It ran in an empty folder of its own, which is gone.
-            assert log.contains("\nPWD=$dir/tmp/modal-dashboard-test-")
+            assert log.contains("\nPWD=$dir/tmp/bloodcloud-test-")
             assert connect_files("$dir/tmp").is_empty() && (std.sys.Fs.list("$dir/tmp") ?? []).is_empty()
         }
         assert connect_read("$dir/home/.config/opencode/opencode.json").contains("modal-dashboard")
@@ -409,7 +409,7 @@ test "connect: the key comes from the variable, the keyring or the file, in this
         let _ = connect_step(mut c, mut jobs, facts, .Test { tool: .OpenCode })
         connect_wait(mut c, mut jobs, facts)
         assert c.trial.phase == .Failed && c.trial.text.contains("Code 1") && c.trial.text.contains("Kein API-Schlüssel")
-        connect_put("$dir/home/.config/modal-dashboard/key", "aus-der-datei\n")
+        connect_put("$dir/home/.config/bloodcloud/key", "aus-der-datei\n")
         std.sys.Env.Test.set("VLLM_API_KEY", "aus-der-variable")
         // The test finds what the script will find later: not the variable of this window.
         for step in [("aus-der-datei", KeySource.File), ("aus-dem-bund", KeySource.Keyring), ("aus-der-variable", KeySource.Environment)] {
@@ -758,7 +758,7 @@ priv fn desktop_world(dir: str) -> str needs { std.sys.Fs, std.sys.Env.TestContr
     let wrapper = "$dir/home/.local/bin/opencode-desktop-modal"
     connect_put(wrapper, "")
     assert (try std.sys.Fs.remove(wrapper)).is_ok()
-    assert write_new(wrapper, desktop_wrapper_text("$dir/home/.config/modal-dashboard/key"), 0o755)
+    assert write_new(wrapper, desktop_wrapper_text("$dir/home/.config/bloodcloud/key"), 0o755)
     wrapper
 }
 
@@ -826,7 +826,7 @@ test "desktop: the script gives the app the key, and starts it without one too" 
         assert said.contains("Kein API-Schlüssel") && was_notified(dir, "Kein API-Schlüssel")
         assert !connect_has("$dir/pgrep-log")
 
-        connect_put("$dir/home/.config/modal-dashboard/key", "aus-der-datei\n")
+        connect_put("$dir/home/.config/bloodcloud/key", "aus-der-datei\n")
         for step in [("", "aus-der-datei"), ("aus-dem-bund", "aus-dem-bund")] {
             if !step.0.is_empty() { connect_put("$dir/ring", step.0) }
             assert menu_start(dir, wrapper, []).is_empty()
@@ -998,7 +998,7 @@ test "desktop: a keyring or a notifier that hangs does not stop the app" {
         let said = menu_start(dir, wrapper, [])
         assert said.contains("Kein API-Schlüssel") && connect_has("$dir/app-log") && !connect_has("$dir/notify-done")
         assert connect_read("$dir/timeout-log") == "-k 5 60 secret-tool lookup service modal-dashboard slot active\n"
-        connect_put("$dir/home/.config/modal-dashboard/key", "aus-der-datei\n")
+        connect_put("$dir/home/.config/bloodcloud/key", "aus-der-datei\n")
         assert menu_start(dir, wrapper, []).is_empty()
         assert connect_read("$dir/app-log").contains("\nVLLM_API_KEY=aus-der-datei\n")
     }

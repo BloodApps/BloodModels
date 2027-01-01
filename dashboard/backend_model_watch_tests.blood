@@ -78,7 +78,7 @@ test "what is deployed is compared with the entry, also after an edit during the
         ticks(mut s, mut jobs, 60, 1000)
         assert row_of(s, "qwen4-35b").redeploy && !row_of(s, "qwen4-35b").deploy_unknown
         shutdown(move jobs)
-        assert !got(d, "config/modal-dashboard/apps.json").contains("vertraulich") && !got(d, "config/modal-dashboard/apps.json").contains(KEY)
+        assert !got(d, "config/bloodcloud/apps.json").contains("vertraulich") && !got(d, "config/bloodcloud/apps.json").contains(KEY)
 
         let again = session_new()
         let more = model_jobs_again(d)
@@ -293,7 +293,7 @@ test "a removed app that is still deployed stays in sight after a restart" {
         // Once it is no longer deployed, it is forgotten.
         put_in(d, "apps", TWO_APPS.replace("ap-2\",\"description\":\"app-zwei\",\"state\":\"deployed", "ap-2\",\"description\":\"app-zwei\",\"state\":\"stopped"))
         ticks(mut again, mut more, 100, 5000)
-        assert !got(d, "config/modal-dashboard/apps.json").contains("app-zwei") && again.models.rows.len() == 1
+        assert !got(d, "config/bloodcloud/apps.json").contains("app-zwei") && again.models.rows.len() == 1
         shutdown(move more)
     }
 }

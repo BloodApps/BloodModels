@@ -35,7 +35,7 @@ Optional:
 | `VLLM_API_KEY` | API-Schlüssel. Hat Vorrang vor dem gespeicherten. |
 | `DASHBOARD_USD_PER_HOUR` | Stundensatz für die Kostenschätzung. Hat Vorrang vor dem Satz aus `modal billing rates`. Ist beides nicht verfügbar, gilt 2.0. |
 | `DASHBOARD_USD_CREDITS` | Gratisguthaben pro Monat in USD, Standard 30. |
-| `DASHBOARD_PROJECT_DIR` | Datenordner mit `serve.py` und `models.json`. Ohne Angabe gilt `~/modal`, und nur dieser Ordner (siehe «Datenordner»). |
+| `DASHBOARD_PROJECT_DIR` | Datenordner mit `serve.py` und `models.json`. Ohne Angabe gilt `~/bloodcloud`, und nur dieser Ordner (siehe «Datenordner»). |
 | `LLM_CONTEXT` | Kontextgrösse in Tokens, eine positive ganze Zahl; mit etwas anderem wird nicht bereitgestellt. Ohne sie gilt der Wert des Modells in `models.json`. `serve.py` liest sie beim Bereitstellen; das Dashboard liest dieselbe Variable für «Verbindungen». Sie gilt für jedes Modell. Wurde mit einem anderen Wert bereitgestellt, muss er auch hier gesetzt sein. |
 
 Der Wert von 131072 Tokens für `qwen4-35b` beruht auf einer Schätzung mit `llama-fit-params` (rund 26 von 48 GB Grafikspeicher). Auf der L40S gemessen ist er nicht.
@@ -50,13 +50,13 @@ Im Repo (dort, wo `install.sh` liegt):
 ./install.sh
 ```
 
-Danach startet die App mit `modal-app` oder im Anwendungsmenü über «Modal». Der Befehl heisst nicht `modal`: so heisst die Modal-CLI.
+Danach startet die App mit `bloodcloud` oder im Anwendungsmenü über «BloodCloud». 
 
 Das Skript prüft die Voraussetzungen und sagt, was fehlt und wie du es bekommst. Es ruft weder `sudo` noch Modal auf und installiert keine Systempakete. Es baut das Programm in `dashboard/`, richtet den Datenordner ein und legt an:
 
-- `~/.local/bin/modal-app`: ein Startskript
-- `~/.local/share/applications/modal-app.desktop` (oder unter `$XDG_DATA_HOME`): der Menüeintrag
-- `~/.local/share/icons/hicolor/scalable/apps/modal-app.svg` (ebenso): das Symbol, falls das Repo `assets/modal-app.svg` enthält
+- `~/.local/bin/bloodcloud`: ein Startskript
+- `~/.local/share/applications/bloodcloud.desktop` (oder unter `$XDG_DATA_HOME`): der Menüeintrag
+- `~/.local/share/icons/hicolor/scalable/apps/bloodcloud.svg` (ebenso): das Symbol, falls das Repo `assets/bloodcloud.svg` enthält
 
 Die App braucht weiterhin das Programm im Repo: führe das Skript im Hauptordner aus, nicht in einem Git-Worktree, und nach dem Verschieben des Repos nochmals.
 
@@ -70,7 +70,7 @@ Beim Start aus dem Menü gelten Variablen nicht, die nur deine Shell setzt (etwa
 
 ### Datenordner
 
-Im Datenordner liegen `serve.py` und `models.json` mit deinen Modellen. Er ist vom Repo getrennt: was du in der App hinzufügst, landet nie im Repo. Standard ist `~/modal`. Einen anderen wählst du beim Installieren, mit einem absoluten Pfad ausserhalb des Repos:
+Im Datenordner liegen `serve.py` und `models.json` mit deinen Modellen. Er ist vom Repo getrennt: was du in der App hinzufügst, landet nie im Repo. Standard ist `~/bloodcloud`. Einen anderen wählst du beim Installieren, mit einem absoluten Pfad ausserhalb des Repos:
 
 ```sh
 env DASHBOARD_PROJECT_DIR=$HOME/anderer-ordner ./install.sh
@@ -81,7 +81,7 @@ Das Skript merkt sich den Ordner im Startskript; spätere Aufrufe ohne die Varia
 Im Terminal führst du Modal im Datenordner aus:
 
 ```sh
-cd ~/modal
+cd ~/bloodcloud
 modal deploy serve.py
 modal run serve.py::download
 ```
@@ -94,11 +94,11 @@ Du kannst `./install.sh` jederzeit nochmals ausführen, etwa nach `git pull`:
 - `serve.py` im Datenordner wird auf den Stand des Repos gebracht. War es anders, bleibt die bisherige Fassung als `serve.py.bak` erhalten (weitere als `serve.py.bak2` und so fort; keine wird überschrieben). Eigene Änderungen an `serve.py` musst du also von dort zurückholen.
 - `models.json` wird nur aus dem Repo übernommen, wenn der Datenordner noch keine hat. Danach wird sie nie überschrieben, auch wenn sie fehlerhaft ist. Wählst du später einen anderen Datenordner, ziehen deine Modelle nicht mit: kopiere `models.json` selbst hinüber.
 - Dateien, die nicht von `install.sh` stammen (auch ein fremdes `serve.py`), werden nicht überschrieben; das Skript bricht dann ab, bevor es etwas ändert.
-- Die Dateien der früheren Fassung (`~/.local/bin/modell-dashboard` und `applications/modell-dashboard.desktop`) werden entfernt, sofern sie von deren `install.sh` stammen.
+- Die Dateien früherer Fassungen (`~/.local/bin/modal-app`, `applications/modal-app.desktop` samt Symbol, davor `modell-dashboard`) werden entfernt, sofern sie von deren `install.sh` stammen.
 
 ### Deinstallieren
 
-`~/.local/bin/modal-app`, `applications/modal-app.desktop` und das Symbol löschen. Der Datenordner enthält deine Modelle: lösche ihn nur, wenn du sie nicht mehr brauchst.
+`~/.local/bin/bloodcloud`, `applications/bloodcloud.desktop` und das Symbol löschen. Der Datenordner enthält deine Modelle: lösche ihn nur, wenn du sie nicht mehr brauchst.
 
 ## Bauen und starten
 
@@ -106,11 +106,11 @@ Von Hand, ohne Installation, im Ordner `dashboard`:
 
 ```sh
 blood pkg fetch   # nur beim ersten Mal
-blood build -o modell-dashboard
-./modell-dashboard
+blood build -o bloodcloud
+./bloodcloud
 ```
 
-Ohne `DASHBOARD_PROJECT_DIR` verwendet auch dieses Programm `~/modal`; dort müssen `serve.py` und `models.json` liegen. Ein anderer Ordner: `env DASHBOARD_PROJECT_DIR=/pfad ./modell-dashboard`. Zeigt die Variable ins Repo, schreibt die App dorthin.
+Ohne `DASHBOARD_PROJECT_DIR` verwendet auch dieses Programm `~/bloodcloud`; dort müssen `serve.py` und `models.json` liegen. Ein anderer Ordner: `env DASHBOARD_PROJECT_DIR=/pfad ./bloodcloud`. Zeigt die Variable ins Repo, schreibt die App dorthin.
 
 ## Modelle
 
@@ -130,7 +130,7 @@ Was gerade nicht geht, steht mit dem Grund unter den Knöpfen. Laufen mehrere Mo
 
 **Herkunft der Dateien:** Beim Herunterladen vermerkt die Bibliothek von Hugging Face neben jeder Datei im Volume den Commit. Das Dashboard liest diesen Vermerk und warnt, wenn er nicht zur Revision des Modells passt oder fehlt. Nach einer Änderung von Repo oder Revision also «Erneut herunterladen»; sonst verwendet der Server weiter die alten Dateien.
 
-**Bereitgestellt und eingetragen:** Das Dashboard merkt sich in `~/.config/modal-dashboard/apps.json` (oder unter `$XDG_CONFIG_HOME`), mit welchen Dateien, GPU, Kontext und Abschaltzeit es jede App zuletzt bereitgestellt hat, und zeigt auch nach einem Neustart an, wenn ein erneutes Bereitstellen nötig ist. Schlüssel und Token stehen dort nicht. Weiss es das nicht, etwa nach dem Bereitstellen im Terminal, sagt die Karte das. Hat das Dashboard eine App einmal selbst bereitgestellt, bemerkt es ein späteres Bereitstellen im Terminal mit anderen Angaben nicht.
+**Bereitgestellt und eingetragen:** Das Dashboard merkt sich in `~/.config/bloodcloud/apps.json` (oder unter `$XDG_CONFIG_HOME`), mit welchen Dateien, GPU, Kontext und Abschaltzeit es jede App zuletzt bereitgestellt hat, und zeigt auch nach einem Neustart an, wenn ein erneutes Bereitstellen nötig ist. Schlüssel und Token stehen dort nicht. Weiss es das nicht, etwa nach dem Bereitstellen im Terminal, sagt die Karte das. Hat das Dashboard eine App einmal selbst bereitgestellt, bemerkt es ein späteres Bereitstellen im Terminal mit anderen Angaben nicht.
 
 **Entfernte Modelle:** Ist die App eines entfernten Modells noch bereitgestellt, behält das Dashboard sie im Auge, auch nach einem Neustart. Weckt sie jemand, erscheint sie mit «Stoppen», bis sie endet. Entfernen lässt sich ein Modell erst, wenn sicher nichts mehr läuft: nicht kurz nach einem Weckversuch und erst 5 Minuten nach einem «Stoppen».
 
@@ -148,7 +148,7 @@ Der Server und das Dashboard brauchen denselben Schlüssel. Auf dem Server kommt
 
 1. die Umgebungsvariable `VLLM_API_KEY`
 2. den Schlüsselbund des Systems
-3. die Datei `~/.config/modal-dashboard/key` (oder unter `$XDG_CONFIG_HOME`), die nur du lesen kannst. Sie entsteht nur, wenn der Schlüsselbund nicht erreichbar oder gesperrt ist, und wandert von selbst in den Schlüsselbund, sobald er es nicht mehr ist. Lag dort ein anderer Schlüssel, kommt dieser zu den vorherigen. Vor jeder Änderung prüft das Dashboard mit einem Probeeintrag, ob der Schlüsselbund wirklich offen ist; er fragt dann vielleicht nach dem Passwort.
+3. die Datei `~/.config/bloodcloud/key` (oder unter `$XDG_CONFIG_HOME`), die nur du lesen kannst. Sie entsteht nur, wenn der Schlüsselbund nicht erreichbar oder gesperrt ist, und wandert von selbst in den Schlüsselbund, sobald er es nicht mehr ist. Lag dort ein anderer Schlüssel, kommt dieser zu den vorherigen. Vor jeder Änderung prüft das Dashboard mit einem Probeeintrag, ob der Schlüsselbund wirklich offen ist; er fragt dann vielleicht nach dem Passwort.
 
 Eingerichtet wird er unter «Einstellungen»: «Neuen Schlüssel erzeugen» oder einen eigenen eintippen und «Übernehmen» (die Eingabe ist beim Tippen lesbar). «Anzeigen» zeigt ihn höchstens eine Minute lang, «Kopieren» legt ihn in die Zwischenablage. «Neu einlesen» fragt den Schlüsselbund nochmals, etwa nach dem Entsperren. «Schlüssel hier entfernen» löscht die gespeicherten Schlüssel auf diesem Rechner, nicht den bei Modal. Ist der Schlüsselbund dabei nicht erreichbar, meldet das Fenster, dass dort noch ein Schlüssel liegen kann. Fehlt der Schlüssel oder lehnt ihn der Server ab, führt auf jeder anderen Seite ein Knopf dorthin. Was einen Schlüssel ersetzt oder die gespeicherten löscht, muss ein zweites Mal bestätigt werden.
 
@@ -181,7 +181,7 @@ Geschrieben werden nur diese Dateien:
 | Programm | Datei | Aufruf |
 |---|---|---|
 | OpenCode | `~/.local/bin/opencode-modal`, dazu der Provider `modal-dashboard` in `~/.config/opencode/opencode.jsonc` (falls vorhanden) oder `opencode.json`; mit OpenCode Desktop auch `~/.local/bin/opencode-desktop-modal` und die `Exec`-Zeilen in `~/.local/share/applications/opencode-desktop.desktop` bzw. `ai.opencode.desktop.desktop` | `opencode-modal`; es startet mit `modal-dashboard/<Kennung>`, das Standardmodell bleibt. «Testen» benutzt die eigenen OpenCode-Einstellungen, speichert eine Sitzung und kann Anfragen wiederholen |
-| Claude Code (inoffiziell) | `~/.local/bin/claude-modal` | `claude-modal`; eigenes Konfigurationsverzeichnis `~/.config/modal-dashboard/claude`, `~/.claude` bleibt unberührt |
+| Claude Code (inoffiziell) | `~/.local/bin/claude-modal` | `claude-modal`; eigenes Konfigurationsverzeichnis `~/.config/bloodcloud/claude`, `~/.claude` bleibt unberührt |
 | OpenAI-kompatibel | `~/.local/bin/modal-openai` | `modal-openai PROGRAMM [ARGUMENTE]` setzt `OPENAI_BASE_URL`, `OPENAI_API_KEY` und `OPENAI_MODEL` |
 
 Vor jeder Änderung an der OpenCode-Konfiguration und am Menüeintrag entsteht daneben eine Sicherung `<Name>.modal-backup-<Zeit>` (nur für dich lesbar). Gleichnamige Dateien und Einträge, die nicht vom Dashboard stammen, werden nie geändert. Der Schlüssel steht in keiner dieser Dateien: Die Skripte holen ihn beim Start aus `VLLM_API_KEY`, sonst aus dem Schlüsselbund oder der Schlüsseldatei. Liegt `~/.local/bin` nicht im `PATH`, warnt die Karte.

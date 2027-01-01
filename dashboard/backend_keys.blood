@@ -16,10 +16,15 @@
 // Inside the app only `KeyStore` holds clear keys. The one exception is `Session.key`, on request:
 // `shown` while the key is revealed, and `copy` until the window has taken it.
 
+/// The name in the keyring. It is still the earlier name of the app, so that saved keys are found
+/// without copying them.
 const SERVICE: str = "modal-dashboard"
 const SECRET_NAME: str = "vllm-key"
 /// The file for `modal secret create`; the process id follows.
-pub const SECRET_FILE: str = "modal-dashboard-secret-"
+pub const SECRET_FILE: str = "bloodcloud-secret-"
+/// As an app of the earlier name called it.
+const OLD_SECRET_FILE: str = "modal-dashboard-secret-"
+const OLD_PROCESS: str = "modell-dashboar"
 /// An unlock prompt needs a person.
 const KEYRING_MAX_S: u64 = 60
 const WRITE_MAX_S: u64 = 60
@@ -286,15 +291,22 @@ priv fn ring_answer(r: JobResult, key: str) -> Ring {
 
 // ---- Files ----
 
-/// The app's folder below the user's configuration; `.None` without a home.
-pub fn key_folder() -> Option<str> needs { std.sys.Env } {
+/// The app's folder below the user's configuration; `.None` without a home. A folder of the earlier
+/// name that `move_old_config` could not move stays in use.
+pub fn key_folder() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
     let config = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
-    if config.starts_with("/") { return .Some(std.path.join(config, SERVICE)) }
-    let home = std.sys.Env.var("HOME") ?? ""
-    if home.starts_with("/") { .Some("$home/.config/$SERVICE") } else { .None }
+    if !config.starts_with("/") {
+        let home = std.sys.Env.var("HOME") ?? ""
+        if !home.starts_with("/") { return .None }
+        config = "$home/.config"
+    }
+    let new = std.path.join(config, FOLDER)
+    let old = std.path.join(config, OLD_FOLDER)
+    let unmoved = !(std.sys.Fs.exists(new) ?? true) && (std.sys.Fs.exists(old) ?? false)
+    .Some(if unmoved { old } else { new })
 }
 
-pub fn in_folder(name: str) -> str needs { std.sys.Env } {
+pub fn in_folder(name: str) -> str needs { std.sys.Fs, std.sys.Env } {
     if key_folder() is .Some(dir) { std.path.join(dir, name) } else { "" }
 }
 
@@ -383,11 +395,13 @@ pub fn remove_leftovers() needs { std.sys.Fs, std.sys.Env } {
     let me = std.sys.Fs.read_link("/proc/self") ?? ""
     let my_name = std.sys.Fs.read_text("/proc/self/comm") ?? ""
     for entry in std.sys.Fs.list(dir) ?? [] {
-        if !entry.name.starts_with(SECRET_FILE) { continue }
-        let pid = entry.name.replace(SECRET_FILE, "").replace(".json", "")
+        let old = entry.name.starts_with(OLD_SECRET_FILE)
+        if !old && !entry.name.starts_with(SECRET_FILE) { continue }
+        let pid = entry.name.replace(if old { OLD_SECRET_FILE } else { SECRET_FILE }, "").replace(".json", "")
         let id: Option<u64> = try std.num.parse_u64(pid)
         let name = if id.is_some() { std.sys.Fs.read_text("/proc/$pid/comm") ?? "" } else { "" }
-        let in_use = pid != me && !name.is_empty() && name == my_name
+        let same = if old { name.starts_with(OLD_PROCESS) } else { name == my_name }
+        let in_use = pid != me && !name.is_empty() && same
         if !in_use { let _ = remove_file(std.path.join(dir, entry.name)) }
     }
 }
@@ -734,7 +748,7 @@ pub fn launch_keys(mut jobs: Jobs, now_ns: u64) needs { std.sys.Process, std.sys
         }
         .Store { place } => {
             argv.push("store")
-            argv.push("--label=Modal: API-Schlüssel")
+            argv.push("--label=BloodCloud: API-Schlüssel")
             input = stored_text(jobs.keys, place)
             place
         }
@@ -938,7 +952,7 @@ priv fn forget_refusal(mut s: Session) {
     if s.wake_error == NOTICE_BAD_KEY { s.wake_error = "" }
 }
 
-pub fn refresh_key(mut s: Session, mut ks: KeyStore, t: Track, now_ns: u64) needs { std.sys.Env } {
+pub fn refresh_key(mut s: Session, mut ks: KeyStore, t: Track, now_ns: u64) needs { std.sys.Fs, std.sys.Env } {
     let from_env = (std.sys.Env.var("VLLM_API_KEY") ?? "").trim()
     let used = active_key(ks) ?? ""
     let file = in_folder(place_file(.Active))

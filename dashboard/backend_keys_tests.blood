@@ -47,7 +47,7 @@ priv fn put(path: str, text: str) needs { std.sys.Fs } { let _ = try std.sys.wri
 /// What lies in the private folder about keys, without the lock.
 priv fn key_files(dir: str) -> Vec<str> needs { std.sys.Fs } {
     let names: Vec<str> = []
-    for entry in std.sys.Fs.list("$dir/config/modal-dashboard") ?? [] {
+    for entry in std.sys.Fs.list("$dir/config/bloodcloud") ?? [] {
         if entry.name != ".key.lock" && entry.name != "apps.json" { names.push(entry.name.clone()) }
     }
     names
@@ -122,8 +122,8 @@ test "a key in a file moves to the keyring once there is one" {
         defer std.r#test.TempDir.close_quiet(move dir)
         let d = dir.path()
         key_world(d)
-        let _ = try std.sys.Fs.make_dir_all("$d/config/modal-dashboard")
-        put("$d/config/modal-dashboard/key", "$NEW\n")
+        let _ = try std.sys.Fs.make_dir_all("$d/config/bloodcloud")
+        put("$d/config/bloodcloud/key", "$NEW\n")
         put("$d/ring/active", OLD)
         let s = session_new()
         let jobs = key_jobs(d, "exit 1")
@@ -132,7 +132,7 @@ test "a key in a file moves to the keyring once there is one" {
         assert s.key.source is .Keyring
         assert s.key.masked == masked_key(NEW)
         assert text_of("$d/ring/active") == NEW
-        assert !(std.sys.Fs.exists("$d/config/modal-dashboard/key") ?? true)
+        assert !(std.sys.Fs.exists("$d/config/bloodcloud/key") ?? true)
     }
 }
 
@@ -142,7 +142,7 @@ test "without a keyring the key is in a private file, even in a folder that was 
         defer std.r#test.TempDir.close_quiet(move dir)
         let d = dir.path()
         key_world(d)
-        let folder = "$d/config/modal-dashboard"
+        let folder = "$d/config/bloodcloud"
         let _ = try std.sys.Fs.make_dir_all(folder)
         assert mode_of(folder) != 0o700
         let s = session_new()
@@ -347,7 +347,7 @@ test "secret files of dead apps are removed at the start" {
         let d = dir.path()
         key_world(d)
         // Process 1 runs, but it is another program.
-        for name in ["${SECRET_FILE}999999999.json", "${SECRET_FILE}1.json", "${SECRET_FILE}x.json", "etwas-anderes"] { put("$d/run/$name", "x") }
+        for name in ["${SECRET_FILE}999999999.json", "${SECRET_FILE}1.json", "${SECRET_FILE}x.json", "modal-dashboard-secret-999999999.json", "etwas-anderes"] { put("$d/run/$name", "x") }
         let s = session_new()
         let jobs = key_jobs(d, "exit 1")
         step(mut s, mut jobs, .Tick)
@@ -411,7 +411,7 @@ test "discard drops the new key, forget all saved ones" {
 }
 
 test "a running container from before the write has to go, a newer one does not" {
-    provide { std.sys.Env.Test } {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
         std.sys.Env.Test.set("XDG_CONFIG_HOME", "/nonexistent")
         let s = session_new()
         let ks = KeyStore { active: OLD, active_in: .Keyring, loaded: true, written_s: .Some(1000) }
@@ -472,8 +472,8 @@ test "taking a key over keeps the old one, which can be brought back and swapped
             let s = session_new()
             let jobs = key_jobs(d, "sleep 60")
             if !with_ring { jobs.programs.secret_tool = ["sh", "-c", NO_RING] }
-            let place = if with_ring { "$d/ring/" } else { "$d/config/modal-dashboard/key-" }
-            let active = if with_ring { "$d/ring/active" } else { "$d/config/modal-dashboard/key" }
+            let place = if with_ring { "$d/ring/" } else { "$d/config/bloodcloud/key-" }
+            let active = if with_ring { "$d/ring/active" } else { "$d/config/bloodcloud/key" }
             assert check_until(mut s, mut jobs, 1000, is_idle)
             assert settled(mut s, mut jobs, .Enter { text: OLD }) && !s.key.replaces_saved
             assert settled(mut s, mut jobs, .KeepLocally) && s.key.previous_masked.is_empty()
@@ -516,7 +516,7 @@ test "an old key that cannot be saved as the previous one stays in use" {
         put("$d/ring/pending", NEW)
         // Neither the keyring nor the folder takes it.
         let _ = try std.sys.Fs.make_dir_all("$d/ring/previous")
-        let _ = try std.sys.Fs.make_dir_all("$d/config/modal-dashboard/key-previous/x")
+        let _ = try std.sys.Fs.make_dir_all("$d/config/bloodcloud/key-previous/x")
         let s = session_new()
         let jobs = key_jobs(d, "exit 1")
         assert check_until(mut s, mut jobs, 1000, is_idle)
@@ -542,8 +542,8 @@ test "after an open write nothing replaces a pending key that cannot be read" {
         key_world(d)
         put("$d/ring/active", OLD)
         put("$d/ring/pending", NEW)
-        let _ = try std.sys.Fs.make_dir_all("$d/config/modal-dashboard")
-        put("$d/config/modal-dashboard/write-unconfirmed", "")
+        let _ = try std.sys.Fs.make_dir_all("$d/config/bloodcloud")
+        put("$d/config/bloodcloud/write-unconfirmed", "")
         let s = session_new()
         let jobs = key_jobs(d, "exit 1")
         let ring = jobs.programs.secret_tool.clone()
@@ -722,7 +722,7 @@ priv fn set_ring(mut jobs: Jobs, dir: str, mode: str) {
 priv fn all_stored(dir: str) -> Vec<str> needs { std.sys.Fs } {
     let keys: Vec<str> = []
     for name in ["active", "pending", "previous"] { add_keys(mut keys, keys_in(text_of("$dir/ring/$name"))) }
-    for name in ["key", "key-pending", "key-previous"] { add_keys(mut keys, keys_in(text_of("$dir/config/modal-dashboard/$name"))) }
+    for name in ["key", "key-pending", "key-previous"] { add_keys(mut keys, keys_in(text_of("$dir/config/bloodcloud/$name"))) }
     keys
 }
 
@@ -809,10 +809,10 @@ test "a keyring key joins the previous ones even if files hold two newer keys" {
         defer std.r#test.TempDir.close_quiet(move dir)
         let d = dir.path()
         key_world(d)
-        let _ = try std.sys.Fs.make_dir_all("$d/config/modal-dashboard")
+        let _ = try std.sys.Fs.make_dir_all("$d/config/bloodcloud")
         put("$d/ring/active", "dummy-key-a-0001")
-        put("$d/config/modal-dashboard/key", "dummy-key-c-0003")
-        put("$d/config/modal-dashboard/key-previous", "dummy-key-b-0002")
+        put("$d/config/bloodcloud/key", "dummy-key-c-0003")
+        put("$d/config/bloodcloud/key-previous", "dummy-key-b-0002")
         let s = session_new()
         let jobs = key_jobs(d, "exit 1")
         assert check_until(mut s, mut jobs, 1000, is_idle)
