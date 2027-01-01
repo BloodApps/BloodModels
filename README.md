@@ -1,8 +1,8 @@
-# BloodCloud
+# BloodModels
 
 A desktop app to deploy, control and chat with your own AI models on Modal.
 
-[Modal](https://modal.com) is a cloud service that runs your code on rented GPUs. BloodCloud is not made
+[Modal](https://modal.com) is a cloud service that runs your code on rented GPUs. BloodModels is not made
 or endorsed by Modal.
 
 ## Status
@@ -23,7 +23,7 @@ You need Blood 0.0.25, Clang 19 or newer, wgpu-native, curl and the Modal CLI, s
 ./install.sh
 ```
 
-Then start it with `bloodcloud` or from the application menu.
+Then start it with `bloodmodels` or from the application menu.
 
 **Running a model costs money** on your Modal account. The manual says which actions do.
 

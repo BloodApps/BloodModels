@@ -21,8 +21,10 @@
 const SERVICE: str = "modal-dashboard"
 const SECRET_NAME: str = "vllm-key"
 /// The file for `modal secret create`; the process id follows.
-pub const SECRET_FILE: str = "bloodcloud-secret-"
-/// As an app of the earlier name called it.
+pub const SECRET_FILE: str = "bloodmodels-secret-"
+/// As an app of an earlier name called it, and the start of that app's process name.
+const CLOUD_SECRET_FILE: str = "bloodcloud-secret-"
+const CLOUD_PROCESS: str = "bloodcloud"
 const OLD_SECRET_FILE: str = "modal-dashboard-secret-"
 const OLD_PROCESS: str = "modell-dashboar"
 /// An unlock prompt needs a person.
@@ -283,9 +285,12 @@ pub fn key_folder() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
         config = "$home/.config"
     }
     let new = std.path.join(config, FOLDER)
-    let old = std.path.join(config, OLD_FOLDER)
-    let unmoved = !(std.sys.Fs.exists(new) ?? true) && (std.sys.Fs.exists(old) ?? false)
-    .Some(if unmoved { old } else { new })
+    if std.sys.Fs.exists(new) ?? true { return .Some(new) }
+    for earlier in [CLOUD_FOLDER, OLD_FOLDER] {
+        let old = std.path.join(config, earlier)
+        if std.sys.Fs.exists(old) ?? false { return .Some(old) }
+    }
+    .Some(new)
 }
 
 pub fn in_folder(name: str) -> str needs { std.sys.Fs, std.sys.Env } {
@@ -377,12 +382,19 @@ pub fn remove_leftovers() needs { std.sys.Fs, std.sys.Env } {
     let me = std.sys.Fs.read_link("/proc/self") ?? ""
     let my_name = std.sys.Fs.read_text("/proc/self/comm") ?? ""
     for entry in std.sys.Fs.list(dir) ?? [] {
-        let old = entry.name.starts_with(OLD_SECRET_FILE)
-        if !old && !entry.name.starts_with(SECRET_FILE) { continue }
-        let pid = entry.name.replace(if old { OLD_SECRET_FILE } else { SECRET_FILE }, "").replace(".json", "")
+        let earlier: Option<(str, str)> = if entry.name.starts_with(CLOUD_SECRET_FILE) {
+            .Some((CLOUD_SECRET_FILE.clone(), CLOUD_PROCESS.clone()))
+        } else if entry.name.starts_with(OLD_SECRET_FILE) {
+            .Some((OLD_SECRET_FILE.clone(), OLD_PROCESS.clone()))
+        } else {
+            .None
+        }
+        if earlier.is_none() && !entry.name.starts_with(SECRET_FILE) { continue }
+        let prefix = match earlier { .Some((file, _)) => file.clone(), .None => SECRET_FILE.clone() }
+        let pid = entry.name.replace(prefix, "").replace(".json", "")
         let id: Option<u64> = try std.num.parse_u64(pid)
         let name = if id.is_some() { std.sys.Fs.read_text("/proc/$pid/comm") ?? "" } else { "" }
-        let same = if old { name.starts_with(OLD_PROCESS) } else { name == my_name }
+        let same = match earlier { .Some((_, process)) => name.starts_with(process), .None => name == my_name }
         let in_use = pid != me && !name.is_empty() && same
         if !in_use { let _ = remove_file(std.path.join(dir, entry.name)) }
     }
@@ -730,7 +742,7 @@ pub fn launch_keys(mut jobs: Jobs, now_ns: u64, l: Language = .German) needs { s
         }
         .Store { place } => {
             argv.push("store")
-            argv.push("--label=BloodCloud: API-Schlüssel")
+            argv.push("--label=BloodModels: API-Schlüssel")
             input = stored_text(jobs.keys, place)
             place
         }

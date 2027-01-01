@@ -34,7 +34,7 @@ fn run_window() -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.
         going = r.next(
             mut app,
             { _a, mut sh =>
-                sh.window_with(ui.app.MAIN, "BloodCloud", ui.app.WindowSpec {
+                sh.window_with(ui.app.MAIN, "BloodModels", ui.app.WindowSpec {
                     kind: .Standard { initial_size: ui.app.Size.new(1200.0, 780.0), min: .Some(ui.app.Size.new(900.0, 600.0)) }
                 })
                 sh.every("tick", std.time.millis(200), Msg.Tick)

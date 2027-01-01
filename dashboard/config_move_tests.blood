@@ -23,7 +23,7 @@ priv fn old_folder(at: str) needs { std.sys.Fs } {
 priv fn moved_text(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) ?? "(nothing)" }
 
 priv fn is_link_to_new(path: str) -> bool needs { std.sys.Fs } {
-    (try std.sys.Fs.read_link(path)).ok() is .Some(target) && target == "bloodcloud"
+    (try std.sys.Fs.read_link(path)).ok() is .Some(target) && target == "bloodmodels"
 }
 
 priv fn is_there(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.lstat(path)).is_ok() }
@@ -34,12 +34,12 @@ priv fn mode_bits(path: str) -> u16 needs { std.sys.Fs } {
 
 /// The new folder holds all of the old one, the old name leads there, and no mark is left.
 priv fn assert_moved(config: str) needs { std.sys.Fs } {
-    assert moved_text("$config/bloodcloud/key") == "$OLD_KEY\n"
-    assert mode_bits("$config/bloodcloud/key") == 0o600
-    assert moved_text("$config/bloodcloud/apps.json") == "[]\n"
-    assert moved_text("$config/bloodcloud/claude/settings.json") == "{}\n"
+    assert moved_text("$config/bloodmodels/key") == "$OLD_KEY\n"
+    assert mode_bits("$config/bloodmodels/key") == 0o600
+    assert moved_text("$config/bloodmodels/apps.json") == "[]\n"
+    assert moved_text("$config/bloodmodels/claude/settings.json") == "{}\n"
     assert is_link_to_new("$config/modal-dashboard")
-    assert !is_there("$config/bloodcloud/$MOVE_MARK")
+    assert !is_there("$config/bloodmodels/$MOVE_MARK")
 }
 
 test "move: the old folder becomes the new one, and the old name leads there" {
@@ -54,7 +54,7 @@ test "move: the old folder becomes the new one, and the old name leads there" {
         assert_moved(config)
         move_old_config()
         assert_moved(config)
-        assert key_folder() == .Some("$config/bloodcloud")
+        assert key_folder() == .Some("$config/bloodmodels")
         // A script of before still reads the key where it did.
         assert moved_text("$config/modal-dashboard/key") == "$OLD_KEY\n"
     }
@@ -67,7 +67,7 @@ test "move: a fresh installation gets the new name and nothing else" {
         let d = dir.path()
         move_world(d)
         move_old_config()
-        assert key_folder() == .Some("$d/home/.config/bloodcloud")
+        assert key_folder() == .Some("$d/home/.config/bloodmodels")
         assert (std.sys.Fs.list("$d/home/.config") ?? []).is_empty()
     }
 }
@@ -86,7 +86,7 @@ test "move: a move that was cut off is finished by the next start" {
         assert_moved(config)
         // Cut off after the rename: the link is missing.
         let _ = try std.sys.Fs.remove("$config/modal-dashboard")
-        put_private("$config/bloodcloud/$MOVE_MARK", "")
+        put_private("$config/bloodmodels/$MOVE_MARK", "")
         move_old_config()
         assert_moved(config)
     }
@@ -101,19 +101,19 @@ test "move: two folders are merged file by file, and nothing is overwritten" {
         let config = "$d/home/.config"
         // As after a move that was cut off halfway, with a lock of each app.
         old_folder("$config/modal-dashboard")
-        let _ = try std.sys.Fs.make_dir_all("$config/bloodcloud")
-        put_private("$config/bloodcloud/key-pending", "dummy-key-pending-0002\n")
-        put_private("$config/bloodcloud/.key.lock", "")
+        let _ = try std.sys.Fs.make_dir_all("$config/bloodmodels")
+        put_private("$config/bloodmodels/key-pending", "dummy-key-pending-0002\n")
+        put_private("$config/bloodmodels/.key.lock", "")
         put_private("$config/modal-dashboard/.key.lock", "")
         move_old_config()
         assert_moved(config)
-        assert moved_text("$config/bloodcloud/key-pending") == "dummy-key-pending-0002\n"
+        assert moved_text("$config/bloodmodels/key-pending") == "dummy-key-pending-0002\n"
         // The same name in both: both stay as they are.
         let _ = try std.sys.Fs.remove("$config/modal-dashboard")
         let _ = try std.sys.Fs.make_dir_all("$config/modal-dashboard")
         put_private("$config/modal-dashboard/key", "dummy-key-other-0003")
         move_old_config()
-        assert moved_text("$config/bloodcloud/key") == "$OLD_KEY\n"
+        assert moved_text("$config/bloodmodels/key") == "$OLD_KEY\n"
         assert moved_text("$config/modal-dashboard/key") == "dummy-key-other-0003"
     }
 }
@@ -128,12 +128,12 @@ test "move: a folder that is a link of the user stays one" {
         old_folder("$d/dotfiles")
         let _ = try std.sys.Fs.symlink("$d/dotfiles", "$config/modal-dashboard")
         move_old_config()
-        assert (try std.sys.Fs.read_link("$config/bloodcloud")).ok() == .Some("$d/dotfiles")
+        assert (try std.sys.Fs.read_link("$config/bloodmodels")).ok() == .Some("$d/dotfiles")
         assert is_link_to_new("$config/modal-dashboard")
         assert moved_text("$config/modal-dashboard/key") == "$OLD_KEY\n"
         assert !is_there("$d/dotfiles/$MOVE_MARK")
         move_old_config()
-        assert moved_text("$config/bloodcloud/key") == "$OLD_KEY\n"
+        assert moved_text("$config/bloodmodels/key") == "$OLD_KEY\n"
     }
 }
 
@@ -183,5 +183,23 @@ test "move: after it the key is found, and its file has not been copied" {
         shutdown(move jobs)
         assert s.key.source is .File
         assert s.key.masked == masked_key(OLD_KEY)
+    }
+}
+
+test "move: the folder of BloodCloud moves, and the first name still leads to the key" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let dir = std.r#test.TempDir.with_prefix("dash")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let d = dir.path()
+        move_world(d)
+        let config = "$d/home/.config"
+        let _ = try std.sys.Fs.make_dir_all("$config/bloodcloud")
+        put_private("$config/bloodcloud/key", "dummy-key-cloud-0001\n")
+        let _ = try std.sys.Fs.symlink("bloodcloud", "$config/modal-dashboard")
+        move_old_config()
+        assert moved_text("$config/bloodmodels/key") == "dummy-key-cloud-0001\n"
+        assert moved_text("$config/bloodcloud/key") == "dummy-key-cloud-0001\n"
+        assert moved_text("$config/modal-dashboard/key") == "dummy-key-cloud-0001\n"
+        assert !is_there("$config/bloodmodels/$CLOUD_MARK")
     }
 }

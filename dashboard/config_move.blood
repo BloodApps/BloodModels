@@ -1,33 +1,45 @@
-// The app was called Modal before, and its folder below the configuration `modal-dashboard`. It is
-// moved by renaming, so that no key is ever copied and every step is done in full or not at all. The
-// old name then leads to the new folder: scripts written before still read the key file there.
+// The app was called BloodCloud before, and Modal before that, with the folders `bloodcloud` and
+// `modal-dashboard` below the configuration. A folder is moved by renaming, so that no key is ever
+// copied and every step is done in full or not at all. The old name then leads to the new folder:
+// scripts written before still read the key file there.
 
-pub const FOLDER: str = "bloodcloud"
+pub const FOLDER: str = "bloodmodels"
+/// The folder of the name before this one.
+pub const CLOUD_FOLDER: str = "bloodcloud"
+/// The folder of the first name.
 pub const OLD_FOLDER: str = "modal-dashboard"
 /// Set while the folder moves, so that a start after a cut-off move still sets the link.
 pub const MOVE_MARK: str = ".moved-from-modal-dashboard"
+/// The same while the folder of BloodCloud moves: each move needs its own.
+pub const CLOUD_MARK: str = ".moved-from-bloodcloud"
 const LOCK_FILE: str = ".key.lock"
 
 /// Moves the folder of an earlier installation to its new name. To be called before anything reads
 /// or writes there. A step that fails leaves the files where they are, and the next start tries again.
 pub fn move_old_config() needs { std.sys.Fs, std.sys.Env } {
     let xdg = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
-    if xdg.starts_with("/") { let _ = move_folder(xdg) }
+    if xdg.starts_with("/") { move_folders(xdg) }
     // The folder of Claude Code is always below HOME.
     let home = std.sys.Env.var("HOME") ?? ""
-    if home.starts_with("/") { let _ = move_folder("$home/.config") }
+    if home.starts_with("/") { move_folders("$home/.config") }
 }
 
 priv fn kind_at(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
     if (try std.sys.Fs.lstat(path)).ok() is .Some(st) { .Some(st.kind) } else { .None }
 }
 
+/// The newer name first, so that what it holds wins.
+priv fn move_folders(base: str) needs { std.sys.Fs } {
+    let _ = move_folder(base, CLOUD_FOLDER, CLOUD_MARK)
+    let _ = move_folder(base, OLD_FOLDER, MOVE_MARK)
+}
+
 /// `false` if a step failed; the next start tries again.
-priv fn move_folder(base: str) -> bool needs { std.sys.Fs } {
-    let old = std.path.join(base, OLD_FOLDER)
+priv fn move_folder(base: str, earlier: str, mark_name: str) -> bool needs { std.sys.Fs } {
+    let old = std.path.join(base, earlier)
     let new = std.path.join(base, FOLDER)
-    let mark = std.path.join(new, MOVE_MARK)
-    let old_mark = std.path.join(old, MOVE_MARK)
+    let mark = std.path.join(new, mark_name)
+    let old_mark = std.path.join(old, mark_name)
     try {
         match kind_at(old) {
             .None => {}
@@ -42,7 +54,7 @@ priv fn move_folder(base: str) -> bool needs { std.sys.Fs } {
                     std.sys.write_text(old_mark, "")?
                     std.sys.Fs.rename(old, new)?
                 } else {
-                    if !merge_into(old, new)? { return true }
+                    if !merge_into(old, new, mark_name)? { return true }
                 }
             }
             .Some(_) => return true
@@ -56,14 +68,14 @@ priv fn move_folder(base: str) -> bool needs { std.sys.Fs } {
 }
 
 /// Moves what `new` does not have yet, and removes `old` if nothing is left there.
-priv fn merge_into(old: str, new: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn merge_into(old: str, new: str, mark_name: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
     if !(std.sys.Fs.stat(new)?.kind is .Dir) { return false }
-    std.sys.write_text(std.path.join(new, MOVE_MARK), "")?
+    std.sys.write_text(std.path.join(new, mark_name), "")?
     let kept = false
     for entry in std.sys.Fs.list(old)? {
         let from = std.path.join(old, entry.name)
         let to = std.path.join(new, entry.name)
-        if entry.name == MOVE_MARK || entry.name == LOCK_FILE {
+        if entry.name == MOVE_MARK || entry.name == CLOUD_MARK || entry.name == LOCK_FILE {
             // Empty files that hold nothing to keep.
             std.sys.Fs.remove(from)?
         } else if kind_at(to).is_none() {
@@ -73,7 +85,7 @@ priv fn merge_into(old: str, new: str) -> bool needs { std.sys.Fs } fails { std.
         }
     }
     if kept {
-        std.sys.Fs.remove(std.path.join(new, MOVE_MARK))?
+        std.sys.Fs.remove(std.path.join(new, mark_name))?
         return false
     }
     std.sys.Fs.remove(old)?
