@@ -1,5 +1,5 @@
-// The streamed answer of a chat request: OpenAI-compatible server-sent events, followed by the line
-// that curl's write-out adds. Pure, so that tests can feed it any chunks of bytes.
+// The streamed answer of a chat request: OpenAI-compatible server-sent events. Pure, so that tests
+// can feed it any chunks of bytes.
 
 /// Tokens and speed of one answer; a figure the server left out is 0.
 @derive(Copy)
@@ -11,7 +11,7 @@ pub struct ReplyStats {
 
 /// What has arrived of one answer.
 pub struct Reply {
-    /// The bytes after the last newline: an unfinished line, at the end the HTTP status.
+    /// The bytes after the last newline: an unfinished line.
     pub pending: std.bytes.Bytes = std.bytes.Bytes.new()
     pub content: str = ""
     pub reasoning: str = ""
@@ -37,9 +37,11 @@ pub fn feed_reply(mut r: Reply, chunk: [u8]) {
     }
 }
 
-/// The HTTP status of curl's write-out, once the output has ended; 0 if there is none.
-pub fn reply_status(r: Reply) -> u64 {
-    std.num.parse_u64(std.text.from_utf8_lossy(r.pending).trim()) ?? 0
+/// Takes in the last line once the stream has ended, even without a newline after it.
+pub fn finish_reply(mut r: Reply) {
+    if r.pending.is_empty() { return }
+    take_line(mut r)
+    r.pending.clear()
 }
 
 priv fn take_line(mut r: Reply) {

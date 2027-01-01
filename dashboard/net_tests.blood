@@ -1,0 +1,445 @@
+// The requests against a server on 127.0.0.1: nothing here reaches the network. For TLS the test
+// makes its own certificate authority with `openssl` and lets the client trust it instead of the
+// certificates of the system.
+
+const NET_KEY: str = "sk-test-geheim"
+
+/// The parts of `std.sys.Host` that a request uses; the certificates are each test's own.
+priv bundle SocketLayers = { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Dns.Live }
+
+priv fn net_listener() -> std.os.Fd from {} needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+}
+
+priv fn net_port(listener: std.os.Fd) -> u16 needs { std.sys.Net } { std.sys.Net.local_port(listener) ?? 0 }
+
+/// Whether `request` is there with its head and as much body as the head announces.
+priv fn net_is_whole(request: str) -> bool {
+    let .Some(head_end) = (try request.find("\r\n\r\n")).ok() else { return false }
+    let wanted: u64 = 0
+    let head = request[..head_end].clone()
+    for line in head.split("\r\n") {
+        if line.starts_with("Content-Length: ") { wanted = std.num.parse_u64(line.replace("Content-Length: ", "")) ?? 0 }
+    }
+    request.len() >= head_end + 4 + wanted
+}
+
+/// One whole request from `fd`; what there is when the other side ends before.
+priv fn net_read(fd: std.os.Fd) -> str needs { std.sys.Net } {
+    let got = std.bytes.Bytes.new()
+    while !net_is_whole(std.text.from_utf8_lossy(got)) {
+        if ((try std.sys.Net.recv(fd, mut got)).ok() ?? 0u64) == 0 { break }
+    }
+    std.text.from_utf8_lossy(got)
+}
+
+/// Takes one connection, reads its request, answers with `reply` and closes. Returns the request.
+priv fn net_serve_once(listener: std.os.Fd, reply: str) -> str needs { std.sys.Net } {
+    let got = try std.sys.Net.accept(listener)
+    match move got {
+        .Ok(fd) => {
+            let request = net_read(fd)
+            let _ = try std.sys.Net.send(fd, std.bytes.of_str(reply))
+            std.sys.Net.close_quiet(move fd)
+            request
+        }
+        .Err(_) => ""
+    }
+}
+
+/// Whether nobody is waiting to connect to `listener`.
+priv fn net_nobody(listener: std.os.Fd) -> bool needs { std.sys.Net } {
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+    match move (try std.sys.Net.accept_nonblocking(listener)) {
+        .Ok(fd) => {
+            std.sys.Net.close_quiet(move fd)
+            false
+        }
+        .Err(_) => true
+    }
+}
+
+priv fn net_reply(status: str, headers: str, body: str) -> str {
+    "HTTP/1.1 $status\r\n${headers}Content-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+}
+
+/// Asks once without lanes and returns how it went, in words a test can compare.
+priv fn net_ask(request: NetRequest) -> Http needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls, std.tasks.Tasks } {
+    let events: std.sync.Channel<NetEvent> = std.sync.Channel.unbounded()
+    let sink = std.sync.Channel.sink(events)
+    net_fetch(request, sink)
+    std.sync.Sink.release(move sink)
+    let status: u64 = 0
+    let location = ""
+    let body = std.bytes.Bytes.new()
+    let result = Http.Unreachable
+    loop {
+        match std.sync.Channel.try_recv(events) {
+            .Ok(.Head { status: s, location: l }) => {
+                status = s
+                location = l.clone()
+            }
+            .Ok(.Data { bytes }) => body.push_bytes(bytes.view_of())
+            .Ok(.End) => {
+                result = .Answer { status, body: std.text.from_utf8_lossy(body), location: location.clone() }
+                break
+            }
+            .Ok(.Failed { why }) => {
+                result = net_failed(why)
+                break
+            }
+            .Err(_) => break
+        }
+    }
+    std.sync.Channel.release(move events)
+    result
+}
+
+priv fn net_words(h: Http) -> str {
+    match h {
+        .Answer { status, body, location } => "$status $body $location".trim().clone()
+        .TimedOut => "timed out"
+        .Unreachable => "unreachable"
+        .Untrusted => "untrusted"
+        .TooLarge => "too large"
+        .Refused => "refused"
+    }
+}
+
+priv fn net_get(port: u16) -> NetRequest { NetRequest { url: "http://127.0.0.1:$port/x", token: NET_KEY.clone(), max_s: 20 } }
+
+test "only https and this computer are asked" {
+    assert net_may_ask("https://huggingface.co/api/models")
+    assert net_may_ask("https://a--b.modal.run/health")
+    assert net_may_ask("http://127.0.0.1:8000/health")
+    assert net_may_ask("http://127.0.0.1:9")
+    for url in ["http://huggingface.co/api", "http://localhost:8000/x", "http://127.0.0.1/x", "http://127.0.0.1:/x", "http://127.0.0.1:8@example.org/x", "http://127.0.0.1.example.org:80/x", "ftp://127.0.0.1:21/x", "//huggingface.co/api", ""] {
+        assert !net_may_ask(url)
+    }
+}
+
+test "a request carries the key in its header; a body is sent as JSON, once" {
+    provide { SocketLayers, NetLayers, std.sys.TlsRoots.Test, std.tasks.PoolTasks } {
+        let l = net_listener()?
+        defer std.sys.Net.close_quiet(move l)
+        let port = net_port(l)
+        let (got, answer) = all { net_serve_once(l, net_reply("200 OK", "", "fine")), net_ask(net_get(port)) }
+        assert net_words(answer) == "200 fine"
+        assert got.starts_with("GET /x HTTP/1.1\r\n")
+        assert got.contains("\r\nAuthorization: Bearer $NET_KEY\r\n")
+        assert got.ends_with("\r\n\r\n")
+        let body = "{\"q\":\"Grüezi\"}"
+        let post = NetRequest { url: "http://127.0.0.1:$port/v1/chat/completions", token: NET_KEY.clone(), body: body.clone(), max_s: 20 }
+        let (sent, second) = all { net_serve_once(l, net_reply("503 Service Unavailable", "", "loading")), net_ask(post) }
+        assert net_words(second) == "503 loading"
+        assert sent.starts_with("POST /v1/chat/completions HTTP/1.1\r\n")
+        assert sent.contains("\r\nContent-Type: application/json\r\n")
+        assert sent.contains("\r\nContent-Length: ${body.len()}\r\n") && sent.ends_with("\r\n\r\n$body")
+        // Neither the refusal nor the closed connection made it go out again.
+        assert net_nobody(l)
+        // Without a token, no such header.
+        let _ = try std.sys.Net.set_nonblocking(l, false)
+        let (plain, _) = all { net_serve_once(l, net_reply("200 OK", "", "")), net_ask(NetRequest { url: "http://127.0.0.1:$port/x", max_s: 20 }) }
+        assert !plain.contains("Authorization")
+    }
+}
+
+test "a redirect is handed back and not followed" {
+    provide { SocketLayers, NetLayers, std.sys.TlsRoots.Test, std.tasks.PoolTasks } {
+        let first = net_listener()?
+        defer std.sys.Net.close_quiet(move first)
+        let other = net_listener()?
+        defer std.sys.Net.close_quiet(move other)
+        let target = "http://127.0.0.1:${net_port(other)}/steal"
+        let (_, answer) = all {
+            net_serve_once(first, net_reply("302 Found", "Location: $target\r\n", "")),
+            net_ask(net_get(net_port(first)))
+        }
+        assert net_words(answer) == "302  $target"
+        assert net_nobody(other)
+    }
+}
+
+test "broken, silent and oversized answers have their names" {
+    provide { SocketLayers, NetLayers, std.sys.TlsRoots.Test, std.tasks.PoolTasks } {
+        let l = net_listener()?
+        defer std.sys.Net.close_quiet(move l)
+        let port = net_port(l)
+        // Nothing at all, and a body that ends before its length.
+        for reply in ["", "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nab"] {
+            let (_, answer) = all { net_serve_once(l, reply), net_ask(net_get(port)) }
+            assert net_words(answer) == "unreachable"
+        }
+        let small = NetRequest { url: "http://127.0.0.1:$port/x", max_s: 20, max_bytes: 3 }
+        let (_, answer) = all { net_serve_once(l, net_reply("200 OK", "", "four")), net_ask(small) }
+        assert net_words(answer) == "too large"
+        // Nothing listens on port 9.
+        assert net_words(net_ask(NetRequest { url: "http://127.0.0.1:9/x", max_s: 20 })) == "unreachable"
+        // A server that takes the connection and says nothing.
+        let quiet = NetRequest { url: "http://127.0.0.1:$port/x", max_s: 1 }
+        assert net_words(net_ask(quiet)) == "timed out"
+        // Refused before anything is sent: a host that is not this computer, and a key that could
+        // add lines to the request.
+        assert net_words(net_ask(NetRequest { url: "http://example.org/x", max_s: 5 })) == "refused"
+        assert net_words(net_ask(NetRequest { url: "http://127.0.0.1:$port/x", token: "a\r\nX-Other: 1", max_s: 5 })) == "refused"
+    }
+}
+
+// ---- Lanes ----
+
+/// Polls a call until it ends, and returns how, with everything that arrived.
+priv fn net_wait(mut call: Option<Call>) -> str needs { std.sys.Process } {
+    let seen = std.bytes.Bytes.new()
+    for _ in 0..2000 {
+        let done = call_poll(mut call) { _status, mut out =>
+            seen.push_bytes(out.view_of())
+            out.clear()
+        }
+        if done is .Some(h) {
+            let text = std.text.from_utf8_lossy(seen)
+            return if h is .Answer { status, .. } { "$status $text" } else { net_words(h) }
+        }
+        net_pause()
+    }
+    "still waiting"
+}
+
+priv fn net_pause() needs { std.sys.Process } {
+    let _ = try std.sys.Process.run_status(std.sys.argv_command(["sleep", "0.005"]))
+}
+
+/// Waits until `call` has handed over `text`; false after ten seconds or once it has ended.
+priv fn net_wait_for(mut call: Option<Call>, text: str) -> bool needs { std.sys.Process } {
+    let seen = std.bytes.Bytes.new()
+    for _ in 0..2000 {
+        let done = call_poll(mut call) { _status, mut out =>
+            seen.push_bytes(out.view_of())
+            out.clear()
+        }
+        if std.text.from_utf8_lossy(seen).contains(text) { return true }
+        if done.is_some() { return false }
+        net_pause()
+    }
+    false
+}
+
+/// Sends the answer in two parts and waits for the other side to hang up in between or after.
+/// Returns whether it did hang up.
+priv fn net_serve_parts(listener: std.os.Fd, head: str, go: std.sync.Channel<u8>) -> bool needs { std.sys.Net } {
+    let got = try std.sys.Net.accept(listener)
+    match move got {
+        .Ok(fd) => {
+            let _ = net_read(fd)
+            let _ = try std.sys.Net.send(fd, std.bytes.of_str(head))
+            let _ = std.sync.Channel.recv_timeout(go, 10_000_000_000)
+            let _ = try std.sys.Net.send(fd, std.bytes.of_str("zwei"))
+            let rest = std.bytes.Bytes.new()
+            let ended = ((try std.sys.Net.recv(fd, mut rest)).ok() ?? 0u64) == 0
+            std.sys.Net.close_quiet(move fd)
+            ended
+        }
+        .Err(_) => false
+    }
+}
+
+const NET_PARTS_HEAD: str = "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\neins "
+
+test "lanes hand over what arrives as it arrives, and a dropped call ends the connection" {
+    provide { std.sys.SystemProcess, SocketLayers, NetLayers, std.sys.TlsRoots.Test, std.tasks.PoolTasks } {
+        let l = net_listener()?
+        defer std.sys.Net.close_quiet(move l)
+        let url = "http://127.0.0.1:${net_port(l)}/x"
+        let queue = net_queue()
+        let go: std.sync.Channel<u8> = std.sync.Channel.unbounded()
+        scope {
+            let lanes = fork { net_run(queue) }
+            let net = net_of(queue)
+            let server = fork { net_serve_parts(l, NET_PARTS_HEAD, go) }
+            let call: Option<Call> = .Some(net_start(net, NetRequest { url: url.clone(), max_s: 60 }))
+            assert net_wait_for(mut call, "eins ")
+            let _ = std.sync.Channel.send(go, 1u8)
+            assert net_wait_for(mut call, "zwei")
+            call_drop(mut call)
+            // The server sees the end: nothing goes on behind the caller's back.
+            assert std.tasks.Task.join_ok(move server)
+            assert call.is_none()
+            call_close(move call)
+            net_close(move net)
+            std.sync.Channel.close(queue)
+            std.tasks.Task.join_ok(move lanes)
+        }
+        std.sync.Channel.release(move go)
+        net_queue_release(move queue)
+    }
+}
+
+test "lanes: more dropped calls than lanes leave them free, and offline nothing goes out" {
+    provide { std.sys.SystemProcess, SocketLayers, NetLayers, std.sys.TlsRoots.Test, std.tasks.PoolTasks } {
+        let silent = net_listener()?
+        defer std.sys.Net.close_quiet(move silent)
+        let l = net_listener()?
+        defer std.sys.Net.close_quiet(move l)
+        let queue = net_queue()
+        scope {
+            let lanes = fork { net_run(queue) }
+            let net = net_of(queue)
+            for _ in 0..2 * NET_LANES {
+                let call: Option<Call> = .Some(net_start(net, NetRequest { url: "http://127.0.0.1:${net_port(silent)}/x", max_s: 60 }))
+                // Long enough for a lane to take it and connect.
+                for _ in 0..4 { net_pause() }
+                call_drop(mut call)
+                call_close(move call)
+            }
+            let server = fork { net_serve_once(l, net_reply("200 OK", "", "free")) }
+            let call: Option<Call> = .Some(net_start(net, NetRequest { url: "http://127.0.0.1:${net_port(l)}/x", max_s: 60 }))
+            assert net_wait(mut call) == "200 free"
+            call_close(move call)
+            let _ = std.tasks.Task.join_ok(move server)
+            net_close(move net)
+            std.sync.Channel.close(queue)
+            std.tasks.Task.join_ok(move lanes)
+        }
+        net_queue_release(move queue)
+        let offline = net_offline()
+        let call: Option<Call> = .Some(net_start(offline, NetRequest { url: "http://127.0.0.1:${net_port(l)}/x", max_s: 60 }))
+        assert net_wait(mut call) == "unreachable"
+        call_close(move call)
+        assert net_nobody(l)
+        net_close(move offline)
+    }
+}
+
+// ---- TLS ----
+
+/// The certificates of one test: an authority, and certificates it signed or did not sign.
+priv struct NetCertificates {
+    authority: Vec<u8>,
+    good: (Vec<u8>, Vec<u8>),
+    other_name: (Vec<u8>, Vec<u8>),
+    unknown_issuer: (Vec<u8>, Vec<u8>),
+}
+
+priv fn net_openssl(args: Vec<str>) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let all: Vec<str> = ["openssl"]
+    for a in args { all.push(a.clone()) }
+    let command = std.sys.argv_command(all)
+    std.sys.timeout(mut command, 20_000_000_000)
+    let _ = std.sys.Process.run(command)?
+}
+
+priv fn net_certificates(dir: str) -> NetCertificates needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError, std.sys.Nonzero } {
+    let new_key: Vec<str> = ["req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes"]
+    // The one the test trusts, and one it does not know.
+    for authority in ["ca", "stranger"] {
+        let args = new_key.clone()
+        for a in ["-x509", "-days", "2", "-subj", "/CN=test $authority", "-keyout", std.path.join(dir, "$authority.key"), "-out", std.path.join(dir, "$authority.pem")] { args.push(a.clone()) }
+        net_openssl(args)?
+    }
+    // name, what it is valid for, who signs it
+    for leaf in [("good", "IP:127.0.0.1", "ca"), ("other", "DNS:other.example", "ca"), ("unknown", "IP:127.0.0.1", "stranger")] {
+        let args = new_key.clone()
+        for a in ["-subj", "/CN=test server", "-addext", "subjectAltName=${leaf.1}", "-keyout", std.path.join(dir, "${leaf.0}.key"), "-out", std.path.join(dir, "${leaf.0}.csr")] { args.push(a.clone()) }
+        net_openssl(args)?
+        net_openssl(["x509", "-req", "-in", std.path.join(dir, "${leaf.0}.csr"), "-CA", std.path.join(dir, "${leaf.2}.pem"), "-CAkey", std.path.join(dir, "${leaf.2}.key"), "-CAcreateserial", "-days", "2", "-copy_extensions", "copy", "-out", std.path.join(dir, "${leaf.0}.pem")])?
+    }
+    NetCertificates {
+        authority: std.sys.Fs.read(std.path.join(dir, "ca.pem"))?,
+        good: (std.sys.Fs.read(std.path.join(dir, "good.pem"))?, std.sys.Fs.read(std.path.join(dir, "good.key"))?),
+        other_name: (std.sys.Fs.read(std.path.join(dir, "other.pem"))?, std.sys.Fs.read(std.path.join(dir, "other.key"))?),
+        unknown_issuer: (std.sys.Fs.read(std.path.join(dir, "unknown.pem"))?, std.sys.Fs.read(std.path.join(dir, "unknown.key"))?),
+    }
+}
+
+/// The handshake of the test server. `.None` when the client did not want the certificate.
+priv fn net_greet(server: tls.Server, move fd: std.os.Fd) -> Option<tls.io.Stream> needs { tls.Tls, std.sys.Net, std.sys.Clock } {
+    let seed: [u8; 32] = [7; 32]
+    let started = try tls.io.Handshake.server(server, move fd, seed, std.sys.Clock.now() / 1_000_000, 10_000)
+    let current: tls.io.Handshake = match move started {
+        .Ok(hs) => hs
+        .Err(_) => return .None
+    }
+    loop (hs: tls.io.Handshake = current) {
+        let driven = try tls.io.Handshake.drive(move hs, std.sys.Clock.now() / 1_000_000)
+        match move driven {
+            .Ok(.Open { stream }) => break .Some(stream)
+            .Ok(.Waiting { hs: waiting }) => continue(waiting)
+            .Err(_) => break .None
+        }
+    }
+}
+
+/// Accepts one connection over TLS, reads one request and answers with `reply`. Returns the
+/// request, or "" when the client did not want the certificate.
+priv fn net_serve_tls(listener: std.os.Fd, identity: (Vec<u8>, Vec<u8>), reply: str) -> str
+    needs { tls.Tls, std.sys.Net, std.sys.Clock } fails { std.sys.IoError, tls.ServerConfigError, tls.Error } {
+    let certified = tls.ServerIdentity.from_pem(identity.0.view_of(), identity.1.view_of(), [])?
+    let server = tls.Tls.open_server(tls.ServerConfig { identities: [move certified], fallback: .Some(0) })?
+    defer tls.Tls.close_server(move server)
+    let .Some(open) = net_greet(server, std.sys.Net.accept(listener)?) else { return "" }
+    let got = std.bytes.Bytes.new()
+    let request = ""
+    let connection: tls.io.Stream = loop (s: tls.io.Stream = open) {
+        let (after, flow) = tls.io.Stream.read(move s, mut got)
+        match flow {
+            .Moved { .. } | .Blocked => ()
+            _ => break move after
+        }
+        let text = std.text.from_utf8_lossy(got)
+        if net_is_whole(text) {
+            request = text
+            break move after
+        }
+        continue(after)
+    }
+    let (written, _) = tls.io.Stream.write(move connection, std.bytes.of_str(reply))
+    let wire = tls.io.Stream.close_notify(move written)
+    let _ = tls.io.Wire.flush(mut wire)
+    wire.close()
+    request
+}
+
+@target(os: "linux")
+test "TLS: the right certificate is answered; a wrong name and an unknown issuer get nothing" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, SocketLayers, NetLayers, std.sys.TlsRoots.Test, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("net-tls")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let certs = net_certificates(dir.path())?
+        std.sys.TlsRoots.Test.set_pem(certs.authority.view_of())
+        let l = net_listener()?
+        defer std.sys.Net.close_quiet(move l)
+        let request = NetRequest { url: "https://127.0.0.1:${net_port(l)}/health", token: NET_KEY.clone(), max_s: 20 }
+        let (got, answer) = all {
+            net_serve_tls(l, certs.good, net_reply("200 OK", "", "ok"))?,
+            net_ask(request)
+        }
+        assert net_words(answer) == "200 ok"
+        assert got.contains("\r\nAuthorization: Bearer $NET_KEY\r\n")
+        for identity in [certs.other_name.clone(), certs.unknown_issuer.clone()] {
+            let (nothing, refused) = all {
+                net_serve_tls(l, identity, net_reply("200 OK", "", "ok"))?,
+                net_ask(request)
+            }
+            assert net_words(refused) == "untrusted"
+            // The key never left.
+            assert nothing == ""
+        }
+        assert net_nobody(l)
+    }
+}
+
+@target(os: "linux")
+test "TLS: with the certificates of the system the test's own authority is not trusted" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, SocketLayers, NetLayers, std.sys.TlsRoots.Live, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("net-tls")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let certs = net_certificates(dir.path())?
+        let l = net_listener()?
+        defer std.sys.Net.close_quiet(move l)
+        let (got, answer) = all {
+            net_serve_tls(l, certs.good, net_reply("200 OK", "", "ok"))?,
+            net_ask(NetRequest { url: "https://127.0.0.1:${net_port(l)}/x", token: NET_KEY.clone(), max_s: 20 })
+        }
+        assert net_words(answer) == "untrusted"
+        assert got == ""
+    }
+}

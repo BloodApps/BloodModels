@@ -124,7 +124,7 @@ test "a preview shows every file, and only the confirmation writes them" {
         std.sys.Env.Test.set("PATH", bin)
         std.sys.Env.Test.set("TMPDIR", tmp.path())
         let facts = ConnectFacts { model: ConnectModel { id: "qwen4-35b", url: "http://127.0.0.1:9", context: 65536 }, status: .Ready, key: .Keyring }
-        let jobs = connect_jobs()
+        let jobs = connect_jobs(net_offline())
         let a = blank()
         update(mut a, .Show { page: .Connections }, accept)
         drain(mut a, mut jobs, facts)

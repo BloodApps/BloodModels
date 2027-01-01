@@ -52,20 +52,25 @@ pub const CHAT_RETRY_S: u64 = 5
 
 /// How one finished command ended.
 pub enum JobResult {
-    /// `stderr` may only be shown for `modal`: that of curl could quote the request.
+    /// `stderr` may only be shown for `modal`: that of a request could quote it.
     Exited { code: u8, stdout: str, stderr: str = "" }
     TimedOut
     NotFound
     Broken
 }
 
-/// What a curl run says about the HTTP exchange.
+/// How a request to a server or to Hugging Face ended, see net.blood.
 pub enum Http {
-    Answer { status: u64, body: str }
+    /// `location` is where a redirect points.
+    Answer { status: u64, body: str, location: str = "" }
     TimedOut
     Unreachable
-    NoCurl
-    CurlError { code: u8 }
+    /// The server's certificate was not accepted.
+    Untrusted
+    /// The answer is longer than the limit.
+    TooLarge
+    /// Not sent: the address or the key cannot be used.
+    Refused
 }
 
 pub enum HealthVerdict {
@@ -372,52 +377,6 @@ pub fn cost_of(run_seconds: u64, usd_per_hour: f64) -> f64 {
     run_seconds.to_f64() * usd_per_hour / 3600.0
 }
 
-// ---- curl ----
-
-pub fn curl_quote(s: str) -> str {
-    s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
-}
-
-/// The stdin of `curl --disable --config -`. An empty body makes a GET request.
-/// The answer's body is followed by a line with the HTTP status.
-pub fn curl_config(url: str, key: str, body: str, max_time_s: u64) -> str {
-    let c = "silent\nconnect-timeout = 20\nmax-time = $max_time_s\nwrite-out = \"\\n%{http_code}\"\n"
-    c.push("url = \"${curl_quote(url)}\"\n")
-    c.push("header = \"Authorization: Bearer ${curl_quote(key)}\"\n")
-    if !body.is_empty() {
-        // Each piece of a streamed answer is handed on at once.
-        c.push("no-buffer\n")
-        c.push("header = \"Content-Type: application/json\"\n")
-        c.push("data-binary = \"${curl_quote(body)}\"\n")
-    }
-    c
-}
-
-pub fn classify_http(r: JobResult) -> Http {
-    match r {
-        .TimedOut => .TimedOut
-        .NotFound => .NoCurl
-        .Broken => .Unreachable
-        .Exited { code, stdout } => match code {
-            0 => split_status(stdout)
-            28 => .TimedOut
-            // Name, connection, TLS handshake, empty or broken transfer.
-            5 | 6 | 7 | 16 | 18 | 35 | 52 | 55 | 56 | 92 => .Unreachable
-            _ => .CurlError { code }
-        }
-    }
-}
-
-priv fn split_status(stdout: str) -> Http {
-    let cut: u64 = 0
-    for i in 0..stdout.len() {
-        if stdout.byte(i) == '\n' { cut = i + 1 }
-    }
-    let status = std.num.parse_u64(stdout[cut..].trim()) ?? 0
-    if cut == 0 || status == 0 { return .Unreachable }
-    .Answer { status, body: stdout[..cut - 1].clone() }
-}
-
 pub fn health_verdict(h: Http, l: Language = .German) -> HealthVerdict {
     match h {
         .Answer { status, .. } => match status {
@@ -432,8 +391,10 @@ pub fn health_verdict(h: Http, l: Language = .German) -> HealthVerdict {
         }
         .TimedOut => .Retry { detail: l.say(.HealthTimedOut) }
         .Unreachable => .Retry { detail: l.say(.HealthUnreachable) }
-        .NoCurl => .GiveUp { notice: l.say(.NoticeNoCurl) }
-        .CurlError { code } => .GiveUp { notice: l.say(.CurlFailed).replace("{a}", "${code}") }
+        // Asking again cannot change these.
+        .Untrusted => .GiveUp { notice: l.say(.ServerUntrusted) }
+        .Refused => .GiveUp { notice: l.say(.RequestRefused) }
+        .TooLarge => .GiveUp { notice: l.say(.ServerTooLarge) }
     }
 }
 
@@ -503,8 +464,9 @@ pub fn chat_problem(h: Http, reply: Reply, context: u64, l: Language = .German) 
         }
         .TimedOut => if reply.events { l.say(.ChatCutOff) } else { l.say(.ServerTimedOut) }
         .Unreachable => l.say(.ServerUnreachable)
-        .NoCurl => l.say(.NoticeNoCurl)
-        .CurlError { code } => l.say(.CurlFailed).replace("{a}", "${code}")
+        .Untrusted => l.say(.ServerUntrusted)
+        .Refused => l.say(.RequestRefused)
+        .TooLarge => l.say(.ServerTooLarge)
     }
 }
 
@@ -559,11 +521,9 @@ pub fn on_chat_data(mut s: Session, mut t: Track, bytes: [u8], now_ns: u64) {
     if (try s.chat.pop()).ok() is .Some(_) { s.chat.push(Line { role: .Assistant, text, reasoning }) }
 }
 
-pub fn on_chat(mut s: Session, mut t: Track, r: JobResult, now_ns: u64) {
-    if r is .Exited { stdout, .. } { on_chat_data(mut s, mut t, std.bytes.of_str(stdout), now_ns) }
-    // The status is the last line of the output, after the stream.
-    let status_line = "\n${reply_status(t.reply)}"
-    let http = if r is .Exited { code, .. } { classify_http(.Exited { code, stdout: status_line }) } else { classify_http(r) }
+/// Takes in the end of a chat request; its body has gone to `on_chat_data` as it arrived.
+pub fn on_chat(mut s: Session, mut t: Track, http: Http, now_ns: u64) {
+    if http is .Answer { .. } { finish_reply(mut t.reply) }
     let old_key = t.chat_key != t.key_count
     if http is .Answer { status: 404, .. } {
         t.next_apps_ns = now_ns
@@ -661,20 +621,20 @@ pub fn begin_start(mut s: Session, mut t: Track, now_ns: u64) {
     need_apps(mut t, now_ns)
 }
 
-pub fn on_health(mut s: Session, mut t: Track, r: JobResult, now_ns: u64) {
-    if classify_http(r) is .Answer { status: 404, .. } {
+pub fn on_health(mut s: Session, mut t: Track, h: Http, now_ns: u64) {
+    if h is .Answer { status: 404, .. } {
         t.next_apps_ns = now_ns
         t.woken_ns = .None
     }
     // Only a refusal says something about the key: llama-server answers /health without one.
-    if classify_http(r) is .Answer { status: 401, .. } {
+    if h is .Answer { status: 401, .. } {
         if t.health_key != t.key_count {
             t.next_health_ns = now_ns
             return
         }
         s.key.server = .Differs
     }
-    match health_verdict(classify_http(r), s.lang) {
+    match health_verdict(h, s.lang) {
         .Ready => {
             s.starting = false
             s.wake_error = ""

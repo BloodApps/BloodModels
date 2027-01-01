@@ -1,10 +1,11 @@
 namespace dashboard
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, ui.WindowHost } { run_window() }
+    provide { std.sys.Host, ui.WindowHost, std.tasks.PoolTasks, NetLayers } { run() }
 }
 
-fn run_window() -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Signals, ui.WindowHost } {
+/// Runs the window, and beside it the tasks that ask Hugging Face and the model servers.
+fn run() -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, tls.Tls, std.tasks.Tasks, ui.WindowHost } {
     // First of all: what follows reads and writes in that folder.
     move_old_config()
     let session = session_new()
@@ -19,11 +20,24 @@ fn run_window() -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.
         std.sys.Env.var("DASHBOARD_PROJECT_DIR") ?? "",
         std.sys.Env.var("LLM_CONTEXT") ?? "",
     )
-    // Opened before the window starts threads, so that they leave the signals to this one.
+    // Opened before the window or the lanes start threads, so that they leave the signals to this one.
     let signals = try std.sys.Signals.open([.Int, .Term, .Hup])
+    let queue = net_queue()
+    let code: u8 = 0
+    scope {
+        let lanes = fork { net_run(queue) }
+        code = run_window(move app, move signals, net_of(queue))
+        std.sync.Channel.close(queue)
+        std.tasks.Task.join_ok(move lanes)
+    }
+    net_queue_release(move queue)
+    code
+}
+
+fn run_window(move app: App, move signals: Result<std.sys.SignalWatcher, std.sys.IoError>, move net: Net) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Signals, ui.WindowHost } {
     // Linear and outside the UI state; only the update closure touches it.
-    let jobs = jobs_new()
-    let links = connect_jobs()
+    let links = connect_jobs(net_share(net))
+    let jobs = jobs_new(move net)
     let r = ui.app.Runner.open<ui.app.Main, Msg>()
     defer r.close()
     // For italics in answers. Where the system has no such font, they are drawn upright.
@@ -57,7 +71,7 @@ fn run_window() -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.
     }
     connect_shutdown(move links)
     shutdown(move jobs)
-    let .Ok(watcher) = signals else { return 0 }
+    let .Ok(watcher) = move signals else { return 0 }
     try {
         std.sys.Signals.close(move watcher)?
         0

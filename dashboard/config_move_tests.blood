@@ -176,9 +176,9 @@ test "move: after it the key is found, and its file has not been copied" {
         std.sys.Env.Test.set("HOME", "$d/home")
         move_old_config()
         let s = session_new()
-        let p = fakes("[ \"$$2\" = list ] && echo '[]'", "exit 99")
+        let p = fakes("[ \"$$2\" = list ] && echo '[]'")
         p.secret_tool = ["false"]
-        let jobs = jobs_with(move p)
+        let jobs = jobs_with(move p, net_offline())
         assert check_until(mut s, mut jobs, 1000, is_idle)
         shutdown(move jobs)
         assert s.key.source is .File

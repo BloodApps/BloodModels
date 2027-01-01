@@ -1,5 +1,5 @@
 // Rules for the Hugging Face Hub: what a pasted address means, what is asked and what the
-// answers say. No process or environment access here; `hf.blood` runs curl.
+// answers say. No network or environment access here; `hf.blood` asks.
 
 pub const HF_BASE: str = "https://huggingface.co"
 pub const HF_SEARCH_LIMIT: u64 = 30
@@ -176,7 +176,7 @@ pub fn hf_repo_url(repo: str, revision: str) -> str {
     "$HF_BASE/api/models/$repo/revision/${hf_encode(rev)}?blobs=true"
 }
 
-/// A usable token: visible ASCII, so that it cannot add lines to the curl config.
+/// A usable token: visible ASCII, so that it cannot add lines to the request.
 pub fn hf_is_token(token: str) -> bool {
     if token.len() > 500 { return false }
     for i in 0..token.len() {
@@ -186,14 +186,10 @@ pub fn hf_is_token(token: str) -> bool {
     true
 }
 
-/// The stdin of `curl --disable --config -`: the only place the token ever goes. curl follows
-/// no redirect by itself; the answer ends with the redirect target and the status, a line each.
-/// The token is only added for an address on huggingface.co.
-pub fn hf_curl_config(url: str, token: str) -> str {
-    let c = "silent\ngloboff\nproto = \"=https\"\nconnect-timeout = 20\nmax-time = $HF_MAX_S\nmax-filesize = $HF_MAX_BYTES\nwrite-out = \"\\n%{redirect_url}\\n%{http_code}\"\n"
-    c.push("url = \"${curl_quote(url)}\"\n")
-    if !token.is_empty() && url.starts_with("$HF_BASE/") { c.push("header = \"Authorization: Bearer ${curl_quote(token)}\"\n") }
-    c
+/// The request for `url`. The token goes with it only for an address on huggingface.co.
+pub fn hf_request(url: str, token: str) -> NetRequest {
+    let own = url.starts_with("$HF_BASE/")
+    NetRequest { url: url.clone(), token: if own { token.clone() } else { "" }, max_s: HF_MAX_S, max_bytes: HF_MAX_BYTES }
 }
 
 /// What one answer means: the body, another address to ask, or why there is nothing.
@@ -203,25 +199,28 @@ pub enum HfReply {
     Failed { text: str }
 }
 
-/// Never quotes the body of a failed request or anything curl said.
-pub fn hf_reply(r: JobResult, has_token: bool, l: Language = .German) -> HfReply {
-    match classify_http(r) {
-        .Answer { status, body } => {
-            let cut: u64 = 0
-            for i in 0..body.len() {
-                if body.byte(i) == '\n' { cut = i + 1 }
-            }
-            let text = if cut == 0 { "" } else { body[..cut - 1].clone() }
-            let target = body[cut..].trim()
-            if status == 200 { return .Body { text } }
-            // Renamed repos. Only addresses of the Hub's interface are asked again.
-            if status >= 301 && status <= 308 && target.starts_with("$HF_BASE/api/") { return .Redirect { url: target.clone() } }
+/// `location` as an address of the Hub's interface, or "" for anything else: nothing else is asked
+/// after a redirect.
+priv fn hf_redirect_target(location: str) -> str {
+    let url = if location.starts_with("/") && !location.starts_with("//") { "$HF_BASE$location" } else { location.clone() }
+    if url.starts_with("$HF_BASE/api/") { url } else { "" }
+}
+
+/// Never quotes the body of a failed request or anything from the connection.
+pub fn hf_reply(h: Http, has_token: bool, l: Language = .German) -> HfReply {
+    match h {
+        .Answer { status, body, location } => {
+            if status == 200 { return .Body { text: body.clone() } }
+            // Renamed repos.
+            let target = hf_redirect_target(location)
+            if status >= 301 && status <= 308 && !target.is_empty() { return .Redirect { url: target } }
             .Failed { text: hf_status_text(status, has_token, l) }
         }
         .TimedOut => .Failed { text: l.say(.HfTimedOut) }
         .Unreachable => .Failed { text: l.say(.HfUnreachable) }
-        .NoCurl => .Failed { text: l.say(.NoticeNoCurl) }
-        .CurlError { code } => .Failed { text: if code == 63 { l.say(.HfTooLarge) } else { l.say(.HfCurlFailed).replace("{a}", "${code}") } }
+        .Untrusted => .Failed { text: l.say(.HfUntrusted) }
+        .TooLarge => .Failed { text: l.say(.HfTooLarge) }
+        .Refused => .Failed { text: l.say(.HfNotStarted) }
     }
 }
 
