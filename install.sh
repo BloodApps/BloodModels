@@ -68,7 +68,8 @@ wgpu=/usr/lib/libwgpu_native.so
 command -v modal >/dev/null 2>&1 || [[ -x $bin_dir/modal ]] ||
     need "Modal-CLI" "uv tool install modal   (oder: pipx install modal), danach anmelden mit: modal setup"
 
-command -v curl >/dev/null 2>&1 || need "curl" "sudo pacman -S curl"
+# Die App selbst braucht curl nicht. Blood lädt aber beim Bauen damit AWS-LC herunter, das TLS der App.
+command -v curl >/dev/null 2>&1 || need "curl (nur zum Bauen)" "sudo pacman -S curl"
 
 command -v secret-tool >/dev/null 2>&1 ||
     echo "Hinweis (optional): secret-tool fehlt, der API-Schlüssel wird dann in einer Datei gespeichert. Nachholen: sudo pacman -S libsecret"
