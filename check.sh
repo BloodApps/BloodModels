@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # Runs every check of the code. Run it before each pull request; CI runs it, too.
-# Needs Blood 0.0.25, Clang 19 or newer and wgpu-native. In CI (CI=true) they are installed here.
+# Needs Blood 0.0.30, Clang 19 or newer and wgpu-native. In CI (CI=true) they are installed here.
 set -euo pipefail
 cd "$(dirname "$0")"
 
-blood_version=0.0.25
-blood_sha256=0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84
+blood_version=0.0.30
+blood_sha256=634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab
 wgpu=29.0.1.1
 wgpu_sha256=95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a
 

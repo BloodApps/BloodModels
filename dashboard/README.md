@@ -21,7 +21,7 @@ Das Fenster ist mindestens 900 × 600 gross.
 
 ## Voraussetzungen
 
-- Blood 0.0.25 und Clang 16 oder neuer
+- Blood 0.0.30 und Clang 16 oder neuer
 - wgpu-native: `paru -S wgpu-native`
 - Modal-CLI, angemeldet
 - ein API-Schlüssel (siehe «API-Schlüssel»)
