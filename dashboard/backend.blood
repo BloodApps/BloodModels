@@ -5,6 +5,8 @@
 
 const HEALTH_MAX_S: u64 = 30
 const CHAT_MAX_S: u64 = 900
+/// A streamed answer is mostly its framing, about 300 bytes a token, so it may be long.
+const CHAT_MAX_BYTES: u64 = 256_000_000
 const MODAL_MAX_S: u64 = 45
 /// Building an image can take many minutes.
 const DEPLOY_MAX_S: u64 = 1800
@@ -469,7 +471,7 @@ priv fn launch_chat(mut s: Session, mut jobs: Jobs, now_ns: u64) needs { std.sys
         return
     }
     jobs.track.context = s.model.context
-    let request = NetRequest { url: "${server_url(jobs)}/v1/chat/completions", token: key.clone(), body: chat_body(s.chat, s.model.id), max_s: CHAT_MAX_S }
+    let request = NetRequest { url: "${server_url(jobs)}/v1/chat/completions", token: key.clone(), body: chat_body(s.chat, s.model.id), max_s: CHAT_MAX_S, max_bytes: CHAT_MAX_BYTES }
     begin_chat(mut s, mut jobs.track, now_ns)
     // A request goes out once; only the server's own «503» leads to another.
     call_put(mut jobs.chat, net_start(jobs.net, move request))
