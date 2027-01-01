@@ -32,6 +32,16 @@ create it with `modal workspace proxy-tokens create`, allow it with
 `modal workspace proxy-tokens allow wk-… main` and enter `wk-….ws-…` under “Settings”. Models
 deployed with an earlier version stay public until you deploy them again or stop them.
 
+## Website
+
+The website is built from [site/](site) with the shared template of
+[BloodTheme](https://github.com/BloodApps/BloodTheme/tree/main/web). It needs Git and Node.js:
+
+```sh
+sh site/build.sh _site
+python3 -m http.server -d _site
+```
+
 ## Contributing and security
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md). Changes are listed in the

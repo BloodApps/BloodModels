@@ -1,0 +1,75 @@
+{
+  "name": "BloodModels",
+  "status": "build",
+  "source": "https://github.com/BloodApps/BloodModels",
+  "shot": {
+    "light": "app.png",
+    "dark": "app.png",
+    "width": 1200,
+    "height": 780
+  },
+  "en": {
+    "title": "Your own AI models on Modal",
+    "description": "A desktop app for Linux to deploy, stop and chat with your own AI models. They run on rented GPUs in your own Modal account.",
+    "shot": {
+      "alt": "The page Models of BloodModels: a side bar with the pages of the app and the state of the server, next to it two invented example models."
+    },
+    "features": [
+      { "title": "Deploy and stop", "text": "Start a model with a click. Stop keeps its place in the side bar, and running containers are listed with their cost so far." },
+      { "title": "Chat", "text": "Talk to your model and watch the answer appear, with its reasoning if you want to see it." },
+      { "title": "Models from Hugging Face", "text": "Search for a model, add it and download it to your Modal volume." },
+      { "title": "Costs in view", "text": "Estimated cost today and this month, and how much of your credit is left." },
+      { "title": "Use it elsewhere", "text": "Connect OpenCode and OpenAI-compatible programs. Claude Code works unofficially and is not tested." },
+      { "title": "Closed to others", "text": "A model only answers requests with a proxy token of your Modal workspace, so nobody else can start your GPU." },
+      { "title": "New look", "text": "A redesign with the themes of BloodTheme, light and dark.", "planned": true }
+    ],
+    "requirements": [
+      "Linux. Other systems are not supported yet",
+      "Blood 0.0.25, Clang 19 or newer, wgpu-native and curl",
+      "A Modal account and the Modal command line tool, signed in",
+      "Running a model costs money on your Modal account",
+      "There is no release yet: you build the app from source"
+    ],
+    "try": {
+      "steps": [
+        "Install what is listed under Requirements and sign in with modal setup.",
+        "Get the source and run the install script.",
+        "Start bloodmodels, create a proxy token as the manual says and enter it under Settings."
+      ],
+      "code": "modal setup\ngit clone https://github.com/BloodApps/BloodModels\ncd BloodModels\n./install.sh\nbloodmodels"
+    },
+    "join": "Try it and tell us what does not work. BloodModels is open source under the MIT license. It is not made or endorsed by Modal."
+  },
+  "de": {
+    "title": "Deine eigenen KI-Modelle auf Modal",
+    "description": "Eine Desktop-App für Linux: Stelle deine eigenen KI-Modelle bereit, stoppe sie und chatte mit ihnen. Sie laufen auf gemieteten GPUs in deinem eigenen Modal-Konto.",
+    "shot": {
+      "alt": "Die Seite «Modelle» von BloodModels: eine Seitenleiste mit den Seiten der App und dem Zustand des Servers, daneben zwei erfundene Beispielmodelle."
+    },
+    "features": [
+      { "title": "Bereitstellen und stoppen", "text": "Starte ein Modell mit einem Klick. «Stoppen» hat seinen festen Platz in der Seitenleiste, und laufende Container stehen mit ihren bisherigen Kosten in einer Liste." },
+      { "title": "Chat", "text": "Sprich mit deinem Modell und sieh, wie die Antwort entsteht, auf Wunsch mit seinem Gedankengang." },
+      { "title": "Modelle von Hugging Face", "text": "Suche ein Modell, füge es hinzu und lade es in dein Modal-Volume." },
+      { "title": "Kosten im Blick", "text": "Geschätzte Kosten von heute und diesem Monat und was von deinem Guthaben übrig ist." },
+      { "title": "Auch anderswo nutzen", "text": "Verbinde OpenCode und OpenAI-kompatible Programme. Claude Code geht inoffiziell und ist nicht getestet." },
+      { "title": "Für andere gesperrt", "text": "Ein Modell antwortet nur auf Anfragen mit einem Proxy-Token deines Modal-Workspace, so startet niemand sonst deine GPU." },
+      { "title": "Neues Aussehen", "text": "Eine Neugestaltung mit den Themes von BloodTheme, hell und dunkel.", "planned": true }
+    ],
+    "requirements": [
+      "Linux. Andere Systeme gehen noch nicht",
+      "Blood 0.0.25, Clang 19 oder neuer, wgpu-native und curl",
+      "Ein Modal-Konto und das angemeldete Modal-Kommandozeilenprogramm",
+      "Ein laufendes Modell kostet Geld auf deinem Modal-Konto",
+      "Es gibt noch kein Release: du baust die App selbst aus dem Quelltext"
+    ],
+    "try": {
+      "steps": [
+        "Installiere, was unter den Voraussetzungen steht, und melde dich mit modal setup an.",
+        "Hol den Quelltext und starte das Installationsskript.",
+        "Starte bloodmodels, erstelle ein Proxy-Token wie im Handbuch beschrieben und trage es unter «Einstellungen» ein."
+      ],
+      "code": "modal setup\ngit clone https://github.com/BloodApps/BloodModels\ncd BloodModels\n./install.sh\nbloodmodels"
+    },
+    "join": "Probier sie aus und melde, was nicht geht. BloodModels ist Open Source unter der MIT-Lizenz. Die App stammt nicht von Modal und wird von Modal nicht unterstützt."
+  }
+}
