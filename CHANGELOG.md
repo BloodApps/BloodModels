@@ -4,6 +4,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## Unreleased
 
+### Security
+
+- The address of a model no longer accepts requests without a proxy token of your Modal workspace, so nobody else can start your GPU. Create a token, use it as the API key, and deploy each model again.
+
 ### Changed
 
 - The app is now called BloodModels: window, command `bloodmodels`, menu entry, icon and config folder. An existing installation keeps its models and API key; run `./install.sh` again.

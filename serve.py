@@ -132,13 +132,15 @@ def log_cuda_cache(when, path):
     gpu=settings["gpu"],
     memory=32768,
     volumes={"/models": models, CUDA_CACHE: cuda_cache},
-    secrets=[modal.Secret.from_name("vllm-key")],
     port=8000,
     routing_region="us-east",
     scaledown_window=settings["scaledown"],
     startup_timeout=900,
     target_concurrency=4,
-    unauthenticated=True,   # Schutz übernimmt der API-Key
+    # Modal's proxy asks every request for a proxy token before it starts a container (the default
+    # for servers). Never turn that off: anyone who knows the address could start the GPU.
+    # llama-server has no key of its own: the proxy removes the Authorization header, so it would
+    # refuse every request. Nothing else reaches the port.
 )
 class Server:
     @modal.enter()
@@ -149,7 +151,6 @@ class Server:
             "/app/llama-server",
             "-m", f"/models/{settings['files'][0]}",
             "--host", "0.0.0.0", "--port", "8000",
-            "--api-key", os.environ["VLLM_API_KEY"],
             "-ngl", "999", "-c", settings["context"], "--jinja",
         ], env={**os.environ, "CUDA_CACHE_PATH": self.cache})
 

@@ -32,7 +32,6 @@ pub enum Msg {
     Connect { ask: ConnectAsk }     // the page «Verbindungen»
     KeyDraft { text: str }
     KeyEnter
-    KeyGenerate
     KeyWrite                         // asks first
     KeyKeepLocally                   // asks first if it replaces a different key
     KeyRestore { index: u64 }
@@ -156,9 +155,6 @@ pub fn update(mut app: App, move msg: Msg, run: |mut Session, move Command| -> (
         }
         .KeyDraft { text } => app.key_draft = move text
         .KeyEnter => enter_key(mut app, run)
-        .KeyGenerate => {
-            if can_take_key(app.session.key) { key_act(mut app, .Generate, run) }
-        }
         .KeyWrite => ask(mut app, .Write)
         .KeyKeepLocally => {
             if app.session.key.replaces_saved { ask(mut app, .Keep) } else { key_act(mut app, .KeepLocally, run) }
