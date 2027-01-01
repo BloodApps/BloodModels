@@ -200,21 +200,13 @@ fn confirm_box(risk: Risk, k: KeyState, mut v: ui.View<Msg>, l: Language = .Germ
 }
 
 fn key_actions(k: KeyState, mut v: ui.View<Msg>, l: Language = .German) {
-    let pending = !k.pending_masked.is_empty()
-    if !pending && k.source is .Missing | .Loading { return }
+    // The server takes the key from Modal's proxy, so there is nothing to write there.
+    if k.pending_masked.is_empty() { return }
     v.row("actions", ui.Box { gap: 8.0 }) { mut v =>
-        button("write", l.say(.WriteToModal), if pending { .Primary } else { .Secondary }, .Fixed { pt: 180.0 }, .KeyWrite, mut v)
-        if pending {
-            button("keep", l.say(.KeepLocally), .Secondary, .Fixed { pt: 180.0 }, .KeyKeepLocally, mut v)
-            button("discard", l.say(.Discard), .Secondary, .Fixed { pt: 110.0 }, .KeyDiscard, mut v)
-        }
+        button("keep", l.say(.KeepLocally), .Primary, .Fixed { pt: 180.0 }, .KeyKeepLocally, mut v)
+        button("discard", l.say(.Discard), .Secondary, .Fixed { pt: 110.0 }, .KeyDiscard, mut v)
     }
-    let help = if pending {
-        l.say(.KeyHelpPending)
-    } else {
-        l.say(.KeyHelp)
-    }
-    caption("help", help, mut v)
+    caption("help", l.say(.KeyHelpPending), mut v)
 }
 
 fn key_entry(app: App, mut v: ui.View<Msg>) {

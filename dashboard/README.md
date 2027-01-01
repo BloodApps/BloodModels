@@ -144,7 +144,7 @@ Was gerade nicht geht, steht mit dem Grund unter den Knöpfen. Laufen mehrere Mo
 
 ## API-Schlüssel
 
-Der Server und das Dashboard brauchen denselben Schlüssel. Auf dem Server kommt er aus dem Modal-Secret `vllm-key`. Das Dashboard nimmt den ersten, den es findet:
+Geprüft wird der Schlüssel allein von Modal; der Server selbst hat keinen und braucht kein Modal-Secret. Das Dashboard nimmt den ersten, den es findet:
 
 1. die Umgebungsvariable `VLLM_API_KEY`
 2. den Schlüsselbund des Systems
@@ -156,25 +156,17 @@ Der Schlüssel ist ein **Proxy-Token** deines Modal-Workspace. Modal weist jede 
 modal workspace proxy-tokens create --name bloodcloud
 ```
 
-Gib beide Teile mit einem Punkt verbunden ein: `wk-….ws-…`. Das Geheimnis zeigt Modal nur beim Erzeugen. Hat dein Workspace Rollenrechte (RBAC), muss der Token für die Umgebung freigegeben sein. Sperren kannst du ihn nur bei Modal (`modal workspace proxy-tokens delete`).
+Gib beide Teile mit einem Punkt verbunden ein: `wk-….ws-…`. Das Geheimnis zeigt Modal nur beim Erzeugen. Danach einmal für die Umgebung freigeben, sonst antwortet Modal mit 401: `modal workspace proxy-tokens allow wk-… main`. Sperren kannst du ihn nur bei Modal (`modal workspace proxy-tokens delete`).
 
-**Wer schon bereitgestellt hat:** Alte Bereitstellungen bleiben offen, bis du jedes Modell neu bereitstellst oder seine App stoppst (`modal app stop <app>`). Gib zuerst den Token ein, schreibe ihn nach Modal und stelle dann neu bereit.
+**Wer schon bereitgestellt hat:** Alte Bereitstellungen bleiben offen, bis du jedes Modell neu bereitstellst oder seine App stoppst (`modal app stop <app>`). Gib zuerst den Token ein und stelle dann neu bereit.
 
 Eingerichtet wird er unter «Einstellungen»: eintippen und «Übernehmen» (die Eingabe ist beim Tippen lesbar). «Anzeigen» zeigt ihn höchstens eine Minute lang, «Kopieren» legt ihn in die Zwischenablage. «Neu einlesen» fragt den Schlüsselbund nochmals, etwa nach dem Entsperren. «Schlüssel hier entfernen» löscht die gespeicherten Schlüssel auf diesem Rechner, nicht den bei Modal. Ist der Schlüsselbund dabei nicht erreichbar, meldet das Fenster, dass dort noch ein Schlüssel liegen kann. Fehlt der Schlüssel oder lehnt ihn der Server ab, führt auf jeder anderen Seite ein Knopf dorthin. Was einen Schlüssel ersetzt oder die gespeicherten löscht, muss ein zweites Mal bestätigt werden.
 
-Ein neuer Schlüssel ist zuerst nur vorgemerkt; der bisherige bleibt in Gebrauch. Danach gibt es zwei Wege:
-
-- **Nach Modal schreiben** ersetzt den Schlüssel im Secret `vllm-key`. **Andere Programme mit dem alten Schlüssel funktionieren dann nicht mehr.** Erst wenn Modal den neuen übernommen hat, ersetzt er auch hier den alten.
-- **Nur lokal übernehmen** ist für einen Schlüssel, den der Server schon hat.
-
-Auf beiden Wegen kommt der ersetzte Schlüssel zu den «vorherigen», ebenso ein vorgemerkter, den ein neuer ablöst. «Wieder verwenden» tauscht einen davon mit dem jetzigen, nur hier im Dashboard. Vorherige Schlüssel bleiben, bis du sie einzeln oder mit «Schlüssel hier entfernen» löschst. Das Dashboard überschreibt nie einen gespeicherten Schlüssel, der nicht noch an einer anderen Stelle gespeichert ist.
+Ein neuer Schlüssel ist zuerst nur vorgemerkt; der bisherige bleibt in Gebrauch, bis du «Diesen Schlüssel verwenden» drückst. Der ersetzte Schlüssel kommt zu den «vorherigen», ebenso ein vorgemerkter, den ein neuer ablöst. «Wieder verwenden» tauscht einen davon mit dem jetzigen. Vorherige Schlüssel bleiben, bis du sie einzeln oder mit «Schlüssel hier entfernen» löschst. Das Dashboard überschreibt nie einen gespeicherten Schlüssel, der nicht noch an einer anderen Stelle gespeichert ist.
 
 Gut zu wissen:
 
-- Ein laufender Container behält den alten Schlüssel, bis er endet. Nach dem Schreiben also «Stoppen»; der nächste Start nimmt den neuen. Lehnt auch ein neuer Container den Schlüssel ab, hilft ein erneutes Bereitstellen.
-- Endet das Schreiben ohne Bestätigung (Abbruch, Zeitüberschreitung oder ein Fehler, nach dem der Schlüssel schon bei Modal sein kann), ist unklar, ob Modal den neuen Schlüssel hat. Beide bleiben dann gespeichert, auch über einen Neustart, und es wird kein weiterer vorgemerkt. Nochmals schreiben schafft Klarheit.
 - Mehrere Dashboard-Fenster können sich die Schlüssel teilen. Ändern kann sie immer nur eines aufs Mal; hat ein anderes sie inzwischen geändert, liest das Fenster sie neu ein und führt nichts aus.
-- Für das Schreiben liegt der Schlüssel kurz in einer Datei in `$XDG_RUNTIME_DIR`, die nur du lesen kannst. Sie wird danach gelöscht. Reste nach `kill -9` löscht der nächste Start.
 - Ob der Schlüssel stimmt, zeigt erst eine Chat-Antwort.
 - Ist `VLLM_API_KEY` gesetzt, wird ein gespeicherter Schlüssel hier erst benutzt, wenn die Variable entfernt und das Dashboard neu gestartet ist.
 

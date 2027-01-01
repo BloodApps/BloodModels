@@ -778,10 +778,10 @@ test "an entered key is sent and the draft cleared, by button and by Enter" {
     assert a.key_draft == ""
 }
 
-test "writing, forgetting and discarding an unconfirmed key ask first" {
+test "forgetting and discarding an unconfirmed key ask first" {
     let a = keyed(true)
     a.session.key.unconfirmed = true
-    for (button, risk, command) in [("write", Risk.Write, "write"), ("discard", Risk.Discard, "discard")] {
+    for (button, risk, command) in [("discard", Risk.Discard, "discard")] {
         a.session.notice = ""
         assert press(mut a, card_id("actions").child(button))
         assert a.session.notice == "" && a.asked is .Some(q) && q.risk == risk
