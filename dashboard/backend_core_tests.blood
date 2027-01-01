@@ -139,9 +139,9 @@ test "every other chat answer is a German failure text without the server's word
         assert !problem.contains("ß")
     }
     let streams: Vec<(Reply, str)> = [
-        (Reply { events: true, errored: true, content: "geheim" }, CHAT_FAILED_IN_STREAM),
-        (Reply { events: true, content: "geheim" }, CHAT_INCOMPLETE),
-        (Reply { events: true, complete: true, unreadable: true }, CHAT_UNREADABLE),
+        (Reply { events: true, errored: true, content: "geheim" }, Language.German.say(.ChatFailedInStream)),
+        (Reply { events: true, content: "geheim" }, Language.German.say(.ChatIncomplete)),
+        (Reply { events: true, complete: true, unreadable: true }, Language.German.say(.ChatUnreadable)),
         (Reply { events: true, complete: true, reasoning: "hm" }, "Das Modell hat eine leere Antwort geliefert."),
     ]
     for c in streams {
@@ -177,7 +177,7 @@ test "start: a wrong key ends it with a notice" {
         begin_start(mut s, mut t, 0)
         on_health(mut s, mut t, out("\n401"), 1)
         assert !s.starting
-        assert s.wake_error == NOTICE_BAD_KEY
+        assert s.wake_error == Language.German.say(.NoticeBadKey)
     }
 }
 
@@ -263,10 +263,10 @@ test "a failing list keeps the status and says so until it works again" {
             on_list(mut s, mut t, r, after(0, 5), T0 + 5)
             refresh(mut s, t, after(0, 5), T0 + 5)
             assert is_ready(s)
-            assert s.notice == NOTICE_LIST_FAILED
+            assert s.notice == Language.German.say(.NoticeListFailed)
         }
         on_list(mut s, mut t, .NotFound, after(0, 5), T0 + 5)
-        assert s.notice == NOTICE_NO_MODAL
+        assert s.notice == Language.German.say(.NoticeNoModal)
         list_at(mut s, mut t, LIST_ONE, 10)
         assert s.notice == ""
     }
@@ -323,7 +323,7 @@ test "chat: reasoning is never sent, nor an answer of nothing but reasoning" {
         Line { role: .Assistant, text: "a", reasoning: "geheim" },
         Line { role: .User, text: "2" },
         Line { role: .Assistant, text: "", reasoning: "geheim" },
-        Line { role: .Notice, text: CHAT_CANCELLED },
+        Line { role: .Notice, text: Language.German.say(.ChatCancelled) },
         Line { role: .User, text: "3" },
     ]
     let body = chat_body(chat, "m")
@@ -383,7 +383,7 @@ test "stop: every container is queued once, a failed stop is tried again, the em
         list_at(mut s, mut t, "[]", 6)
         assert !s.stopping
         assert is_off(s)
-        assert s.notice == NOTICE_STOPPED_GUARDING
+        assert s.notice == Language.German.say(.NoticeStoppedGuarding)
     }
 }
 
@@ -396,11 +396,11 @@ test "stop ends with the first empty list, and a container that appears late is 
         begin_stop(mut s, mut t, 0)
         refresh(mut s, t, 0, T0)
         assert s.stopping && !s.starting && !s.sending
-        assert s.stop_detail == DETAIL_LOOKING
-        assert s.chat[0].text == CHAT_ABORTED
+        assert s.stop_detail == Language.German.say(.DetailLooking)
+        assert s.chat[0].text == Language.German.say(.ChatAborted)
         list_at(mut s, mut t, "[]", 1)
         assert !s.stopping
-        assert s.notice == NOTICE_STOPPED_GUARDING
+        assert s.notice == Language.German.say(.NoticeStoppedGuarding)
         list_at(mut s, mut t, LIST_PENDING, 120)
         assert s.stopping
         assert s.stop_seconds == 0
@@ -432,13 +432,13 @@ test "a known container is stopped without waiting for a list, and again while i
         assert answer_stop(mut t, out(""), 2) == "ta-1"
         list_at(mut s, mut t, LIST_ONE, 1 + STOP_AGAIN_S)
         assert t.stop_queue.is_empty()
-        assert s.stop_detail == DETAIL_ENDING
+        assert s.stop_detail == Language.German.say(.DetailEnding)
         list_at(mut s, mut t, LIST_ONE, 2 + STOP_AGAIN_S)
         assert t.stop_queue == ["ta-1"]
         // Queued, but not twice.
         list_at(mut s, mut t, LIST_ONE, 4 + STOP_AGAIN_S)
         assert t.stop_queue == ["ta-1"]
-        assert s.stop_detail == DETAIL_SENDING
+        assert s.stop_detail == Language.German.say(.DetailSending)
         // Hours later it is still progress, not a failure.
         assert answer_stop(mut t, out(""), 20) == "ta-1"
         list_at(mut s, mut t, LIST_ONE, 7200)
@@ -468,7 +468,7 @@ test "a failing stop command shows its own words, is repeated and then given up"
         list_at(mut s, mut t, LIST_ONE, 100)
         assert !s.stopping
         assert s.stop_error.contains("Permission denied")
-        assert s.stop_error.contains(STILL_COSTS) && s.stop_error.ends_with("«modal app stop qwen4-35b --yes».")
+        assert s.stop_error.contains(Language.German.say(.StillCosts)) && s.stop_error.ends_with("«modal app stop qwen4-35b --yes».")
         list_at(mut s, mut t, "[]", 105)
         assert s.stop_error == ""
     }
@@ -522,7 +522,7 @@ test "a deploy ends with the output's tail or with a new look at the app list" {
         on_deploy(mut s, mut t, out(""), "App deployed", after(0, 95))
         refresh(mut s, t, after(0, 95), T0)
         assert !(s.status is .NotDeployed)
-        assert s.notice == NOTICE_DEPLOYED
+        assert s.notice == Language.German.say(.NoticeDeployed)
         assert t.next_apps_ns == after(0, 95)
         begin_start(mut s, mut t, after(0, 96))
         assert s.notice == ""
@@ -577,7 +577,7 @@ test "a container that comes back after a stop command ends the whole app" {
             }
             list_at(mut s, mut t, if both { LIST_TWO } else { one("ta-2") }, 8)
             assert s.stopping && is_app_stop_open(t)
-            assert s.stop_detail == DETAIL_APP_STOP
+            assert s.stop_detail == Language.German.say(.DetailAppStop)
             // Failing container stops do not end the Stop now.
             t.stop_failing_ns = .Some(0)
             assert !is_stop_hopeless(t, after(0, 1000))
@@ -589,12 +589,12 @@ test "a container that comes back after a stop command ends the whole app" {
             assert s.stopping && t.app_stop is .Running
             on_app_stop(mut s, mut t, out(""), after(0, 14))
             refresh(mut s, t, after(0, 14), T0 + 14)
-            assert s.status is .NotDeployed && s.stop_detail == DETAIL_APP_STOPPED
+            assert s.status is .NotDeployed && s.stop_detail == Language.German.say(.DetailAppStopped)
             assert !is_app_stop_open(t) && unfinished_stops(t).is_empty()
             list_at(mut s, mut t, one("ta-3"), 16)
             assert s.stopping
             list_at(mut s, mut t, "[]", 18)
-            assert !s.stopping && s.notice == NOTICE_APP_STOPPED && s.stop_error == ""
+            assert !s.stopping && s.notice == Language.German.say(.NoticeAppStopped) && s.stop_error == ""
             // Nothing of it is left to stop what a new deployment brings.
             list_at(mut s, mut t, one("ta-4"), 30)
             assert !s.stopping && t.stop_queue.is_empty()
@@ -615,7 +615,7 @@ test "a failed app stop says how to do it by hand and is tried again" {
         assert t.app_stop is .Due { at_ns } && at_ns == after(0, 3 + STOP_AGAIN_S)
         list_at(mut s, mut t, "[]", 4)
         assert s.stopping && is_app_stop_open(t)
-        assert s.stop_error.contains("Connection lost") && s.stop_error.contains(STILL_COSTS)
+        assert s.stop_error.contains("Connection lost") && s.stop_error.contains(Language.German.say(.StillCosts))
         assert s.stop_error.contains("«modal app stop qwen4-35b --yes»")
         abandon_stop(mut s, mut t, after(0, STOP_PATIENCE_S))
         assert !s.stopping && !is_app_stop_open(t)
@@ -632,7 +632,7 @@ test "no whole app is stopped for one container, for unsure ones or after a new 
         let _ = answer_stop(mut t, out(""), 1)
         list_at(mut s, mut t, one("ta-1"), 2)
         list_at(mut s, mut t, "[]", 3)
-        assert !s.stopping && t.app_stop is .Idle && s.notice == NOTICE_STOPPED_GUARDING
+        assert !s.stopping && t.app_stop is .Idle && s.notice == Language.German.say(.NoticeStoppedGuarding)
         // One that nobody could attribute at first may be a download.
         on_unsure(mut s, mut t, ["ta-d"], after(0, 4))
         list_at(mut s, mut t, one("ta-d"), 5)
@@ -657,7 +657,7 @@ test "a container that appears after the guard time ends a stop that has nothing
         let _ = answer_stop(mut t, .TimedOut, 1)
         expire_guard(mut s, mut t, after(0, STOP_GUARD_S))
         list_at(mut s, mut t, one("ta-2"), STOP_GUARD_S + 1)
-        assert !s.stopping && s.notice == NOTICE_WOKEN_AGAIN && t.app_stop is .Idle
+        assert !s.stopping && s.notice == Language.German.say(.NoticeWokenAgain) && t.app_stop is .Idle
     }
 }
 
@@ -684,13 +684,13 @@ test "the notice names the guard time only while it runs" {
         let t = deployed_track()
         begin_stop(mut s, mut t, 0)
         list_at(mut s, mut t, "[]", 1)
-        assert s.notice == NOTICE_STOPPED_GUARDING
+        assert s.notice == Language.German.say(.NoticeStoppedGuarding)
         let after_send = t.clone()
         let sending = s.clone()
         begin_chat(mut sending, mut after_send, after(0, 2))
-        assert sending.notice == NOTICE_STOPPED
+        assert sending.notice == Language.German.say(.NoticeStopped)
         expire_guard(mut s, mut t, after(0, STOP_GUARD_S))
-        assert s.notice == NOTICE_STOPPED
+        assert s.notice == Language.German.say(.NoticeStopped)
     }
 }
 
@@ -794,7 +794,7 @@ test "a start waits for a recent app list" {
         assert !is_app_checked(t)
         assert t.next_apps_ns == after(0, APPS_FRESH_S + 1)
         refresh(mut s, t, after(0, APPS_FRESH_S + 1), T0)
-        assert s.start_detail == DETAIL_CHECKING
+        assert s.start_detail == Language.German.say(.DetailChecking)
     }
 }
 
@@ -814,7 +814,7 @@ test "a waiting start shows the time and the last answer; its error outlives fai
         assert s.start_seconds == 0
         assert s.start_detail == ""
         assert s.notice == ""
-        assert s.wake_error == NOTICE_NO_SERVER
+        assert s.wake_error == Language.German.say(.NoticeNoServer)
     }
 }
 
@@ -869,12 +869,12 @@ test "containers that outlast the app stop are stopped again" {
         let t = deployed_track()
         app_stopped(mut s, mut t)
         list_at(mut s, mut t, one("ta-2"), 3 + APP_STOP_SETTLE_S)
-        assert s.stopping && t.stop_queue.is_empty() && s.stop_detail == DETAIL_APP_STOPPED
+        assert s.stopping && t.stop_queue.is_empty() && s.stop_detail == Language.German.say(.DetailAppStopped)
         list_at(mut s, mut t, one("ta-2"), 4 + APP_STOP_SETTLE_S)
         assert s.stopping && t.stop_queue == ["ta-2"] && t.app_stop is .Undone
         let _ = answer_stop(mut t, out(""), 25)
         list_at(mut s, mut t, "[]", 26)
-        assert !s.stopping && s.notice == NOTICE_STOPPED_GUARDING
+        assert !s.stopping && s.notice == Language.German.say(.NoticeStoppedGuarding)
     }
 }
 
@@ -884,11 +884,11 @@ test "only another app id says that an app stopped here is deployed again" {
         let t = deployed_track()
         app_stopped(mut s, mut t)
         list_at(mut s, mut t, "[]", 5)
-        assert s.notice == NOTICE_APP_STOPPED
+        assert s.notice == Language.German.say(.NoticeAppStopped)
         // Modal's list is behind.
         on_apps(mut s, mut t, out(APPS_AP1))
         refresh(mut s, t, after(0, 6), T0)
-        assert s.status is .NotDeployed && s.notice == NOTICE_APP_STOPPED
+        assert s.status is .NotDeployed && s.notice == Language.German.say(.NoticeAppStopped)
         on_apps(mut s, mut t, out(APPS_AP9))
         refresh(mut s, t, after(0, 7), T0)
         assert !(s.status is .NotDeployed) && s.notice == "" && t.deployed_app_id == "ap-9"
@@ -911,7 +911,7 @@ test "a redeploy from elsewhere ends a stop that waits for a stopped app" {
         let t = deployed_track()
         app_stopped(mut s, mut t)
         on_apps(mut s, mut t, out(APPS_AP9))
-        assert !s.stopping && s.notice == NOTICE_REDEPLOYED_ELSEWHERE && t.guard_until_ns.is_none()
+        assert !s.stopping && s.notice == Language.German.say(.NoticeRedeployedElsewhere) && t.guard_until_ns.is_none()
     }
 }
 
@@ -986,11 +986,11 @@ test "failing container stops lead to the app stop, unless a container may be a 
             } else {
                 assert s.stopping && t.app_stop is .Due { .. }
                 refresh(mut s, t, after(0, 100), T0)
-                assert s.stop_detail == DETAIL_APP_STOP_FAILING
+                assert s.stop_detail == Language.German.say(.DetailAppStopFailing)
                 t.app_stop = .Running
                 on_app_stop(mut s, mut t, out(""), after(0, 101))
                 list_at(mut s, mut t, "[]", 102)
-                assert s.notice == NOTICE_APP_STOPPED_FAILING
+                assert s.notice == Language.German.say(.NoticeAppStoppedFailing)
             }
         }
     }
@@ -1075,7 +1075,7 @@ test "a new deployment while the app stop is due ends the Stop instead of being 
             begin_stop(mut s, mut t, 0)
             t.app_stop = .Due { at_ns: 0 }
             if by_info { on_url(mut s, mut t, out(r#"{"app_id":"ap-9"}"#), 1) } else { on_apps(mut s, mut t, out(APPS_AP9)) }
-            assert !s.stopping && s.notice == NOTICE_REDEPLOYED_ELSEWHERE
+            assert !s.stopping && s.notice == Language.German.say(.NoticeRedeployedElsewhere)
             assert t.app_stop is .Idle && t.guard_until_ns.is_none()
         }
     }
@@ -1135,7 +1135,7 @@ test "chat: a retry keeps the error of a failed deploy" {
 
 test "chat: a reply that reaches the time limit is called cut off" {
     let read = Reply { events: true }
-    assert chat_problem(.TimedOut, read, 1) == CHAT_CUT_OFF
+    assert chat_problem(.TimedOut, read, 1) == Language.German.say(.ChatCutOff)
     assert chat_problem(.TimedOut, Reply {}, 1) == "Der Server hat nicht rechtzeitig geantwortet."
 }
 

@@ -439,7 +439,7 @@ test "connect: a failed test shows its code and last lines, but never the key" {
         let facts = connect_ready()
         connect_now(mut c, mut jobs, facts, .OpenCode)
         connect_now(mut c, mut jobs, facts, .OpenAi)
-        for act in [("echo weg; echo 'kein Netz' >&2; exit 7", "Code 7.\nkein Netz\nweg"), ("exit 0", "keine Antwort"), ("kill -9 $$$$", "unerwartet"), ("echo \"$$VLLM_API_KEY\"; exit 1", KEY_OUTPUT_HIDDEN)] {
+        for act in [("echo weg; echo 'kein Netz' >&2; exit 7", "Code 7.\nkein Netz\nweg"), ("exit 0", "keine Antwort"), ("kill -9 $$$$", "unerwartet"), ("echo \"$$VLLM_API_KEY\"; exit 1", Language.German.say(.KeyOutputHidden))] {
             connect_put("$dir/act", act.0)
             let _ = connect_step(mut c, mut jobs, facts, .Test { tool: .OpenCode })
             connect_wait(mut c, mut jobs, facts)

@@ -61,7 +61,7 @@ test "switching the model carries a stop on and brings nothing of the old app al
 
     assert apply_list(mut s, mut t, mut others, two_models("zwei"), [], "", 0)
     assert !s.sending && !s.starting && s.key.server is .Unknown
-    assert s.chat.len() == 2 && s.chat[1].text == CHAT_SWITCHED && s.metrics.failures == 1
+    assert s.chat.len() == 2 && s.chat[1].text == Language.German.say(.ChatSwitched) && s.metrics.failures == 1
     refresh(mut s, t, 0, 1000)
     assert s.model.app == "app-2" && s.metrics.containers == 0 && s.status is .Unknown
     // Billing is about the window.

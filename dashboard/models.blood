@@ -20,52 +20,52 @@ pub fn model_file_path() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
 }
 
 /// A missing file is an empty list.
-pub fn model_load(path: str) -> ModelList needs { std.sys.Fs } fails { ModelError } {
+pub fn model_load(path: str, l: Language = .German) -> ModelList needs { std.sys.Fs } fails { ModelError } {
     let text = std.sys.Fs.read_text(path) catch {
         std.sys.IoError { kind, .. } => {
             if kind is .NotFound { return model_list_empty() }
-            fail ModelError { text: "models.json konnte nicht gelesen werden." }
+            fail ModelError { text: l.say(.ListUnreadable) }
         }
-        std.Malformed { .. } => fail ModelError { text: "models.json ist fehlerhaft und wird nicht verändert: kein gültiger Text (UTF-8)." }
+        std.Malformed { .. } => fail ModelError { text: l.say(.ListNotUtf8) }
     }
-    model_parse(text)?
+    model_parse(text, l)?
 }
 
 /// Writes a temporary file and renames it over `path`, after checking the list.
-priv fn model_save(path: str, list: ModelList) needs { std.sys.Fs } fails { ModelError } {
-    model_check(list)?
-    let text = model_encode(list)?
+priv fn model_save(path: str, list: ModelList, l: Language = .German) needs { std.sys.Fs } fails { ModelError } {
+    model_check(list, l)?
+    let text = model_encode(list, l)?
     std.sys.Fs.write_atomic(path, std.bytes.of_str(text)) catch {
-        std.sys.IoError { .. } => fail ModelError { text: "models.json konnte nicht geschrieben werden." }
+        std.sys.IoError { .. } => fail ModelError { text: l.say(.ListNotWritten) }
     }
 }
 
 /// Each change returns the list as it is in the file afterwards.
-pub fn model_add(path: str, entry: ModelEntry) -> ModelList needs { std.sys.Fs } fails { ModelError } {
-    let list = model_load(path)?
-    model_list_add(mut list, entry)?
-    model_save(path, list)?
+pub fn model_add(path: str, entry: ModelEntry, l: Language = .German) -> ModelList needs { std.sys.Fs } fails { ModelError } {
+    let list = model_load(path, l)?
+    model_list_add(mut list, entry, l)?
+    model_save(path, list, l)?
     list
 }
 
-pub fn model_edit(path: str, id: str, entry: ModelEntry) -> ModelList needs { std.sys.Fs } fails { ModelError } {
-    let list = model_load(path)?
-    model_list_edit(mut list, id, entry)?
-    model_save(path, list)?
+pub fn model_edit(path: str, id: str, entry: ModelEntry, l: Language = .German) -> ModelList needs { std.sys.Fs } fails { ModelError } {
+    let list = model_load(path, l)?
+    model_list_edit(mut list, id, entry, l)?
+    model_save(path, list, l)?
     list
 }
 
 /// Only takes the model off the list, see `model_list_remove`.
-pub fn model_remove(path: str, id: str) -> ModelList needs { std.sys.Fs } fails { ModelError } {
-    let list = model_load(path)?
-    model_list_remove(mut list, id)?
-    model_save(path, list)?
+pub fn model_remove(path: str, id: str, l: Language = .German) -> ModelList needs { std.sys.Fs } fails { ModelError } {
+    let list = model_load(path, l)?
+    model_list_remove(mut list, id, l)?
+    model_save(path, list, l)?
     list
 }
 
-pub fn model_set_active(path: str, id: str) -> ModelList needs { std.sys.Fs } fails { ModelError } {
-    let list = model_load(path)?
-    model_list_set_active(mut list, id)?
-    model_save(path, list)?
+pub fn model_set_active(path: str, id: str, l: Language = .German) -> ModelList needs { std.sys.Fs } fails { ModelError } {
+    let list = model_load(path, l)?
+    model_list_set_active(mut list, id, l)?
+    model_save(path, list, l)?
     list
 }

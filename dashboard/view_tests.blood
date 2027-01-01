@@ -233,7 +233,7 @@ test "what may be running can be stopped, and started anew" {
     a.session.woken = false
     a.session.unsure = 1
     a.session.status = .Unknown
-    a.session.notice = NOTICE_UNSURE
+    a.session.notice = Language.German.say(.NoticeUnsure)
     assert actions(a.session) == [Action.Stop, Action.Start] && status_text(a.session) == "Unbekannt"
     for p in pages() {
         a.page = p
@@ -259,7 +259,7 @@ test "errors, progress and notices show on every page" {
         a.page = p
         assert !shown(a, main_id("problem")) && !shown(a, main_id("progress")) && !shown(a, main_id("notice"))
     }
-    a.session.wake_error = NOTICE_NO_KEY
+    a.session.wake_error = Language.German.say(.NoticeNoKey)
     a.session.starting = true
     a.session.notice = "Ein Hinweis."
     for p in pages() {
@@ -284,13 +284,13 @@ test "which error wins" {
 test "while stopping, only a failing container list is worth a notice" {
     let a = blank()
     a.session.stopping = true
-    a.session.notice = NOTICE_STOPPING
+    a.session.notice = Language.German.say(.NoticeStopping)
     assert notice_text(a.session) == ""
-    a.session.notice = NOTICE_LIST_FAILED
-    assert notice_text(a.session) == NOTICE_LIST_FAILED
+    a.session.notice = Language.German.say(.NoticeListFailed)
+    assert notice_text(a.session) == Language.German.say(.NoticeListFailed)
     a.session.stopping = false
-    a.session.notice = NOTICE_STOPPED
-    assert notice_text(a.session) == NOTICE_STOPPED
+    a.session.notice = Language.German.say(.NoticeStopped)
+    assert notice_text(a.session) == Language.German.say(.NoticeStopped)
     a.session.status = .NotDeployed
     a.session.notice = not_deployed_text("qwen4-35b")
     assert notice_text(a.session) == ""
@@ -305,8 +305,8 @@ test "start, stop and deploy progress" {
     assert progress_text(a.session).contains("1 min 10 s") && progress_text(a.session).contains("503")
     a.session.stopping = true
     a.session.stop_seconds = 75
-    a.session.stop_detail = DETAIL_ENDING
-    assert progress_text(a.session) == "Stoppt seit 1 min 15 s. $DETAIL_ENDING"
+    a.session.stop_detail = Language.German.say(.DetailEnding)
+    assert progress_text(a.session) == "Stoppt seit 1 min 15 s. ${Language.German.say(.DetailEnding)}"
     a.session.stopping = false
     a.session.deploying = true
     a.session.deploy_seconds = 5
@@ -926,7 +926,7 @@ test "a stop without an end can be given up after two minutes" {
     update(mut a, .StopWaiting, refuse)
     a.session.stop_seconds = STOP_PATIENCE_S
     assert press(mut a, side("stop-waiting")) && !a.session.stopping
-    a.session.stop_error = "$STOP_ABANDONED\n$STILL_COSTS"
+    a.session.stop_error = "${Language.German.say(.StopAbandoned)}\n${Language.German.say(.StillCosts)}"
     a.session.status = .Unknown
     assert actions(a.session) == [Action.Stop, Action.Start]
 }

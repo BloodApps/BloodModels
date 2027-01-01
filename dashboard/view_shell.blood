@@ -11,14 +11,14 @@ pub fn draw(app: App, mut v: ui.View<Msg>) {
     }
 }
 
-pub fn page_title(p: Page) -> str {
+pub fn page_title(p: Page, l: Language = .German) -> str {
     match p {
         .Chat => "Chat"
-        .Models => "Modelle"
+        .Models => l.say(.PageModels)
         .Status => "Status"
-        .Usage => "Verbrauch & Guthaben"
-        .Connections => "Verbindungen"
-        .Settings => "Einstellungen"
+        .Usage => l.say(.PageUsage)
+        .Connections => l.say(.PageConnections)
+        .Settings => l.say(.PageSettings)
     }
 }
 
@@ -53,9 +53,9 @@ fn draw_sidebar(app: App, mut v: ui.View<Msg>) {
         let offered = actions(s)
         // Always first and always there: usable, or only its place.
         if offered.contains(.Stop) {
-            button("stop", "Stoppen", .Destructive, .Fill, .Stop, mut v)
+            button("stop", app.session.lang.say(.Stop), .Destructive, .Fill, .Stop, mut v)
         } else {
-            let (key, text) = if s.stopping { ("waiting", "Stoppt seit ${duration_text(s.stop_seconds)}") } else { ("stop-off", "Stoppen") }
+            let (key, text) = if s.stopping { ("waiting", app.session.lang.say(.StoppingFor).replace("{a}", "${duration_text(s.stop_seconds, app.session.lang)}")) } else { ("stop-off", app.session.lang.say(.Stop)) }
             off_box(key, text, mut v)
         }
         // «Nicht mehr warten» must not be where «Starten» appears next.
@@ -63,24 +63,24 @@ fn draw_sidebar(app: App, mut v: ui.View<Msg>) {
         for action in offered {
             match action {
                 .Stop | .Waiting => {}
-                .Start => button("start", "Starten", .Primary, .Fill, .Start, mut v)
-                .Deploy => button("deploy", "Bereitstellen", .Primary, .Fill, .Deploy, mut v)
-                .Cancel => button("cancel", "Bereitstellen abbrechen", .Secondary, .Fill, .CancelDeploy, mut v)
+                .Start => button("start", app.session.lang.say(.Start), .Primary, .Fill, .Start, mut v)
+                .Deploy => button("deploy", app.session.lang.say(.Deploy), .Primary, .Fill, .Deploy, mut v)
+                .Cancel => button("cancel", app.session.lang.say(.CancelDeployButton), .Secondary, .Fill, .CancelDeploy, mut v)
                 .StopWaiting => {
-                    button("stop-waiting", "Nicht mehr warten", .Secondary, .Fill, .StopWaiting, mut v)
-                    caption("still-costs", STILL_COSTS, mut v)
+                    button("stop-waiting", app.session.lang.say(.StopWaiting), .Secondary, .Fill, .StopWaiting, mut v)
+                    caption("still-costs", app.session.lang.say(.StillCosts), mut v)
                 }
             }
         }
         v.rect("gap", ui.Box { h: .Fixed { pt: 8.0 } })
-        nav_item(app.page, "nav-chat", .Chat, mut v)
-        nav_item(app.page, "nav-models", .Models, mut v)
-        nav_item(app.page, "nav-status", .Status, mut v)
-        nav_item(app.page, "nav-usage", .Usage, mut v)
-        nav_item(app.page, "nav-connections", .Connections, mut v)
-        nav_item(app.page, "nav-settings", .Settings, mut v)
+        nav_item(app.page, "nav-chat", .Chat, mut v, app.session.lang)
+        nav_item(app.page, "nav-models", .Models, mut v, app.session.lang)
+        nav_item(app.page, "nav-status", .Status, mut v, app.session.lang)
+        nav_item(app.page, "nav-usage", .Usage, mut v, app.session.lang)
+        nav_item(app.page, "nav-connections", .Connections, mut v, app.session.lang)
+        nav_item(app.page, "nav-settings", .Settings, mut v, app.session.lang)
         v.rect("rest", ui.Box { h: .Fill })
-        caption("hint", "«Starten» und jede Nachricht wecken den Server und kosten Geld.", mut v)
+        caption("hint", app.session.lang.say(.HintCosts), mut v)
     }
 }
 
@@ -113,9 +113,9 @@ fn lit(x: u64, y: u64) -> bool {
     }
 }
 
-fn nav_item(current: Page, key: str, page: Page, mut v: ui.View<Msg>) {
+fn nav_item(current: Page, key: str, page: Page, mut v: ui.View<Msg>, l: Language = .German) {
     let look: Look = if current == page { .NavActive } else { .Nav }
-    button(key, page_title(page), look, .Fill, .Show { page }, mut v)
+    button(key, page_title(page, l), look, .Fill, .Show { page }, mut v)
 }
 
 fn draw_main(app: App, mut v: ui.View<Msg>) {
@@ -123,21 +123,21 @@ fn draw_main(app: App, mut v: ui.View<Msg>) {
     let st = v.style(ui.Style { pad: ui.Insets.all(16.0) })
     v.col("main", ui.Box { h: .Fill, gap: 12.0, style: st }) { mut v =>
         v.row("head", ui.Box { gap: 8.0, align: .Center, min_h: 36.0 }) { mut v =>
-            heading("title", page_title(app.page), 22.0, mut v)
+            heading("title", page_title(app.page, app.session.lang), 22.0, mut v)
             if app.page is .Chat && !s.sending && !s.chat.is_empty() {
-                button("new", "Neuer Chat", .Secondary, .Fixed { pt: 120.0 }, .NewChat, mut v)
+                button("new", app.session.lang.say(.NewChat), .Secondary, .Fixed { pt: 120.0 }, .NewChat, mut v)
             }
             // Here, so that it does not change the height of the conversation.
             if app.page is .Chat && app.chat_top.is_some() {
-                button("latest", "Zu den neuesten", .Secondary, .Fixed { pt: 150.0 }, .ChatLatest, mut v)
+                button("latest", app.session.lang.say(.ToNewest), .Secondary, .Fixed { pt: 150.0 }, .ChatLatest, mut v)
             }
             if app.page is .Usage {
                 if s.billing.loading {
                     ui.kit.spinner(mut v, "spin", 18.0, faint())
                 } else {
-                    button("refresh", "Aktualisieren", .Secondary, .Fixed { pt: 130.0 }, .RefreshBilling, mut v)
+                    button("refresh", app.session.lang.say(.Refresh), .Secondary, .Fixed { pt: 130.0 }, .RefreshBilling, mut v)
                 }
-                button("open", "Nutzung bei Modal öffnen", .Secondary, .Fixed { pt: 210.0 }, .OpenUsage, mut v)
+                button("open", app.session.lang.say(.OpenModalUsage), .Secondary, .Fixed { pt: 210.0 }, .OpenUsage, mut v)
             }
         }
         let crowded = app.page is .Chat && v.height() < CROWDED_BELOW && shows_problem(app)
@@ -206,7 +206,7 @@ fn draw_containers(app: App, crowded: bool, mut v: ui.View<Msg>) {
             v.scroll("list", ui.Box { max_h: most, gap: 2.0 }) { mut v =>
                 for i in 0..s.containers.len() {
                     if s.containers.get_view(i) is .Some(c) {
-                        v.col("c-${c.id}", ui.Box { gap: 2.0 }) { mut v => container_row_box(c, room, mut v) }
+                        v.col("c-${c.id}", ui.Box { gap: 2.0 }) { mut v => container_row_box(c, room, mut v, app.session.lang) }
                     }
                 }
             }
@@ -221,15 +221,15 @@ fn draw_containers(app: App, crowded: bool, mut v: ui.View<Msg>) {
 }
 
 // One container with its button, and below it why stopping it did not work.
-fn container_row_box(c: RunningContainer, room: f32, mut v: ui.View<Msg>) {
+fn container_row_box(c: RunningContainer, room: f32, mut v: ui.View<Msg>, l: Language = .German) {
     v.row("line", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-        small("row", fitted_row(c, room, mut v), ink(), mut v)
+        small("row", fitted_row(c, room, mut v, l), ink(), mut v)
         let w: ui.Sizing = .Fixed { pt: ROW_BUTTON_W }
         match c.stop {
-            .Idle => sized_button("stop", "Stoppen", .Destructive, w, ROW_BUTTON_H, 12.0, .StopContainer { id: c.id.clone() }, mut v)
-            .Queued => row_state("queued", "Wartet …", w, mut v)
-            .Stopping => row_state("stopping", "Stoppt …", w, mut v)
-            .WithApp => row_state("with-app", "App stoppt …", w, mut v)
+            .Idle => sized_button("stop", l.say(.Stop), .Destructive, w, ROW_BUTTON_H, 12.0, .StopContainer { id: c.id.clone() }, mut v)
+            .Queued => row_state("queued", l.say(.Queued), w, mut v)
+            .Stopping => row_state("stopping", l.say(.StoppingShort), w, mut v)
+            .WithApp => row_state("with-app", l.say(.AppStoppingShort), w, mut v)
         }
     }
     if !c.stop_error.is_empty() { small("error", c.stop_error, danger_ink(), mut v) }
@@ -243,16 +243,16 @@ fn row_state(key: str, text: str, w: ui.Sizing, mut v: ui.View<Msg>) {
 
 // The row on one line: a model's long name is cut off as far as needed, and where that is not
 // enough, the rest is put more briefly.
-fn fitted_row(c: RunningContainer, room: f32, mut v: ui.View<Msg>) -> str {
+fn fitted_row(c: RunningContainer, room: f32, mut v: ui.View<Msg>, l: Language = .German) -> str {
     let font = ui.Font.sized(12.0, ui.FACE_REGULAR)
-    let full = container_text(c)
+    let full = container_text(c, l)
     if v.measure_text(full, font) <= room { return full }
     let brief = false
     let shorter = c.clone()
     loop (end: u64 = c.model.len()) {
         let cut = if end > 0 { c.model.floor_char_boundary(end - 1) } else { 0 }
         shorter.model = "${c.model[0..cut]}…"
-        let text = row_text(shorter, brief)
+        let text = row_text(shorter, brief, l)
         if v.measure_text(text, font) <= room { return text }
         if cut == 0 {
             if brief { return text }
@@ -286,31 +286,31 @@ fn draw_messages(app: App, mut v: ui.View<Msg>) {
         v.scroll("problem", ui.Box { max_h: most, gap: 6.0, style: boxed }) { mut v =>
             if chat { small("text", main, danger_ink(), mut v) } else { line("text", main, mut v) }
             if !between.is_empty() {
-                caption("earlier", "Davor:", mut v)
+                caption("earlier", app.session.lang.say(.Earlier), mut v)
                 if chat { small("between", between, danger_ink(), mut v) } else { line("between", between, mut v) }
             }
         }
     }
     // The settings page has the key card itself.
-    let hint = key_hint(s.key)
+    let hint = key_hint(s.key, app.session.lang)
     if !hint.is_empty() && !(app.page is .Settings) {
         v.row("keyhint", ui.Box { gap: 8.0, align: .Center }) { mut v =>
             // A refused message already says it in the box above.
-            if problem == NOTICE_NO_KEY || problem == NOTICE_BAD_KEY {
+            if problem == app.session.lang.say(.NoticeNoKey) || problem == app.session.lang.say(.NoticeBadKey) {
                 v.rect("space", ui.Box { h: .Fixed { pt: 1.0 } })
             } else {
                 colored("text", hint, danger_ink(), mut v)
             }
-            button("open-settings", "Einstellungen öffnen", .Secondary, .Fixed { pt: 180.0 }, .Show { page: .Settings }, mut v)
+            button("open-settings", app.session.lang.say(.OpenSettings), .Secondary, .Fixed { pt: 180.0 }, .Show { page: .Settings }, mut v)
         }
     }
     for row in running_others(s) {
         v.row("other-${row.entry.app}", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-            colored("text", other_text(row), amber(), mut v)
+            colored("text", other_text(row, app.session.lang), amber(), mut v)
             if !row.stopping {
-                button("stop", "Stoppen", .Destructive, .Fixed { pt: 100.0 }, .StopOther { app: row.entry.app.clone() }, mut v)
+                button("stop", app.session.lang.say(.Stop), .Destructive, .Fixed { pt: 100.0 }, .StopOther { app: row.entry.app.clone() }, mut v)
             } else if row.stop_seconds >= STOP_PATIENCE_S {
-                button("stop-waiting", "Nicht mehr warten", .Secondary, .Fixed { pt: 170.0 }, .StopOtherWaiting { app: row.entry.app.clone() }, mut v)
+                button("stop-waiting", app.session.lang.say(.StopWaiting), .Secondary, .Fixed { pt: 170.0 }, .StopOtherWaiting { app: row.entry.app.clone() }, mut v)
             }
         }
     }

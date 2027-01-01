@@ -41,59 +41,12 @@ pub const NEW_MARK_S: i64 = 180
 /// While lists fail, running time is only counted this far past the last sighting.
 const UNSEEN_LIMIT_S: i64 = 15
 
-pub const NOTICE_NO_KEY: str = "Der API-Schlüssel fehlt. Unter «Einstellungen» lässt er sich erzeugen oder eingeben."
-pub const NOTICE_BAD_KEY: str = "Der Server lehnt den API-Schlüssel ab (HTTP 401): Der Schlüssel hier und der auf dem Server sind verschieden. Abhilfe steht unter «Einstellungen»."
-pub const NOTICE_NO_CURL: str = "Das Programm curl wurde nicht gefunden."
-pub const NOTICE_NO_MODAL: str = "Das Programm modal wurde nicht gefunden. Der Status des Servers ist unbekannt."
-pub const NOTICE_LIST_FAILED: str = "Der Status konnte nicht bei Modal abgefragt werden. Bitte Internetverbindung und Modal-Anmeldung prüfen."
-/// HTTP 404 comes from Modal, not from the model: nothing is served at the address.
-pub const NOTICE_NO_SERVER: str = "Unter der Adresse des Servers läuft keine App (HTTP 404)."
-pub const DETAIL_CHECKING: str = "Prüfe zuerst, ob die App bereitgestellt ist."
-pub const NOTICE_START_LIMIT: str = "Der Server wurde nach 15 Minuten nicht bereit. Der Startversuch wurde beendet."
-pub const NOTICE_STOPPING: str = "Der Server wird gerade gestoppt. Bitte einen Moment warten."
-pub const NOTICE_STOPPED: str = "Der Server wurde gestoppt."
-/// The five minutes are STOP_GUARD_S.
-pub const NOTICE_STOPPED_GUARDING: str = "Der Server wurde gestoppt. Neue Container werden bis 5 Minuten nach dem Stoppen ebenfalls gestoppt."
-pub const NOTICE_WOKEN_AGAIN: str = "Der Server läuft wieder: Ein anderer Client weckt ihn immer wieder. Neue Container werden nicht mehr gestoppt."
-/// Containers of the app run, but under an app id that no list explains.
-pub const NOTICE_UNSURE: str = "Container dieser App laufen, aber ihre Zuordnung ist unklar: Es kann der Server oder ein Download sein. Welche Apps bereitgestellt sind, liess sich bei Modal nicht abfragen."
-pub const STILL_COSTS: str = "Der Server läuft möglicherweise noch und verursacht Kosten."
-pub const DETAIL_LOOKING: str = "Prüfe, ob noch Container laufen."
-pub const DETAIL_UNSURE: str = "Container laufen, aber es ist unklar, ob sie der Server oder ein Download sind. Der Server wird gestoppt, sobald das klar ist. Von Hand geht es mit"
-pub const DETAIL_SENDING: str = "Der Stopp-Befehl wird gesendet."
-pub const DETAIL_ENDING: str = "Modal hat den Stopp-Befehl angenommen. Der Container läuft noch."
-pub const NOTICE_DEPLOYED: str = "Die App wurde bereitgestellt. «Starten» weckt den Server."
-pub const NOTICE_DEPLOYED_RUNNING: str = "Die App wurde bereitgestellt. Ein laufender Container kann noch die alte Fassung sein; «Stoppen» beendet ihn."
-pub const NOTICE_APP_STOPPED: str = "Die ganze App wurde gestoppt, weil nach dem Stoppen wieder ein neuer Container startete. «Bereitstellen» bringt sie zurück."
-pub const NOTICE_APP_STOPPED_FAILING: str = "Die ganze App wurde gestoppt, weil sich die Container nicht einzeln stoppen liessen. «Bereitstellen» bringt sie zurück."
-pub const NOTICE_REDEPLOYED_ELSEWHERE: str = "Die App wurde ausserhalb dieses Fensters neu bereitgestellt. Das Stoppen ist damit beendet; laufende Container kosten Geld, «Stoppen» beendet sie."
-pub const DETAIL_APP_STOP: str = "Nach dem Stoppen startete wieder ein neuer Container. Darum wird jetzt die ganze App gestoppt («modal app stop»)."
-pub const DETAIL_APP_STOP_FAILING: str = "Die Container lassen sich nicht einzeln stoppen. Darum wird jetzt die ganze App gestoppt («modal app stop»)."
-pub const DETAIL_APP_STOPPED: str = "Die ganze App wurde gestoppt. Der letzte Container läuft noch aus."
-pub const DETAIL_APP_UNDONE: str = "Die App wurde gestoppt, trotzdem laufen noch Container. Sie werden wieder einzeln gestoppt."
-pub const DEPLOY_CANCELLED_BY_STOP: str = "Das Bereitstellen wurde wegen «Stoppen» abgebrochen."
 /// A new container counts as one that came back only this soon after an accepted stop command;
 /// observed were 5 s. A later one may be a single wake.
 pub const CAME_BACK_WITHIN_S: u64 = 60
 /// Containers still listed this long after `modal app stop` went through are stopped one by one
 /// again; draining took about 13 s.
 pub const APP_STOP_SETTLE_S: u64 = 2 * STOP_AGAIN_S
-pub const SINGLE_STOP_NO_EFFECT: str = "Modal hat den Stopp-Befehl angenommen, der Container läuft aber noch."
-pub const SINGLE_STOP_UNKNOWN: str = "Ob der Container beendet ist, liess sich nicht feststellen."
-pub const STOP_ABANDONED: str = "Das Stoppen wurde nicht bestätigt, und es wird nicht mehr darauf gewartet."
-pub const CONTEXT_REFUSED: str = "LLM_CONTEXT ist keine positive ganze Zahl. Bitte berichtigen oder entfernen und das Dashboard neu starten. Es wurde nichts bereitgestellt."
-pub const OLD_KEY_ANSWER: str = "Die Anfrage ging noch mit dem alten Schlüssel hinaus. Bitte nochmals senden."
-pub const DEPLOY_CANCELLED: str = "Das Bereitstellen wurde abgebrochen."
-pub const NOTICE_NO_BROWSER: str = "Der Browser konnte nicht geöffnet werden. Die Seite ist https://modal.com/settings/usage."
-pub const CHAT_SWITCHED: str = "Die Anfrage wurde abgebrochen, weil das aktive Modell gewechselt hat."
-pub const NOTICE_NO_URL: str = "Die Adresse des Servers konnte nicht bei Modal gelesen werden. Bitte nochmals versuchen."
-pub const CHAT_ABORTED: str = "Die Anfrage wurde abgebrochen, weil der Server gestoppt wird."
-pub const CHAT_CANCELLED: str = "Du hast die Anfrage abgebrochen."
-pub const CHAT_FAILED_IN_STREAM: str = "Der Server hat mitten in der Antwort einen Fehler gemeldet."
-pub const CHAT_INCOMPLETE: str = "Die Antwort ist unvollständig: Die Verbindung endete vor dem Schluss."
-/// The minutes are CHAT_MAX_S.
-pub const CHAT_CUT_OFF: str = "Die Antwort wurde abgeschnitten: Das Zeitlimit von 15 Minuten ist erreicht."
-pub const CHAT_UNREADABLE: str = "Die Antwort des Servers ist nicht lesbar."
 /// Between two tries of a message while the server loads the model (HTTP 503).
 pub const CHAT_RETRY_S: u64 = 5
 
@@ -465,22 +418,22 @@ priv fn split_status(stdout: str) -> Http {
     .Answer { status, body: stdout[..cut - 1].clone() }
 }
 
-pub fn health_verdict(h: Http) -> HealthVerdict {
+pub fn health_verdict(h: Http, l: Language = .German) -> HealthVerdict {
     match h {
         .Answer { status, .. } => match status {
             200 => .Ready
-            401 => .GiveUp { notice: NOTICE_BAD_KEY }
-            404 => .GiveUp { notice: NOTICE_NO_SERVER }
-            503 => .Retry { detail: "Letzte Antwort: noch nicht bereit (HTTP 503)." }
+            401 => .GiveUp { notice: l.say(.NoticeBadKey) }
+            404 => .GiveUp { notice: l.say(.NoticeNoServer) }
+            503 => .Retry { detail: l.say(.HealthLoading) }
             _ => {
-                if status >= 500 || status == 408 || status == 429 { return .Retry { detail: "Letzte Antwort: HTTP $status." } }
-                .GiveUp { notice: "Der Server antwortet mit HTTP $status. Der Startversuch wurde beendet." }
+                if status >= 500 || status == 408 || status == 429 { return .Retry { detail: l.say(.HealthStatus).replace("{a}", "${status}") } }
+                .GiveUp { notice: l.say(.HealthGiveUp).replace("{a}", "${status}") }
             }
         }
-        .TimedOut => .Retry { detail: "Letzter Versuch: keine Antwort innert Frist." }
-        .Unreachable => .Retry { detail: "Letzter Versuch: keine Verbindung." }
-        .NoCurl => .GiveUp { notice: NOTICE_NO_CURL }
-        .CurlError { code } => .GiveUp { notice: "Die Anfrage an den Server ist fehlgeschlagen (curl-Fehler $code)." }
+        .TimedOut => .Retry { detail: l.say(.HealthTimedOut) }
+        .Unreachable => .Retry { detail: l.say(.HealthUnreachable) }
+        .NoCurl => .GiveUp { notice: l.say(.NoticeNoCurl) }
+        .CurlError { code } => .GiveUp { notice: l.say(.CurlFailed).replace("{a}", "${code}") }
     }
 }
 
@@ -531,27 +484,27 @@ pub fn parse_reply(body: str) -> str fails { std.json.Bad } {
 
 /// Why a finished chat request failed; empty if it did not. Never quotes the answer of a failed
 /// request.
-pub fn chat_problem(h: Http, reply: Reply, context: u64) -> str {
+pub fn chat_problem(h: Http, reply: Reply, context: u64, l: Language = .German) -> str {
     match h {
         .Answer { status, .. } => match status {
             200 => {
-                if reply.errored { return CHAT_FAILED_IN_STREAM }
-                if !reply.events { return CHAT_UNREADABLE }
-                if !reply.complete { return CHAT_INCOMPLETE }
-                if reply.unreadable { return CHAT_UNREADABLE }
-                if reply.content.trim().is_empty() { return "Das Modell hat eine leere Antwort geliefert." }
+                if reply.errored { return l.say(.ChatFailedInStream) }
+                if !reply.events { return l.say(.ChatUnreadable) }
+                if !reply.complete { return l.say(.ChatIncomplete) }
+                if reply.unreadable { return l.say(.ChatUnreadable) }
+                if reply.content.trim().is_empty() { return l.say(.EmptyAnswer) }
                 ""
             }
-            400 => "Der Server lehnt die Anfrage ab (HTTP 400). Vermutlich ist das Gespräch zu lang (Kontext: $context Tokens). Bitte einen neuen Chat beginnen."
-            401 => NOTICE_BAD_KEY
-            404 => NOTICE_NO_SERVER
-            503 => "Der Server ist noch nicht bereit (HTTP 503). Er startet vermutlich gerade. Bitte in einigen Minuten nochmals senden."
-            _ => "Der Server antwortet mit einem Fehler (HTTP $status)."
+            400 => l.say(.ContextTooLong).replace("{a}", "${context}")
+            401 => l.say(.NoticeBadKey)
+            404 => l.say(.NoticeNoServer)
+            503 => l.say(.NotReadyYet)
+            _ => l.say(.ServerError).replace("{a}", "${status}")
         }
-        .TimedOut => if reply.events { CHAT_CUT_OFF } else { "Der Server hat nicht rechtzeitig geantwortet." }
-        .Unreachable => "Der Server ist nicht erreichbar oder die Verbindung wurde unterbrochen."
-        .NoCurl => NOTICE_NO_CURL
-        .CurlError { code } => "Die Anfrage an den Server ist fehlgeschlagen (curl-Fehler $code)."
+        .TimedOut => if reply.events { l.say(.ChatCutOff) } else { l.say(.ServerTimedOut) }
+        .Unreachable => l.say(.ServerUnreachable)
+        .NoCurl => l.say(.NoticeNoCurl)
+        .CurlError { code } => l.say(.CurlFailed).replace("{a}", "${code}")
     }
 }
 
@@ -644,8 +597,8 @@ pub fn on_chat(mut s: Session, mut t: Track, r: JobResult, now_ns: u64) {
             }
         }
     }
-    let problem = chat_problem(http, t.reply, t.context)
-    if old_key && problem == NOTICE_BAD_KEY { problem = OLD_KEY_ANSWER }
+    let problem = chat_problem(http, t.reply, t.context, s.lang)
+    if old_key && problem == s.lang.say(.NoticeBadKey) { problem = s.lang.say(.OldKeyAnswer) }
     if problem.is_empty() {
         s.sending = false
         s.wake_error = ""
@@ -674,7 +627,7 @@ pub fn cancel_chat(mut s: Session, mut t: Track) {
         t.chat_waits = false
         if (try s.chat.pop()).ok() is .Some(line) { s.returned_draft = line.text.clone() }
     } else {
-        s.chat.push(Line { role: .Notice, text: CHAT_CANCELLED })
+        s.chat.push(Line { role: .Notice, text: s.lang.say(.ChatCancelled) })
     }
 }
 
@@ -682,8 +635,8 @@ pub fn cancel_chat(mut s: Session, mut t: Track) {
 
 /// The user wants the server again, so nothing may be stopped on behalf of an earlier Stop.
 priv fn release_guard(mut s: Session, mut t: Track) {
-    if s.notice == NOTICE_STOPPED_GUARDING { s.notice = NOTICE_STOPPED }
-    if s.notice == NOTICE_DEPLOYED || s.notice == NOTICE_DEPLOYED_RUNNING { s.notice = "" }
+    if s.notice == s.lang.say(.NoticeStoppedGuarding) { s.notice = s.lang.say(.NoticeStopped) }
+    if s.notice == s.lang.say(.NoticeDeployed) || s.notice == s.lang.say(.NoticeDeployedRunning) { s.notice = "" }
     s.stop_error = ""
     // A failed deploy has been seen, and must not hide what comes of this.
     if !s.deploying { s.deploy_error = "" }
@@ -721,7 +674,7 @@ pub fn on_health(mut s: Session, mut t: Track, r: JobResult, now_ns: u64) {
         }
         s.key.server = .Differs
     }
-    match health_verdict(classify_http(r)) {
+    match health_verdict(classify_http(r), s.lang) {
         .Ready => {
             s.starting = false
             s.wake_error = ""
@@ -740,8 +693,8 @@ pub fn on_health(mut s: Session, mut t: Track, r: JobResult, now_ns: u64) {
 
 // ---- Deployment ----
 
-pub fn not_deployed_text(app: str) -> str {
-    "Die App $app ist bei Modal nicht bereitgestellt. «Bereitstellen» führt im Datenordner «modal deploy serve.py» aus."
+pub fn not_deployed_text(app: str, l: Language = .German) -> str {
+    l.say(.NotDeployedText).replace("{a}", "${app}")
 }
 
 /// The id under which the app is deployed, if it is.
@@ -789,12 +742,12 @@ pub fn on_apps(mut s: Session, mut t: Track, r: JobResult) {
         t.deployed = .Some(deployed)
         if !deployed {
             refuse_waiting(mut s, mut t)
-            if t.retry_ns.is_some() { fail_chat(mut s, mut t, not_deployed_text(t.app)) }
+            if t.retry_ns.is_some() { fail_chat(mut s, mut t, not_deployed_text(t.app, s.lang)) }
         }
         // An older error was about the missing app. That of a failed redeploy stays: the app is
         // still the old one.
         if deployed && was_missing {
-            if s.notice == NOTICE_APP_STOPPED || s.notice == NOTICE_APP_STOPPED_FAILING { s.notice = "" }
+            if s.notice == s.lang.say(.NoticeAppStopped) || s.notice == s.lang.say(.NoticeAppStoppedFailing) { s.notice = "" }
             s.wake_error = ""
             if !s.deploying { s.deploy_error = "" }
         }
@@ -821,7 +774,7 @@ pub fn begin_stop(mut s: Session, mut t: Track, now_ns: u64) {
     t.came_back = false
     t.for_failures = false
     if s.sending {
-        s.chat.push(Line { role: .Failure, text: CHAT_ABORTED })
+        s.chat.push(Line { role: .Failure, text: s.lang.say(.ChatAborted) })
         if !t.chat_waits { s.metrics.failures += 1 }
     }
     s.sending = false
@@ -847,7 +800,7 @@ pub fn begin_stop(mut s: Session, mut t: Track, now_ns: u64) {
 priv fn enter_stopping(mut s: Session, mut t: Track, now_ns: u64) {
     s.stopping = true
     t.stopping = true
-    s.notice = NOTICE_STOPPING
+    s.notice = s.lang.say(.NoticeStopping)
     s.stop_error = ""
     // The stop of the app covers every container.
     t.singles = []
@@ -893,7 +846,7 @@ pub fn on_stop_hopeless(mut s: Session, mut t: Track, now_ns: u64) {
 /// The stop did not work: say why once instead of trying again and again.
 pub fn give_up_stop(mut s: Session, mut t: Track) {
     t.guard_until_ns = .None
-    s.stop_error = "Der Stopp-Befehl ist fehlgeschlagen: ${t.stop_failure}\n$STILL_COSTS\nVon Hand geht es mit «${app_stop_by_hand(t.app)}»."
+    s.stop_error = s.lang.say(.StopFailed).replace("{a}", "${t.stop_failure}").replace("{b}", "${s.lang.say(.StillCosts)}").replace("{c}", "${app_stop_by_hand(t.app)}")
     end_stop(mut s, mut t, "")
 }
 
@@ -910,7 +863,7 @@ pub fn abandon_stop(mut s: Session, mut t: Track, now_ns: u64) {
         t.listed = false
     }
     end_stop(mut s, mut t, "")
-    s.stop_error = "$STOP_ABANDONED\n$STILL_COSTS\nVon Hand geht es mit «${app_stop_by_hand(t.app)}»."
+    s.stop_error = s.lang.say(.StopAbandonedText).replace("{a}", "${s.lang.say(.StopAbandoned)}").replace("{b}", "${s.lang.say(.StillCosts)}").replace("{c}", "${app_stop_by_hand(t.app)}")
     t.next_list_ns = now_ns
 }
 
@@ -925,7 +878,7 @@ pub fn expire_guard(mut s: Session, mut t: Track, now_ns: u64) {
     if t.guard_until_ns.is_some() && !is_guarding(t, now_ns) {
         t.guard_until_ns = .None
         if !s.stopping { t.accepted_ns = .None }
-        if s.notice == NOTICE_STOPPED_GUARDING { s.notice = NOTICE_STOPPED }
+        if s.notice == s.lang.say(.NoticeStoppedGuarding) { s.notice = s.lang.say(.NoticeStopped) }
     }
 }
 
@@ -962,7 +915,7 @@ pub fn end_stop(mut s: Session, mut t: Track, notice: str) {
     if t.guard_until_ns.is_none() { t.accepted_ns = .None }
 }
 
-pub fn on_stop(mut t: Track, id: str, r: JobResult, now_ns: u64) {
+pub fn on_stop(mut t: Track, id: str, r: JobResult, now_ns: u64, l: Language = .German) {
     t.stop_sent.retain { sent => sent != id }
     let gone = r is .Exited { stderr, .. } && stderr.contains("is already stopped")
     if gone || r is .Exited { code: 0, .. } {
@@ -973,7 +926,7 @@ pub fn on_stop(mut t: Track, id: str, r: JobResult, now_ns: u64) {
     } else {
         // It may have ended by itself. If the next list still shows it, it is tried again.
         t.stop_failed.push(id.clone())
-        t.stop_failure = failure_text(r, 3)
+        t.stop_failure = failure_text(r, 3, l)
         if t.stop_failing_ns.is_none() { t.stop_failing_ns = .Some(now_ns) }
     }
 }
@@ -1009,7 +962,7 @@ pub fn next_single_stop(mut t: Track) -> Option<str> {
 
 /// Takes in the end of a container's own stop command. Ignored if the app's Stop has taken over, or
 /// the container is gone.
-pub fn on_single_stop(mut t: Track, id: str, r: JobResult, now_ns: u64, wall_s: i64) {
+pub fn on_single_stop(mut t: Track, id: str, r: JobResult, now_ns: u64, wall_s: i64, l: Language = .German) {
     let gone = r is .Exited { stderr, .. } && stderr.contains("is already stopped")
     let accepted = gone || r is .Exited { code: 0, .. }
     for one in mut t.singles {
@@ -1021,17 +974,17 @@ pub fn on_single_stop(mut t: Track, id: str, r: JobResult, now_ns: u64, wall_s: 
             // Its end should show soon.
             t.next_list_ns = now_ns
         } else {
-            one.phase = .Failed { why: "Der Stopp-Befehl ist fehlgeschlagen: ${failure_text(r, 3)}" }
+            one.phase = .Failed { why: l.say(.StopCommandFailed).replace("{a}", "${failure_text(r, 3, l)}") }
         }
     }
 }
 
 /// An accepted command may have no effect: the user gets the button back. That the container still
 /// runs is only claimed if a later list has shown it and lists still work.
-pub fn expire_single_stops(mut t: Track, now_ns: u64) {
+pub fn expire_single_stops(mut t: Track, now_ns: u64, l: Language = .German) {
     for one in mut t.singles {
         if one.phase is .Told { at_ns } && now_ns >= after(at_ns, SINGLE_STOP_PATIENCE_S) {
-            let why = if one.still_listed && t.list_works { SINGLE_STOP_NO_EFFECT } else { SINGLE_STOP_UNKNOWN }
+            let why = if one.still_listed && t.list_works { l.say(.SingleStopNoEffect) } else { l.say(.SingleStopUnknown) }
             one.phase = .Failed { why }
         }
     }
@@ -1062,7 +1015,7 @@ pub fn note_deployed_id(mut s: Session, mut t: Track, id: str) {
 
 priv fn end_for_redeploy(mut s: Session, mut t: Track) {
     t.guard_until_ns = .None
-    end_stop(mut s, mut t, NOTICE_REDEPLOYED_ELSEWHERE)
+    end_stop(mut s, mut t, s.lang.say(.NoticeRedeployedElsewhere))
 }
 
 /// What `modal app stop` is given: the deployed app's id, its name if no list has told one.
@@ -1094,8 +1047,8 @@ pub fn on_app_stop(mut s: Session, mut t: Track, r: JobResult, now_ns: u64) {
     let gone = r is .Exited { stderr, .. } && stderr.contains("is already stopped")
     if !gone && !(r is .Exited { code: 0, .. }) {
         t.app_stop = .Due { at_ns: after(now_ns, STOP_AGAIN_S) }
-        t.app_stop_failure = failure_text(r, 3)
-        s.stop_error = "Die ganze App liess sich nicht stoppen: ${t.app_stop_failure}\n$STILL_COSTS\nVon Hand geht es mit «${app_stop_by_hand(t.app)}». Es wird weiter versucht."
+        t.app_stop_failure = failure_text(r, 3, s.lang)
+        s.stop_error = s.lang.say(.AppStopFailed).replace("{a}", "${t.app_stop_failure}").replace("{b}", "${s.lang.say(.StillCosts)}").replace("{c}", "${app_stop_by_hand(t.app)}")
         return
     }
     t.app_stop = .Done { at_ns: now_ns }
@@ -1122,14 +1075,14 @@ pub fn on_app_stop(mut s: Session, mut t: Track, r: JobResult, now_ns: u64) {
 // ---- What `modal` says ----
 
 /// Why a `modal` command failed: its last lines if it said something.
-pub fn failure_text(r: JobResult, lines: u64) -> str {
+pub fn failure_text(r: JobResult, lines: u64, l: Language = .German) -> str {
     match r {
-        .NotFound => "Das Programm modal wurde nicht gefunden."
-        .TimedOut => "modal hat nicht rechtzeitig geantwortet."
-        .Broken => "modal wurde unerwartet beendet."
+        .NotFound => l.say(.ModalNotFound)
+        .TimedOut => l.say(.ModalTimedOut)
+        .Broken => l.say(.ModalBroken)
         .Exited { code, stdout, stderr } => {
             let said = tail_text("$stdout\n$stderr", lines)
-            if said.is_empty() { "modal endete mit Code $code, ohne Meldung." } else { said }
+            if said.is_empty() { l.say(.ModalExit).replace("{a}", "${code}") } else { said }
         }
     }
 }
@@ -1213,9 +1166,9 @@ pub fn project_candidates(configured: str, home: str) -> Vec<str> {
     [std.path.join(home, "modal")]
 }
 
-pub fn no_project_text(looked_in: Vec<str>) -> str {
-    let places = if looked_in.is_empty() { "keinem Ordner (HOME ist nicht gesetzt)" } else { std.text.join(looked_in, ", ") }
-    "Die Datei serve.py, die models.json liest, wurde nicht gefunden. Gesucht in: $places. «./install.sh» im Repo richtet den Datenordner ein; ein anderer lässt sich mit der Umgebungsvariable DASHBOARD_PROJECT_DIR angeben."
+pub fn no_project_text(looked_in: Vec<str>, l: Language = .German) -> str {
+    let places = if looked_in.is_empty() { l.say(.NoFolderAtAll) } else { std.text.join(looked_in, ", ") }
+    l.say(.NoProject).replace("{a}", "${places}")
 }
 
 pub fn begin_deploy(mut s: Session, mut t: Track, now_ns: u64) {
@@ -1237,7 +1190,7 @@ pub fn on_deploy(mut s: Session, mut t: Track, r: JobResult, text: str, now_ns: 
     s.deploy_line = ""
     t.next_apps_ns = now_ns
     if r is .Exited { code: 0, .. } {
-        if !s.stopping { s.notice = if has_containers(t) { NOTICE_DEPLOYED_RUNNING } else { NOTICE_DEPLOYED } }
+        if !s.stopping { s.notice = if has_containers(t) { s.lang.say(.NoticeDeployedRunning) } else { s.lang.say(.NoticeDeployed) } }
         // The app list has the last word, but until then nobody may deploy again.
         t.deployed = .None
         t.url_read = false
@@ -1246,14 +1199,14 @@ pub fn on_deploy(mut s: Session, mut t: Track, r: JobResult, text: str, now_ns: 
         return
     }
     let said = tail_text(text, 8)
-    let why = if r is .Exited { .. } && !said.is_empty() { said } else { failure_text(r, 8) }
-    s.deploy_error = "Das Bereitstellen ist fehlgeschlagen:\n$why"
+    let why = if r is .Exited { .. } && !said.is_empty() { said } else { failure_text(r, 8, s.lang) }
+    s.deploy_error = s.lang.say(.DeployFailed).replace("{a}", "${why}")
 }
 
 pub fn cancel_deploy(mut s: Session, mut t: Track, now_ns: u64) {
     s.deploying = false
     s.deploy_line = ""
-    s.deploy_error = DEPLOY_CANCELLED
+    s.deploy_error = s.lang.say(.DeployCancelled)
     // It may have been through already.
     t.next_apps_ns = now_ns
 }
@@ -1276,7 +1229,7 @@ pub fn on_unsure(mut s: Session, mut t: Track, ids: Vec<str>, now_ns: u64) {
         if !t.doubted.contains(id) { t.doubted.push(id.clone()) }
     }
     t.list_works = false
-    s.notice = NOTICE_UNSURE
+    s.notice = s.lang.say(.NoticeUnsure)
     if !s.stopping || !is_guarding(t, now_ns) { return }
     for id in ids {
         if !t.stop_unsure.contains(id) { t.stop_unsure.push(id.clone()) }
@@ -1297,18 +1250,18 @@ pub fn on_list(mut s: Session, mut t: Track, r: JobResult, now_ns: u64, wall_s: 
         // Nothing is known about the containers now, so the status stays as it was.
         if r is .NotFound {
             if s.stopping {
-                t.stop_failure = failure_text(r, 1)
+                t.stop_failure = failure_text(r, 1, s.lang)
                 give_up_stop(mut s, mut t)
             }
-            s.notice = NOTICE_NO_MODAL
+            s.notice = s.lang.say(.NoticeNoModal)
         } else {
-            s.notice = NOTICE_LIST_FAILED
+            s.notice = s.lang.say(.NoticeListFailed)
         }
         return
     }
     t.unsure = []
-    if s.notice == NOTICE_LIST_FAILED || s.notice == NOTICE_NO_MODAL || s.notice == NOTICE_UNSURE {
-        s.notice = if s.stopping { NOTICE_STOPPING } else { "" }
+    if s.notice == s.lang.say(.NoticeListFailed) || s.notice == s.lang.say(.NoticeNoModal) || s.notice == s.lang.say(.NoticeUnsure) {
+        s.notice = if s.stopping { s.lang.say(.NoticeStopping) } else { "" }
     }
     t.listed = true
     // An error that has outlived its container, or its cause.
@@ -1331,8 +1284,8 @@ pub fn on_list(mut s: Session, mut t: Track, r: JobResult, now_ns: u64, wall_s: 
         if one.phase is .Told { at_ns } && t.list_began_ns >= at_ns { one.still_listed = true }
     }
     if !found.is_empty() && t.woken_ns is .Some(at) && t.list_began_ns >= at { t.woken_ns = .None }
-    if found.is_empty() && s.notice == NOTICE_DEPLOYED_RUNNING { s.notice = NOTICE_DEPLOYED }
-    if !found.is_empty() && s.notice == NOTICE_DEPLOYED { s.notice = NOTICE_DEPLOYED_RUNNING }
+    if found.is_empty() && s.notice == s.lang.say(.NoticeDeployedRunning) { s.notice = s.lang.say(.NoticeDeployed) }
+    if !found.is_empty() && s.notice == s.lang.say(.NoticeDeployed) { s.notice = s.lang.say(.NoticeDeployedRunning) }
     // A container that came up after the Stop, from a request sent before it.
     if !s.stopping && !found.is_empty() && is_guarding(t, now_ns) { enter_stopping(mut s, mut t, now_ns) }
     if t.served_ns is .Some(at) && t.list_began_ns >= at {
@@ -1355,7 +1308,7 @@ pub fn on_list(mut s: Session, mut t: Track, r: JobResult, now_ns: u64, wall_s: 
         let ours = false
         for c in found {
             let failed = t.stop_failed.contains(c.id)
-            if failed && t.app_stop_failure.is_empty() { s.stop_error = "Der Stopp-Befehl ist fehlgeschlagen und wird wiederholt: ${t.stop_failure}" }
+            if failed && t.app_stop_failure.is_empty() { s.stop_error = s.lang.say(.StopRepeated).replace("{a}", "${t.stop_failure}") }
             let again = told_at(t, c.id) is .Some(at) && t.list_began_ns >= at
             // The user wanted it stopped when it could not be attributed yet, however long ago.
             let wanted = guarding || t.stop_unsure.contains(c.id)
@@ -1369,17 +1322,17 @@ pub fn on_list(mut s: Session, mut t: Track, r: JobResult, now_ns: u64, wall_s: 
         // An empty list says nothing while containers may come back at any moment.
         if found.is_empty() && !is_app_stop_open(t) {
             let how = if t.app_stop is .Done { .. } {
-                if t.for_failures { NOTICE_APP_STOPPED_FAILING } else { NOTICE_APP_STOPPED }
+                if t.for_failures { s.lang.say(.NoticeAppStoppedFailing) } else { s.lang.say(.NoticeAppStopped) }
             } else if guarding {
-                NOTICE_STOPPED_GUARDING
+                s.lang.say(.NoticeStoppedGuarding)
             } else {
-                NOTICE_STOPPED
+                s.lang.say(.NoticeStopped)
             }
             end_stop(mut s, mut t, how)
         } else if !found.is_empty() && !ours && t.app_stop is .Idle | .Undone {
-            end_stop(mut s, mut t, NOTICE_WOKEN_AGAIN)
+            end_stop(mut s, mut t, s.lang.say(.NoticeWokenAgain))
         }
-    } else if !found.is_empty() && (s.notice == NOTICE_STOPPED || s.notice == NOTICE_STOPPED_GUARDING) {
+    } else if !found.is_empty() && (s.notice == s.lang.say(.NoticeStopped) || s.notice == s.lang.say(.NoticeStoppedGuarding)) {
         s.notice = ""
     }
 }
@@ -1585,8 +1538,8 @@ pub fn refresh(mut s: Session, t: Track, now_ns: u64, wall_s: i64) {
     }
     s.start_seconds = if s.starting { (now_ns - std.num.min(now_ns, t.start_began_ns)) / SECOND_NS } else { 0 }
     if s.starting && !is_app_checked(t) {
-        s.start_detail = DETAIL_CHECKING
-    } else if !s.starting || s.start_detail == DETAIL_CHECKING {
+        s.start_detail = s.lang.say(.DetailChecking)
+    } else if !s.starting || s.start_detail == s.lang.say(.DetailChecking) {
         s.start_detail = ""
     }
     s.send_seconds = if s.sending { (now_ns - std.num.min(now_ns, t.chat_first_ns)) / SECOND_NS } else { 0 }
@@ -1607,12 +1560,12 @@ pub fn refresh(mut s: Session, t: Track, now_ns: u64, wall_s: i64) {
 
 priv fn stop_detail(s: Session, t: Track) -> str {
     if !s.stopping { return "" }
-    if is_app_stop_open(t) { return if t.for_failures { DETAIL_APP_STOP_FAILING } else { DETAIL_APP_STOP } }
-    if t.app_stop is .Done { .. } { return DETAIL_APP_STOPPED }
-    if t.app_stop is .Undone { return DETAIL_APP_UNDONE }
-    if !t.unsure.is_empty() { return "$DETAIL_UNSURE «${stop_by_hand(t.unsure)}»." }
-    if !t.stop_queue.is_empty() || !t.stop_sent.is_empty() || !t.stop_failed.is_empty() { return DETAIL_SENDING }
-    if t.stop_told.is_empty() { DETAIL_LOOKING } else { DETAIL_ENDING }
+    if is_app_stop_open(t) { return if t.for_failures { s.lang.say(.DetailAppStopFailing) } else { s.lang.say(.DetailAppStop) } }
+    if t.app_stop is .Done { .. } { return s.lang.say(.DetailAppStopped) }
+    if t.app_stop is .Undone { return s.lang.say(.DetailAppUndone) }
+    if !t.unsure.is_empty() { return "${s.lang.say(.DetailUnsure)} «${stop_by_hand(t.unsure)}»." }
+    if !t.stop_queue.is_empty() || !t.stop_sent.is_empty() || !t.stop_failed.is_empty() { return s.lang.say(.DetailSending) }
+    if t.stop_told.is_empty() { s.lang.say(.DetailLooking) } else { s.lang.say(.DetailEnding) }
 }
 
 priv fn stop_by_hand(ids: Vec<str>) -> str {

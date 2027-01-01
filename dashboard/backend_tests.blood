@@ -87,13 +87,13 @@ test "without a key nothing is sent" {
         assert check_until(mut s, mut jobs, 1000) { s => s.key.work is .Idle }
         step(mut s, mut jobs, .Start)
         assert !s.starting
-        assert s.wake_error == NOTICE_NO_KEY
+        assert s.wake_error == Language.German.say(.NoticeNoKey)
         std.sys.Env.Test.set("VLLM_API_KEY", " ")
         step(mut s, mut jobs, .Send { text: "Hallo" })
         assert !s.sending
         assert s.metrics.requests == 0
         assert s.chat.len() == 2
-        assert s.chat[1].text == NOTICE_NO_KEY
+        assert s.chat[1].text == Language.German.say(.NoticeNoKey)
         shutdown(move jobs)
     }
 }
@@ -142,7 +142,7 @@ test "start gives up after 900 seconds, even with a request under way" {
         std.sys.Clock.Test.advance(std.time.seconds(1))
         step(mut s, mut jobs, .Tick)
         assert !s.starting
-        assert s.wake_error == NOTICE_START_LIMIT
+        assert s.wake_error == Language.German.say(.NoticeStartLimit)
         assert jobs.health.is_none()
         shutdown(move jobs)
     }
@@ -170,7 +170,7 @@ test "stop aborts the requests, stops each container and ends when the list is e
         let stops = std.sys.Fs.read_text(log) ?? ""
         shutdown(move jobs)
         assert stops == "container stop ta-1 --yes\n"
-        assert s.notice == NOTICE_STOPPED_GUARDING
+        assert s.notice == Language.German.say(.NoticeStoppedGuarding)
         assert s.status is .Off
     }
 }
@@ -234,7 +234,7 @@ test "a stop command that keeps failing ends with what modal said" {
         let modal = "if [ \"$$2\" = list ]; then echo '[{\"container_id\":\"ta-1\",\"app_id\":\"ap-1\",\"app_name\":\"qwen4-35b\",\"start_time\":null}]'; else echo 'Could not connect' >&2; exit 1; fi"
         let jobs = jobs_with(fakes(modal, "exit 99"))
         step(mut s, mut jobs, .Stop)
-        assert s.stopping && s.stop_detail == DETAIL_LOOKING
+        assert s.stopping && s.stop_detail == Language.German.say(.DetailLooking)
         // The container stops only fail, so the app stop is tried, which fails here too.
         assert check_until(mut s, mut jobs, 1000) { s => s.stop_error.contains("liess sich nicht stoppen") }
         assert s.stopping && s.stop_error.contains("Could not connect")
@@ -281,13 +281,13 @@ test "missing programs become notices" {
         let none = "/nonexistent/programm"
         let jobs = jobs_with(Programs { modal: [none.clone()], modal_in_home: "", curl: [none.clone()], browser: [none.clone()], secret_tool: [none], base_url: "http://127.0.0.1:9" })
         step(mut s, mut jobs, .Tick)
-        assert s.notice == NOTICE_NO_MODAL
-        assert s.billing.error == BILLING_NO_MODAL
+        assert s.notice == Language.German.say(.NoticeNoModal)
+        assert s.billing.error == Language.German.say(.ModalNotFound)
         step(mut s, mut jobs, .Send { text: "Hallo" })
         assert !s.sending
-        assert s.chat[1].text == NOTICE_NO_CURL
+        assert s.chat[1].text == Language.German.say(.NoticeNoCurl)
         step(mut s, mut jobs, .OpenUsage)
-        assert s.notice == NOTICE_NO_BROWSER
+        assert s.notice == Language.German.say(.NoticeNoBrowser)
         shutdown(move jobs)
     }
 }
@@ -332,7 +332,7 @@ test "an app that is not deployed gets no request, not even right after the app 
         step(mut s, mut jobs, .Start)
         step(mut s, mut jobs, .Send { text: "Hallo" })
         assert s.starting && s.sending
-        assert s.start_detail == DETAIL_CHECKING
+        assert s.start_detail == Language.German.say(.DetailChecking)
         assert check_until(mut s, mut jobs, 1000) { s => s.status is .NotDeployed }
         assert !s.starting && !s.sending
         assert s.returned_draft == "Hallo"
@@ -402,7 +402,7 @@ test "a stop command that Modal accepts without effect is sent again" {
         let stops = std.sys.Fs.read_text(log) ?? ""
         shutdown(move jobs)
         assert stops.lines().len() == 2
-        assert s.notice == NOTICE_STOPPED_GUARDING
+        assert s.notice == Language.German.say(.NoticeStoppedGuarding)
         assert s.status is .Off
     }
 }
@@ -451,7 +451,7 @@ test "deploy runs once in the project folder, without the key, and shows its las
         let _ = try std.sys.write_text(std.path.join(dir.path(), "go"), "x")
         assert check_until(mut s, mut jobs, 1000) { s => !s.deploying }
         assert s.deploy_error == ""
-        assert s.notice == NOTICE_DEPLOYED
+        assert s.notice == Language.German.say(.NoticeDeployed)
         assert check_until(mut s, mut jobs, 1000) { s => s.status is .Off }
         shutdown(move jobs)
         assert (std.sys.Fs.read_text(std.path.join(dir.path(), "calls")) ?? "") == "deploy serve.py\n"
@@ -490,7 +490,7 @@ test "a deploy is cancelled by its button and by closing the window" {
             if by_stop {
                 step(mut s, mut jobs, .CancelDeploy)
                 assert !s.deploying && !s.stopping
-                assert s.deploy_error == DEPLOY_CANCELLED
+                assert s.deploy_error == Language.German.say(.DeployCancelled)
             }
             shutdown(move jobs)
             for _ in 0..80 { wait_really() }
@@ -546,7 +546,7 @@ test "cancelling a deploy leaves a running server alone, and Stop cancels the de
         assert s.deploying
         step(mut s, mut jobs, .Stop)
         assert s.stopping && !s.deploying && jobs.deploy.is_none()
-        assert s.deploy_error == DEPLOY_CANCELLED_BY_STOP
+        assert s.deploy_error == Language.German.say(.DeployCancelledByStop)
         let stopped = false
         for _ in 0..400 {
             step(mut s, mut jobs, .Tick)
@@ -580,12 +580,12 @@ test "a stop whose end never shows can be given up, and the server started again
             assert s.stopping
             step(mut s, mut jobs, .StopWaiting)
             assert !s.stopping
-            assert s.stop_error.contains(STILL_COSTS)
+            assert s.stop_error.contains(Language.German.say(.StillCosts))
             for _ in 0..40 {
                 step(mut s, mut jobs, .Tick)
                 wait_really()
             }
-            assert !s.stopping && s.stop_error.contains(STILL_COSTS)
+            assert !s.stopping && s.stop_error.contains(Language.German.say(.StillCosts))
             assert s.status is .Unknown == list_fails
             step(mut s, mut jobs, .Start)
             assert s.starting
@@ -605,7 +605,7 @@ test "an unusable context size is not deployed" {
         assert check_until(mut s, mut jobs, 1000) { s => s.status is .NotDeployed }
         step(mut s, mut jobs, .Deploy)
         shutdown(move jobs)
-        assert !s.deploying && s.deploy_error == CONTEXT_REFUSED
+        assert !s.deploying && s.deploy_error == Language.German.say(.ContextRefused)
     }
     for bad in ["-1", "64k", "1.5", "99999999999"] { assert configured_context(bad, 1).is_none() }
 }
@@ -640,7 +640,7 @@ test "containers that keep coming back end with one app stop" {
                 assert check_until(mut s, mut jobs, 1000) { s => s.metrics.containers == 1 }
                 step(mut s, mut jobs, .Stop)
             }
-            assert check_until(mut s, mut jobs, 1000) { s => s.stop_detail == DETAIL_APP_STOP || s.stop_detail == DETAIL_APP_STOPPED }
+            assert check_until(mut s, mut jobs, 1000) { s => s.stop_detail == Language.German.say(.DetailAppStop) || s.stop_detail == Language.German.say(.DetailAppStopped) }
             assert check_until(mut s, mut jobs, 1000) { s => !s.stopping }
             for _ in 0..40 {
                 step(mut s, mut jobs, .Tick)
@@ -651,7 +651,7 @@ test "containers that keep coming back end with one app stop" {
             for _ in 0..40 { wait_really() }
             assert (std.sys.Fs.read_text(std.path.join(d, "app-stops")) ?? "") == "app stop ap-1 --yes\n"
             assert s.status is .NotDeployed && !s.stopping && !s.starting
-            assert s.notice == NOTICE_APP_STOPPED && s.stop_error == ""
+            assert s.notice == Language.German.say(.NoticeAppStopped) && s.stop_error == ""
             assert dashboard.actions(s).contains(.Deploy) && !dashboard.actions(s).contains(.Start)
         }
     }
@@ -668,7 +668,7 @@ test "a window that closes before the app stop is through leaves it to a command
         assert check_until(mut s, mut jobs, 1000) { s => s.metrics.containers == 1 }
         step(mut s, mut jobs, .Stop)
         assert check_until(mut s, mut jobs, 1000) { s => s.stop_error.contains("modal app stop qwen4-35b --yes") }
-        assert s.stopping && s.stop_error.contains(STILL_COSTS)
+        assert s.stopping && s.stop_error.contains(Language.German.say(.StillCosts))
         let log = std.path.join(d, "app-stops")
         let before = (std.sys.Fs.read_text(log) ?? "").lines().len()
         shutdown(move jobs)
@@ -700,7 +700,7 @@ test "a container stop that works does not stop the app" {
         }
         shutdown(move jobs)
         assert (std.sys.Fs.read_text(std.path.join(d, "calls")) ?? "") == "container stop ta-1 --yes\n"
-        assert s.notice == NOTICE_STOPPED_GUARDING && s.status is .Off
+        assert s.notice == Language.German.say(.NoticeStoppedGuarding) && s.status is .Off
     }
 }
 
@@ -726,7 +726,7 @@ test "an app list under way when the app stop went through is not waited for" {
         let asked = (std.sys.Fs.read_text(std.path.join(d, "asked")) ?? "").lines().len()
         assert jobs.apps.is_some()
         let _ = try std.sys.Fs.remove(std.path.join(d, "broken"))
-        assert check_until(mut s, mut jobs, 1000) { s => s.notice == NOTICE_APP_STOPPED }
+        assert check_until(mut s, mut jobs, 1000) { s => s.notice == Language.German.say(.NoticeAppStopped) }
         for _ in 0..40 {
             step(mut s, mut jobs, .Tick)
             wait_really()
@@ -758,7 +758,7 @@ test "chat: the reply grows as it arrives, and cancel keeps it and ends curl" {
         assert check_until(mut s, mut jobs, 1000) { s => s.chat[1].text == "Grüezi" }
         step(mut s, mut jobs, .CancelChat)
         assert !s.sending && jobs.chat.is_none()
-        assert s.chat.len() == 3 && s.chat[1].text == "Grüezi" && s.chat[2].text == CHAT_CANCELLED
+        assert s.chat.len() == 3 && s.chat[1].text == "Grüezi" && s.chat[2].text == Language.German.say(.ChatCancelled)
         for _ in 0..100 { wait_really() }
         shutdown(move jobs)
         assert !(std.sys.Fs.exists(std.path.join(d, "ended")) ?? true)
@@ -811,9 +811,9 @@ test "chat: a failure in the middle of a stream keeps what arrived" {
         std.sys.Env.Test.set("VLLM_API_KEY", KEY)
         let half = event("content", "halb")
         let cases: Vec<(str, str)> = [
-            ("printf '${half}data: {\"error\":{\"message\":\"innen\"}}\\n\\n\\n200'", CHAT_FAILED_IN_STREAM),
-            ("printf '$half\\n200'", CHAT_INCOMPLETE),
-            ("printf '$half\\n200'; exit 28", CHAT_CUT_OFF),
+            ("printf '${half}data: {\"error\":{\"message\":\"innen\"}}\\n\\n\\n200'", Language.German.say(.ChatFailedInStream)),
+            ("printf '$half\\n200'", Language.German.say(.ChatIncomplete)),
+            ("printf '$half\\n200'; exit 28", Language.German.say(.ChatCutOff)),
             ("printf '$half\\n200'; exit 18", "unterbrochen"),
         ]
         for c in cases {

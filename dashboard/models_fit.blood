@@ -42,22 +42,22 @@ priv fn model_need_bytes(file_bytes: u64, context: u64, gpus: u64, kv: u64) -> u
     weights + tokens * kv + MODEL_FIXED_BYTES + (std.num.max(gpus, 1) - 1) * MODEL_PER_GPU_BYTES
 }
 
-pub fn model_fit(file_bytes: u64, context: u64, gpu: str) -> ModelFit {
+pub fn model_fit(file_bytes: u64, context: u64, gpu: str, l: Language = .German) -> ModelFit {
     let found = model_gpu_of(gpu)
     let count = if found is .Some(g) { g.count } else { 1 }
     let least = model_need_bytes(file_bytes, context, count, MODEL_KV_LOW)
     let high_kv = MODEL_KV_BASE + std.num.min(file_bytes, 10_000_000_000_000) / MODEL_KV_DIVISOR
     let most = model_need_bytes(file_bytes, context, count, high_kv)
     let .Some(g) = found else {
-        return ModelFit { verdict: .UnknownGpu, least_bytes: least, most_bytes: most, have_bytes: 0, text: "Unbekannte GPU «$gpu»: keine Schätzung möglich." }
+        return ModelFit { verdict: .UnknownGpu, least_bytes: least, most_bytes: most, have_bytes: 0, text: l.say(.FitUnknownGpu).replace("{a}", "${gpu}") }
     }
     let have = g.gb * g.count * 1_000_000_000
-    let figures = "${model_gb(least)} bis ${model_gb(most)} GB von ${g.gb * g.count} GB ($gpu), je nach Architektur"
+    let figures = l.say(.FitFigures).replace("{a}", "${model_gb(least)}").replace("{b}", "${model_gb(most)}").replace("{c}", "${g.gb * g.count}").replace("{d}", "${gpu}")
     let verdict: ModelVerdict = if least > have { .TooBig } else if most > have / 100 * MODEL_TIGHT_PERCENT { .Tight } else { .Fits }
     let text = match verdict {
-        .TooBig => "Schätzung: zu gross, $figures. Grössere GPU, kleinere Datei oder weniger Kontext wählen."
-        .Tight => "Schätzung: knapp, $figures. Es kann reichen, sonst weniger Kontext wählen."
-        _ => "Schätzung: passt, $figures."
+        .TooBig => l.say(.FitTooBig).replace("{a}", "${figures}")
+        .Tight => l.say(.FitTight).replace("{a}", "${figures}")
+        _ => l.say(.FitOk).replace("{a}", "${figures}")
     }
     ModelFit { verdict, least_bytes: least, most_bytes: most, have_bytes: have, text }
 }
@@ -96,10 +96,10 @@ priv fn model_cheapest(gpus: [str], rates: GpuRates) -> Option<str> {
     .Some(if priced { best } else { gpus[0].clone() })
 }
 
-priv fn model_those(gpus: [str], file_bytes: u64, context: u64, safely: bool) -> Vec<str> {
+priv fn model_those(gpus: [str], file_bytes: u64, context: u64, safely: bool, l: Language = .German) -> Vec<str> {
     let out: Vec<str> = []
     for gpu in gpus {
-        let fit = model_fit(file_bytes, context, gpu)
+        let fit = model_fit(file_bytes, context, gpu, l)
         if safely && fit.verdict is .Fits || !safely && model_plausible(fit) { out.push(gpu.clone()) }
     }
     out
@@ -109,26 +109,26 @@ priv fn model_those(gpus: [str], file_bytes: u64, context: u64, safely: bool) ->
 /// costs little more. `.None` if there is none. Left out are A10, A100 (40 GB) and H100: L4, L40S and
 /// A100-80GB have at least as much memory for less. Several GPUs only come into question when the
 /// largest single one is too small.
-pub fn model_pick(file_bytes: u64, context: u64, rates: GpuRates) -> Option<GpuChoice> {
+pub fn model_pick(file_bytes: u64, context: u64, rates: GpuRates, l: Language = .German) -> Option<GpuChoice> {
     let singles: Vec<str> = ["T4", "L4", "L40S", "A100-80GB", "RTX-PRO-6000", "H200", "B200", "B300"]
     let several: Vec<str> = ["B300:2", "B300:4", "B300:8"]
-    let pool = model_those(singles, file_bytes, context, false)
-    let safe_ones = model_those(singles, file_bytes, context, true)
-    if pool.is_empty() { pool = model_those(several, file_bytes, context, false) }
-    if safe_ones.is_empty() { safe_ones = model_those(several, file_bytes, context, true) }
+    let pool = model_those(singles, file_bytes, context, false, l)
+    let safe_ones = model_those(singles, file_bytes, context, true, l)
+    if pool.is_empty() { pool = model_those(several, file_bytes, context, false, l) }
+    if safe_ones.is_empty() { safe_ones = model_those(several, file_bytes, context, true, l) }
     let .Some(low) = model_cheapest(pool, rates) else { return .None }
     let gpu = low.clone()
     let safe = model_cheapest(safe_ones, rates) ?? ""
     if pool.contains(safe) && gpu_usd_per_hour(rates, safe) is .Some(more) && gpu_usd_per_hour(rates, low) is .Some(less) {
         if more * 100.0 <= less * MODEL_SAFE_PRICE_PERCENT { gpu = safe.clone() }
     }
-    let tight = !(model_fit(file_bytes, context, gpu).verdict is .Fits)
+    let tight = !(model_fit(file_bytes, context, gpu, l).verdict is .Fits)
     if !tight { safe = "" }
     .Some(GpuChoice { gpu, tight, safe })
 }
 
-pub fn model_pick_gpu(file_bytes: u64, context: u64, rates: GpuRates) -> Option<str> {
-    let .Some(choice) = model_pick(file_bytes, context, rates) else { return .None }
+pub fn model_pick_gpu(file_bytes: u64, context: u64, rates: GpuRates, l: Language = .German) -> Option<str> {
+    let .Some(choice) = model_pick(file_bytes, context, rates, l) else { return .None }
     .Some(choice.gpu.clone())
 }
 

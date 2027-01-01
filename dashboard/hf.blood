@@ -45,42 +45,42 @@ pub fn hf_set_token(mut c: HfClient, token: str) { c.token = token.trim() }
 pub fn hf_is_busy(c: HfClient) -> bool { !(c.ask is .Nothing) }
 
 /// Searches for GGUF models. Use `hf_parse_ref` first: an address is opened, not searched.
-pub fn hf_start_search(mut c: HfClient, query: str) needs { std.sys.Process, std.sys.Env } {
+pub fn hf_start_search(mut c: HfClient, query: str, l: Language = .German) needs { std.sys.Process, std.sys.Env } {
     hf_abort(mut c)
     c.ask = .Search
     if query.trim().is_empty() || query.len() > 200 {
-        c.refused = "Bitte einen Suchbegriff mit höchstens 200 Zeichen eingeben."
+        c.refused = l.say(.SearchTooLong)
         return
     }
-    hf_launch(mut c, hf_search_url(query))
+    hf_launch(mut c, hf_search_url(query), l)
 }
 
 /// Lists the model files of a repo at `r.revision` (the default branch when empty).
-pub fn hf_start_repo(mut c: HfClient, r: HfRef) needs { std.sys.Process, std.sys.Env } {
+pub fn hf_start_repo(mut c: HfClient, r: HfRef, l: Language = .German) needs { std.sys.Process, std.sys.Env } {
     hf_abort(mut c)
     c.ask = .Repo { repo: r.repo.clone() }
     if !model_is_safe_repo(r.repo) {
-        c.refused = "Das Repository muss die Form «besitzer/name» haben."
+        c.refused = l.say(.RepoForm)
         return
     }
-    hf_launch(mut c, hf_repo_url(r.repo, r.revision))
+    hf_launch(mut c, hf_repo_url(r.repo, r.revision), l)
 }
 
 /// `.None` while nothing is finished; never waits.
-pub fn hf_poll(mut c: HfClient) -> Option<HfEvent> needs { std.sys.Process, std.sys.Env } {
+pub fn hf_poll(mut c: HfClient, l: Language = .German) -> Option<HfEvent> needs { std.sys.Process, std.sys.Env } {
     if c.ask is .Nothing { return .None }
     if !c.refused.is_empty() { return .Some(hf_finish(mut c, .Failed { text: c.refused.clone() })) }
     let .Some(result) = hf_collect(mut c.child, mut c.out) else { return .None }
-    match hf_reply(result, !hf_token(c).is_empty()) {
+    match hf_reply(result, !hf_token(c).is_empty(), l) {
         .Failed { text } => .Some(hf_finish(mut c, .Failed { text: text.clone() }))
         .Redirect { url } => {
             c.redirects += 1
-            if c.redirects > HF_REDIRECTS { return .Some(hf_finish(mut c, .Failed { text: "Hugging Face leitet zu oft weiter." })) }
-            hf_launch(mut c, url)
+            if c.redirects > HF_REDIRECTS { return .Some(hf_finish(mut c, .Failed { text: l.say(.HfRedirects) })) }
+            hf_launch(mut c, url, l)
             .None
         }
         .Body { text } => {
-            let event = hf_event(c, text)
+            let event = hf_event(c, text, l)
             .Some(hf_finish(mut c, move event))
         }
     }
@@ -106,11 +106,11 @@ priv fn hf_finish(mut c: HfClient, move event: HfEvent) -> HfEvent needs { std.s
     event
 }
 
-priv fn hf_event(c: HfClient, body: str) -> HfEvent {
+priv fn hf_event(c: HfClient, body: str, l: Language = .German) -> HfEvent {
     try {
         match c.ask {
-            .Repo { repo } => HfEvent.Repo { found: hf_parse_repo(body, repo)? }
-            _ => HfEvent.Hits { hits: hf_parse_search(body)? }
+            .Repo { repo } => HfEvent.Repo { found: hf_parse_repo(body, repo, l)? }
+            _ => HfEvent.Hits { hits: hf_parse_search(body, l)? }
         }
     } catch { HfError { text } => HfEvent.Failed { text: text.clone() } }
 }
@@ -123,10 +123,10 @@ pub fn hf_token(c: HfClient) -> str needs { std.sys.Env } {
     (std.sys.Env.var("HF_TOKEN") ?? "").trim()
 }
 
-priv fn hf_launch(mut c: HfClient, url: str) needs { std.sys.Process, std.sys.Env } {
+priv fn hf_launch(mut c: HfClient, url: str, l: Language = .German) needs { std.sys.Process, std.sys.Env } {
     let token = hf_token(c)
     if !hf_is_token(token) {
-        c.refused = "Das Token für Hugging Face enthält unerlaubte Zeichen."
+        c.refused = l.say(.HfTokenInvalid)
         return
     }
     c.out = std.bytes.Bytes.new()
@@ -143,14 +143,14 @@ priv fn hf_launch(mut c: HfClient, url: str) needs { std.sys.Process, std.sys.En
         } catch {
             std.sys.IoError { .. } => {
                 child.abort()
-                c.refused = "Die Anfrage an Hugging Face konnte nicht gestartet werden."
+                c.refused = l.say(.HfNotStarted)
                 return
             }
         }
         child.close_stdin()
         if move std.mem.replace(mut c.child, .Some(move child)) is .Some(old) { old.abort() }
     } catch {
-        std.sys.IoError { kind, .. } => c.refused = if kind is .NotFound { NOTICE_NO_CURL } else { "Die Anfrage an Hugging Face konnte nicht gestartet werden." }
+        std.sys.IoError { kind, .. } => c.refused = if kind is .NotFound { l.say(.NoticeNoCurl) } else { l.say(.HfNotStarted) }
     }
 }
 

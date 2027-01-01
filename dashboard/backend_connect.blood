@@ -30,7 +30,6 @@ const TEST_MAX_S: u64 = 600
 /// How long a start that was asked for may take to show.
 const START_SHOWS_S: u64 = 10
 const CONFIG_MAX: u64 = 4_000_000
-const DESKTOP_RESTART: str = "OpenCode Desktop danach vollständig beenden und neu starten."
 /// How much output of a test is kept, and how much is read per tick.
 const TEST_KEEP: u64 = 16_384
 const TEST_READ: u64 = 4_000_000
@@ -165,6 +164,7 @@ pub struct ConnectFacts {
     pub key: KeySource = .Loading
     /// The key in use, only to keep it out of `ConnectTest.text`. It is not stored.
     pub secret: str = ""
+    pub lang: Language = .German
 }
 
 pub fn connect_facts(s: Session, secret: str) -> ConnectFacts {
@@ -177,6 +177,7 @@ pub fn connect_facts(s: Session, secret: str) -> ConnectFacts {
         wake_error: s.wake_error.clone(),
         key: s.key.source,
         secret: secret.clone(),
+        lang: s.lang,
     }
 }
 
@@ -249,7 +250,7 @@ pub fn connect_step(mut c: Connect, mut jobs: ConnectJobs, facts: ConnectFacts, 
             start = begin_test(mut c, mut jobs, facts, tool, now_ns)
         }
         .CancelTest => {
-            if is_testing(c) { finish(mut c, mut jobs, .Cancelled, "Der Test wurde abgebrochen.") }
+            if is_testing(c) { finish(mut c, mut jobs, .Cancelled, facts.lang.say(.TestCancelled)) }
         }
     }
     start
@@ -297,8 +298,6 @@ priv fn places() -> Option<Places> needs { std.sys.Fs, std.sys.Env } {
     .Some(Places { home, bin: "$home/.local/bin", config: "$config/opencode", key_file, apps: "$data/applications" })
 }
 
-const NO_HOME: str = "Der persönliche Ordner ist nicht bekannt (HOME ist nicht gesetzt)."
-
 priv fn path_folders() -> Vec<str> needs { std.sys.Env } {
     let dirs: Vec<str> = []
     for dir in (std.sys.Env.var("PATH") ?? "").split(":") {
@@ -341,11 +340,11 @@ priv struct FileSeen {
     pub problem: str = ""
 }
 
-priv fn see(path: str) -> FileSeen needs { std.sys.Fs } {
+priv fn see(path: str, l: Language = .German) -> FileSeen needs { std.sys.Fs } {
     let seen = FileSeen { path: path.clone(), target: path.clone() }
     let st = std.sys.Fs.lstat(path) catch {
         std.sys.IoError { kind, .. } => {
-            if !(kind is .NotFound) { seen.problem = "Die Datei lässt sich nicht lesen." }
+            if !(kind is .NotFound) { seen.problem = l.say(.FileUnreadable) }
             return seen
         }
     }
@@ -357,34 +356,34 @@ priv fn see(path: str) -> FileSeen needs { std.sys.Fs } {
             st = std.sys.Fs.lstat(seen.target)?
         }
         if !(st.kind is .File) {
-            seen.problem = "Das ist keine gewöhnliche Datei."
+            seen.problem = l.say(.FileNotRegular)
             return seen
         }
         seen.mode = (st.mode & 0o7777).to_u32()
         let bytes = std.sys.Fs.read_regular_bounded(seen.target, CONFIG_MAX)?
         seen.text = bytes.to_str()?
-        if st.mode & 0o200 == 0 { seen.problem = "Die Datei ist schreibgeschützt." }
+        if st.mode & 0o200 == 0 { seen.problem = l.say(.FileReadOnly) }
     } catch {
-        std.sys.IoError { kind, .. } => seen.problem = if seen.linked && kind is .NotFound { "Die Verknüpfung zeigt auf eine Datei, die es nicht gibt." } else { "Die Datei lässt sich nicht lesen oder ist zu gross." }
-        std.Malformed { .. } => seen.problem = "Die Datei ist kein gültiger Text (UTF-8)."
+        std.sys.IoError { kind, .. } => seen.problem = if seen.linked && kind is .NotFound { l.say(.LinkBroken) } else { l.say(.FileUnreadableOrLarge) }
+        std.Malformed { .. } => seen.problem = l.say(.FileNotUtf8)
     }
     seen
 }
 
-priv fn see_script(t: ConnectTool, p: Places) -> FileSeen needs { std.sys.Fs } { see("${p.bin}/${script_name(t)}") }
+priv fn see_script(t: ConnectTool, p: Places, l: Language = .German) -> FileSeen needs { std.sys.Fs } { see("${p.bin}/${script_name(t)}", l) }
 
 priv fn is_own_script(s: FileSeen) -> bool { s.there && !s.linked && s.problem.is_empty() && is_our_script(s.text) }
 
 /// The configurations OpenCode may have; the first one is the one to use.
-priv fn see_configs(p: Places) -> Vec<FileSeen> needs { std.sys.Fs } {
-    let with_comments = see("${p.config}/opencode.jsonc")
-    let plain = see("${p.config}/opencode.json")
+priv fn see_configs(p: Places, l: Language = .German) -> Vec<FileSeen> needs { std.sys.Fs } {
+    let with_comments = see("${p.config}/opencode.jsonc", l)
+    let plain = see("${p.config}/opencode.json", l)
     if with_comments.there || !with_comments.problem.is_empty() { [with_comments, plain] } else { [plain] }
 }
 
-priv fn look_at(s: FileSeen) -> ConfigLook {
+priv fn look_at(s: FileSeen, l: Language = .German) -> ConfigLook {
     if !s.there { return ConfigLook { problem: s.problem.clone() } }
-    let found = config_look(s.text)
+    let found = config_look(s.text, l)
     if !s.problem.is_empty() { found.problem = s.problem.clone() }
     found
 }
@@ -394,71 +393,71 @@ priv fn look_at(s: FileSeen) -> ConfigLook {
 priv fn wrapper_path(p: Places) -> str { "${p.bin}/$DESKTOP_WRAPPER" }
 
 /// The menu entries of OpenCode Desktop in `folder`, also those that cannot be read.
-priv fn see_desktop(folder: str) -> Vec<FileSeen> needs { std.sys.Fs } {
+priv fn see_desktop(folder: str, l: Language = .German) -> Vec<FileSeen> needs { std.sys.Fs } {
     let found: Vec<FileSeen> = []
     for name in ["opencode-desktop.desktop", "ai.opencode.desktop.desktop"] {
-        let seen = see("$folder/$name")
+        let seen = see("$folder/$name", l)
         if seen.there || !seen.problem.is_empty() { found.push(seen) }
     }
     found
 }
 
 /// Where «Trennen» looks: XDG_DATA_HOME may have been another one at «Verbinden».
-priv fn see_desktop_anywhere(p: Places) -> Vec<FileSeen> needs { std.sys.Fs } {
-    let found = see_desktop(p.apps)
+priv fn see_desktop_anywhere(p: Places, l: Language = .German) -> Vec<FileSeen> needs { std.sys.Fs } {
+    let found = see_desktop(p.apps, l)
     let usual = "${p.home}/.local/share/applications"
     if usual != p.apps {
-        for s in see_desktop(usual) { found.push(s.clone()) }
+        for s in see_desktop(usual, l) { found.push(s.clone()) }
     }
     found
 }
 
 /// Why this entry is not written, or "".
-priv fn entry_problem(s: FileSeen) -> str {
-    if s.linked { return "Die Datei ist eine Verknüpfung." }
+priv fn entry_problem(s: FileSeen, l: Language = .German) -> str {
+    if s.linked { return l.say(.FileIsLink) }
     s.problem.clone()
 }
 
-priv fn no_entry(p: Places) -> str { "OpenCode Desktop: Kein Menüeintrag in ${p.apps} gefunden, dieser Schritt wird ausgelassen." }
+priv fn no_entry(p: Places, l: Language = .German) -> str { l.say(.DesktopNoEntry).replace("{a}", "${p.apps}") }
 
 /// Fills in `desktop_note`, and returns whether «Trennen» has something to undo there.
-priv fn set_desktop(mut card: ConnectCard, p: Places, key: KeySource) -> bool needs { std.sys.Fs } {
-    let wrapper = see(wrapper_path(p))
+priv fn set_desktop(mut card: ConnectCard, p: Places, key: KeySource, l: Language = .German) -> bool needs { std.sys.Fs } {
+    let wrapper = see(wrapper_path(p), l)
     let own = is_own_script(wrapper)
-    let entries = see_desktop(p.apps)
+    let entries = see_desktop(p.apps, l)
     let removable = own
     let pending = !own || wrapper.text != desktop_wrapper_text(p.key_file) || wrapper.mode & 0o100 == 0
     let problem = ""
     let word = exec_word(wrapper_path(p))
-    for s in see_desktop_anywhere(p) {
+    for s in see_desktop_anywhere(p, l) {
         if is_desktop_touched(s.text) { removable = true }
     }
     for s in entries {
-        let why = entry_problem(s)
+        let why = entry_problem(s, l)
         if why.is_empty() && word is .Some(w) {
             try {
-                if desktop_with(s.text, w)?.text != s.text { pending = true }
+                if desktop_with(s.text, w, l)?.text != s.text { pending = true }
             } catch { ConnectRefused { text } => why = text.clone() }
         }
         if !why.is_empty() { problem = "${s.path}: $why" }
     }
-    if word.is_none() { problem = "${wrapper_path(p)}: Dieser Pfad lässt sich nicht in einen Menüeintrag schreiben." }
-    if wrapper.there && !own { problem = "${wrapper.path} stammt nicht von diesem Dashboard und wird nicht angerührt." }
+    if word.is_none() { problem = l.say(.DesktopBadPath).replace("{a}", "${wrapper_path(p)}") }
+    if wrapper.there && !own { problem = l.say(.DesktopForeignWrapper).replace("{a}", "${wrapper.path}") }
     // A start from the menu finds only what is saved, not a variable of a shell.
     let stored = key is .Keyring || key is .File
-    let unsaved = if stored || key is .Loading { "" } else { "Ein Start aus dem Anwendungsmenü braucht einen gespeicherten Schlüssel (Schlüsselbund oder Schlüsseldatei): unter «Einstellungen» speichern." }
+    let unsaved = if stored || key is .Loading { "" } else { l.say(.DesktopNeedsStoredKey) }
     card.desktop_note = if entries.is_empty() {
-        no_entry(p)
+        no_entry(p, l)
     } else if !problem.is_empty() {
-        "OpenCode Desktop: $problem"
+        l.say(.DesktopProblem).replace("{a}", "${problem}")
     } else if !pending && !stored {
-        "OpenCode Desktop ist eingerichtet. $unsaved Nach «Verbinden» und «Trennen» OpenCode Desktop vollständig beenden und neu starten.".replace(". .", ".")
+        l.say(.DesktopReady).replace("{a}", "${unsaved}").replace(". .", ".")
     } else if pending && !unsaved.is_empty() {
-        "OpenCode Desktop ist noch nicht eingerichtet, das macht «Verbinden». $unsaved $DESKTOP_RESTART"
+        l.say(.DesktopNotYet).replace("{a}", "${unsaved}").replace("{b}", "${l.say(.DesktopRestart)}")
     } else if pending {
-        "OpenCode Desktop bekommt den Schlüssel noch nicht. «Verbinden» richtet das ein. $DESKTOP_RESTART"
+        l.say(.DesktopNoKeyYet).replace("{a}", "${l.say(.DesktopRestart)}")
     } else {
-        "OpenCode Desktop bekommt den Schlüssel beim Start aus dem Anwendungsmenü. Nach «Verbinden» und «Trennen» OpenCode Desktop vollständig beenden und neu starten."
+        l.say(.DesktopGetsKey)
     }
     removable
 }
@@ -469,29 +468,29 @@ priv fn desktop_warning(mut plan: ConnectPlan, text: str) {
 }
 
 /// The wrapper and the menu entries, the wrapper first: no entry may point at nothing.
-priv fn plan_desktop(mut plan: ConnectPlan, p: Places) needs { std.sys.Fs, std.sys.Clock } {
-    let entries = see_desktop(p.apps)
+priv fn plan_desktop(mut plan: ConnectPlan, p: Places, l: Language = .German) needs { std.sys.Fs, std.sys.Clock } {
+    let entries = see_desktop(p.apps, l)
     if entries.is_empty() {
-        desktop_warning(mut plan, no_entry(p))
+        desktop_warning(mut plan, no_entry(p, l))
         return
     }
-    let skipped = "OpenCode Desktop bekommt den Schlüssel so nicht."
-    let wrapper = see(wrapper_path(p))
+    let skipped = l.say(.DesktopSkipped)
+    let wrapper = see(wrapper_path(p), l)
     let .Some(word) = exec_word(wrapper.path) else {
-        desktop_warning(mut plan, "${wrapper.path}: Dieser Pfad lässt sich nicht in einen Menüeintrag schreiben. $skipped")
+        desktop_warning(mut plan, l.say(.DesktopBadPathSkipped).replace("{a}", "${wrapper.path}").replace("{b}", "${skipped}"))
         return
     }
     if (wrapper.there || !wrapper.problem.is_empty()) && !is_own_script(wrapper) {
-        desktop_warning(mut plan, "${wrapper.path}: Die Datei stammt nicht von diesem Dashboard und wird nicht überschrieben. $skipped")
+        desktop_warning(mut plan, l.say(.DesktopForeignSkipped).replace("{a}", "${wrapper.path}").replace("{b}", "${skipped}"))
         return
     }
     let changes: Vec<ConnectChange> = []
     let usable = false
     for s in entries {
-        let why = entry_problem(s)
+        let why = entry_problem(s, l)
         if why.is_empty() {
             try {
-                let edit = desktop_with(s.text, word)?
+                let edit = desktop_with(s.text, word, l)?
                 usable = true
                 if edit.text != s.text {
                     let change = change_of(s, .Change)
@@ -513,28 +512,28 @@ priv fn plan_desktop(mut plan: ConnectPlan, p: Places) needs { std.sys.Fs, std.s
         change.after = text
         change.mode = 0o755
         change.backup = ""
-        warn_changed_wrapper(mut change, p)
+        warn_changed_wrapper(mut change, p, l)
         plan.changes.push(change)
     }
     for change in changes { plan.changes.push(change.clone()) }
-    if !plan.changes.is_empty() { desktop_warning(mut plan, DESKTOP_RESTART) }
+    if !plan.changes.is_empty() { desktop_warning(mut plan, l.say(.DesktopRestart)) }
 }
 
 /// Puts the menu entries back and then removes the wrapper, but only if one was put back and none may
 /// still need it. Returns whether an entry is put back.
-priv fn plan_desktop_removal(mut plan: ConnectPlan, p: Places) -> bool needs { std.sys.Fs, std.sys.Clock } {
-    let wrapper = see(wrapper_path(p))
+priv fn plan_desktop_removal(mut plan: ConnectPlan, p: Places, l: Language = .German) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let wrapper = see(wrapper_path(p), l)
     let word = exec_word(wrapper.path) ?? ""
     let keep = false
     let touched = false
-    for s in see_desktop_anywhere(p) {
-        let why = entry_problem(s)
+    for s in see_desktop_anywhere(p, l) {
+        let why = entry_problem(s, l)
         if !why.is_empty() {
             // What cannot be read may well start the wrapper.
             if s.problem.is_empty() && !is_desktop_touched(s.text) { continue }
         } else {
             try {
-                let edit = desktop_without(s.text, word)?
+                let edit = desktop_without(s.text, word, l)?
                 if edit.text != s.text {
                     let change = change_of(s, .Change)
                     change.removed = edit.removed.clone()
@@ -547,31 +546,31 @@ priv fn plan_desktop_removal(mut plan: ConnectPlan, p: Places) -> bool needs { s
         }
         if !why.is_empty() {
             keep = true
-            desktop_warning(mut plan, "${s.path}: $why Sie bleibt unverändert.")
+            desktop_warning(mut plan, l.say(.DesktopStaysAsIs).replace("{a}", "${s.path}").replace("{b}", "${why}"))
         }
     }
     if is_own_script(wrapper) {
         if keep {
-            desktop_warning(mut plan, "${wrapper.path} bleibt, weil ein Menüeintrag es noch starten kann.")
+            desktop_warning(mut plan, l.say(.WrapperStaysEntry).replace("{a}", "${wrapper.path}"))
         } else if !touched {
-            desktop_warning(mut plan, "${wrapper.path} bleibt, weil kein Menüeintrag gefunden wurde, der zurückzusetzen ist. Zeigt sicher keiner mehr darauf, kannst du die Datei löschen.")
+            desktop_warning(mut plan, l.say(.WrapperStaysNoEntry).replace("{a}", "${wrapper.path}"))
         } else {
             let change = change_of(wrapper, .Delete)
             change.removed = wrapper.text.clone()
             change.backup = ""
-            warn_changed_wrapper(mut change, p)
+            warn_changed_wrapper(mut change, p, l)
             plan.changes.push(change)
         }
     } else if wrapper.there {
-        desktop_warning(mut plan, "${wrapper.path} stammt nicht von diesem Dashboard und bleibt.")
+        desktop_warning(mut plan, l.say(.WrapperForeignStays).replace("{a}", "${wrapper.path}"))
     }
-    if touched { desktop_warning(mut plan, DESKTOP_RESTART) }
+    if touched { desktop_warning(mut plan, l.say(.DesktopRestart)) }
     touched
 }
 
-priv fn warn_changed_wrapper(mut change: ConnectChange, p: Places) {
+priv fn warn_changed_wrapper(mut change: ConnectChange, p: Places, l: Language = .German) {
     if !change.before.is_empty() && change.before != desktop_wrapper_text(p.key_file) {
-        change.warnings.push("Das bisherige Skript wurde von Hand geändert oder stammt von einer anderen Version. Sein Inhalt geht verloren.")
+        change.warnings.push(l.say(.ScriptChanged))
     }
 }
 
@@ -588,41 +587,41 @@ priv fn look(mut c: Connect, mut jobs: ConnectJobs, facts: ConnectFacts, now_ns:
 priv fn card_of(t: ConnectTool, facts: ConnectFacts) -> ConnectCard needs { std.sys.Fs, std.sys.Env } {
     let card = ConnectCard { tool: t, command: script_name(t) }
     let .Some(p) = places() else {
-        card.connect_refusal = NO_HOME.clone()
-        card.disconnect_refusal = NO_HOME.clone()
-        card.test_refusal = NO_HOME.clone()
+        card.connect_refusal = facts.lang.say(.NoHome).clone()
+        card.disconnect_refusal = facts.lang.say(.NoHome).clone()
+        card.test_refusal = facts.lang.say(.NoHome).clone()
         return card
     }
     if !path_folders().contains(p.bin) {
         card.command = "${p.bin}/${script_name(t)}"
-        card.path_warning = "${p.bin} ist nicht im Suchpfad (PATH). Der Befehl geht deshalb nur mit dem ganzen Pfad."
+        card.path_warning = facts.lang.say(.NotOnPath).replace("{a}", "${p.bin}")
     }
     card.installed = is_installed(t, p)
-    let blocked = set_link(mut card, t, p, facts.model)
-    if t is .OpenCode && set_desktop(mut card, p, facts.key) { card.disconnect_refusal = "" }
-    let missing = if card.installed { "" } else { not_installed(t) }
-    let problem = connect_model_problem(facts.model)
+    let blocked = set_link(mut card, t, p, facts.model, facts.lang)
+    if t is .OpenCode && set_desktop(mut card, p, facts.key, facts.lang) { card.disconnect_refusal = "" }
+    let missing = if card.installed { "" } else { not_installed(t, facts.lang) }
+    let problem = connect_model_problem(facts.model, facts.lang)
     for reason in [missing.clone(), blocked, problem] {
         if card.connect_refusal.is_empty() { card.connect_refusal = reason.clone() }
     }
     if facts.key is .Environment {
-        card.key_note = "Der Schlüssel kommt aus VLLM_API_KEY. Diese Variable muss auch in der Shell gesetzt sein, aus der «${script_name(t)}» gestartet wird."
+        card.key_note = facts.lang.say(.KeyFromVariable).replace("{a}", "${script_name(t)}")
     }
     card.test_refusal = test_refusal(card, facts, missing)
     card
 }
 
-priv fn not_installed(t: ConnectTool) -> str {
+priv fn not_installed(t: ConnectTool, l: Language = .German) -> str {
     match t {
-        .OpenCode => "OpenCode ist nicht installiert."
-        .ClaudeCode => "Claude Code ist nicht installiert. Installieren: paru -S claude-code"
-        .OpenAi => "curl ist nicht installiert. Der Test braucht es."
+        .OpenCode => l.say(.OpenCodeMissing)
+        .ClaudeCode => l.say(.ClaudeCodeMissing)
+        .OpenAi => l.say(.CurlMissingForTest)
     }
 }
 
 /// Fills in what the files say, and returns why «Verbinden» cannot work with them, or "".
-priv fn set_link(mut card: ConnectCard, t: ConnectTool, p: Places, now: ConnectModel) -> str needs { std.sys.Fs } {
-    let script = see_script(t, p)
+priv fn set_link(mut card: ConnectCard, t: ConnectTool, p: Places, now: ConnectModel, l: Language = .German) -> str needs { std.sys.Fs } {
+    let script = see_script(t, p, l)
     let own = is_own_script(script)
     let has = if own { script_model(script.text) } else { ConnectModel {} }
     let wanted = ConnectModel { id: now.id.clone(), url: if now.url.is_empty() { has.url.clone() } else { now.url.clone() }, context: now.context }
@@ -635,21 +634,21 @@ priv fn set_link(mut card: ConnectCard, t: ConnectTool, p: Places, now: ConnectM
     let partly = own
     let whole = own
     if own { card.model = has.id.clone() }
-    if script.there && !own { foreign = "${script.path} stammt nicht von diesem Dashboard und wird nicht angerührt." }
+    if script.there && !own { foreign = l.say(.DesktopForeignWrapper).replace("{a}", "${script.path}") }
     if t is .OpenCode {
-        let configs = see_configs(p)
+        let configs = see_configs(p, l)
         for i in 0..configs.len() {
-            let entry = look_at(configs[i])
+            let entry = look_at(configs[i], l)
             if entry.found && entry.ours && entry.problem.is_empty() {
                 removable = true
                 partly = true
             }
             if i > 0 { continue }
             if !entry.problem.is_empty() {
-                broken = "${configs[i].path}: ${entry.problem} Sie wird deshalb nicht geändert."
+                broken = l.say(.ConfigNotChanged).replace("{a}", "${configs[i].path}").replace("{b}", "${entry.problem}")
                 whole = false
             } else if entry.found && !entry.ours {
-                foreign = "Der Eintrag «$CONNECT_ID» in ${configs[i].path} stammt nicht von diesem Dashboard und wird nicht angerührt."
+                foreign = l.say(.EntryForeign).replace("{a}", "${CONNECT_ID}").replace("{b}", "${configs[i].path}")
             } else if entry.found {
                 card.model = entry.model.id.clone()
                 if !is_same_model(entry.model, now) { current = false }
@@ -657,7 +656,7 @@ priv fn set_link(mut card: ConnectCard, t: ConnectTool, p: Places, now: ConnectM
                     current = false
                     old_entry = true
                 }
-                if entry.changed && !entry.old && current { card.detail = "Der Eintrag in ${configs[i].path} wurde von Hand angepasst." }
+                if entry.changed && !entry.old && current { card.detail = l.say(.EntryEdited).replace("{a}", "${configs[i].path}") }
             } else {
                 whole = false
             }
@@ -670,30 +669,30 @@ priv fn set_link(mut card: ConnectCard, t: ConnectTool, p: Places, now: ConnectM
         card.link = .Connected
     } else if partly {
         card.link = .Outdated
-        card.detail = if !broken.is_empty() { broken.clone() } else if !whole { "Die Verbindung ist unvollständig. «Verbinden» stellt sie wieder her." } else if old_entry { "Der Eintrag stammt von einer früheren Version. «Verbinden» bringt ihn auf den neusten Stand." } else if card.model != now.id { "Verbunden mit ${card.model}, aktiv ist ${now.id}." } else { "Adresse, Kontext oder das Skript selbst haben sich geändert. «Verbinden» bringt es auf den neusten Stand." }
+        card.detail = if !broken.is_empty() { broken.clone() } else if !whole { l.say(.ConnectionIncomplete) } else if old_entry { l.say(.EntryOld) } else if card.model != now.id { l.say(.ConnectedOtherModel).replace("{a}", "${card.model}").replace("{b}", "${now.id}") } else { l.say(.ConnectionStale) }
     } else {
         card.detail = broken.clone()
     }
-    if !removable { card.disconnect_refusal = if foreign.is_empty() { "Es ist nichts verbunden." } else { foreign.clone() } }
+    if !removable { card.disconnect_refusal = if foreign.is_empty() { l.say(.NothingConnected) } else { foreign.clone() } }
     if foreign.is_empty() { broken } else { foreign }
 }
 
 priv fn test_refusal(card: ConnectCard, facts: ConnectFacts, missing: str) -> str {
     if !missing.is_empty() { return missing.clone() }
-    if facts.model.url.is_empty() { return connect_model_problem(facts.model) }
-    if facts.status is .NotDeployed { return "Das Modell ist nicht bereitgestellt." }
-    if facts.deploying { return "Das Modell wird gerade bereitgestellt." }
-    if facts.stopping { return NOTICE_STOPPING.clone() }
+    if facts.model.url.is_empty() { return connect_model_problem(facts.model, facts.lang) }
+    if facts.status is .NotDeployed { return facts.lang.say(.ModelNotDeployed) }
+    if facts.deploying { return facts.lang.say(.ModelDeploying) }
+    if facts.stopping { return facts.lang.say(.NoticeStopping).clone() }
     match card.link {
-        .NotConnected => return "Zuerst verbinden."
-        .Outdated => return "Die Verbindung ist nicht mehr aktuell. Zuerst nochmals verbinden."
+        .NotConnected => return facts.lang.say(.ConnectFirst)
+        .Outdated => return facts.lang.say(.ReconnectFirst)
         .Foreign => return card.detail.clone()
         .Connected => {}
     }
     match facts.key {
-        .Loading => NOTICE_KEY_LOADING.clone()
-        .Missing => NOTICE_NO_KEY.clone()
-        .Memory => "Der Schlüssel ist nicht gespeichert, nur im Arbeitsspeicher dieses Fensters. Das Skript kann ihn so nicht finden."
+        .Loading => facts.lang.say(.NoticeKeyLoading).clone()
+        .Missing => facts.lang.say(.NoticeNoKey).clone()
+        .Memory => facts.lang.say(.KeyOnlyInWindow)
         _ => ""
     }
 }
@@ -718,38 +717,38 @@ priv fn preview(mut c: Connect, facts: ConnectFacts, tool: ConnectTool, disconne
         c.plan = .Some(plan)
         return
     }
-    c.notice = if disconnect { "Es gibt nichts zu ändern." } else { "Es ist schon alles auf dem neusten Stand." }
+    c.notice = if disconnect { facts.lang.say(.NothingToChange) } else { facts.lang.say(.AlreadyCurrent) }
     for note in plan.desktop { c.notice.push(" $note") }
 }
 
 priv fn make_plan(facts: ConnectFacts, tool: ConnectTool, disconnect: bool) -> ConnectPlan needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { ConnectRefused } {
-    let .Some(p) = places() else { fail ConnectRefused { text: NO_HOME.clone() } }
+    let .Some(p) = places() else { fail ConnectRefused { text: facts.lang.say(.NoHome).clone() } }
     let plan = ConnectPlan { tool, disconnect, changes: [] }
-    if disconnect { plan_disconnect(mut plan, p)? } else { plan_connect(mut plan, p, facts.model)? }
+    if disconnect { plan_disconnect(mut plan, p, facts.lang)? } else { plan_connect(mut plan, p, facts.model, facts.lang)? }
     plan
 }
 
-priv fn plan_connect(mut plan: ConnectPlan, p: Places, m: ConnectModel) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { ConnectRefused } {
-    let problem = connect_model_problem(m)
+priv fn plan_connect(mut plan: ConnectPlan, p: Places, m: ConnectModel, l: Language = .German) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { ConnectRefused } {
+    let problem = connect_model_problem(m, l)
     if !problem.is_empty() { fail ConnectRefused { text: problem } }
     if plan.tool is .OpenCode {
-        let seen = see_configs(p)[0].clone()
-        if !seen.problem.is_empty() { fail refused(seen, seen.problem) }
-        let after = config_with(seen.text, m) catch { ConnectRefused { text } => fail refused(seen, text) }
-        let old = config_look(seen.text)
+        let seen = see_configs(p, l)[0].clone()
+        if !seen.problem.is_empty() { fail refused(seen, seen.problem, l) }
+        let after = config_with(seen.text, m, l) catch { ConnectRefused { text } => fail refused(seen, text, l) }
+        let old = config_look(seen.text, l)
         // An entry that only is laid out in another way is as good.
         if !old.ours || old.changed || !is_same_model(old.model, m) {
             let change = change_of(seen, if seen.there { .Change } else { .Create })
-            change.added = config_look(after).entry
+            change.added = config_look(after, l).entry
             change.removed = old.entry.clone()
             change.after = after
-            if old.found && old.changed { change.warnings.push("Der bisherige Eintrag wurde von Hand geändert oder stammt von einer anderen Version. Er wird ganz ersetzt.") }
-            if seen.linked { change.warnings.push("Die Datei ist eine Verknüpfung. Geändert wird ihr Ziel: ${seen.target}") }
+            if old.found && old.changed { change.warnings.push(l.say(.EntryReplaced)) }
+            if seen.linked { change.warnings.push(l.say(.LinkTargetChanged).replace("{a}", "${seen.target}")) }
             plan.changes.push(change)
         }
     }
-    let script = see_script(plan.tool, p)
-    if script.there && !is_own_script(script) { fail refused(script, "Die Datei stammt nicht von diesem Dashboard und wird nicht überschrieben.") }
+    let script = see_script(plan.tool, p, l)
+    if script.there && !is_own_script(script) { fail refused(script, l.say(.ForeignNotOverwritten), l) }
     let text = script_text(plan.tool, m, p.key_file)
     if text != script.text || script.mode & 0o100 == 0 {
         let change = change_of(script, if script.there { .Change } else { .Create })
@@ -758,31 +757,31 @@ priv fn plan_connect(mut plan: ConnectPlan, p: Places, m: ConnectModel) needs { 
         change.after = text
         change.mode = 0o755
         change.backup = ""
-        warn_changed_script(mut change, plan.tool, p)
+        warn_changed_script(mut change, plan.tool, p, l)
         plan.changes.push(change)
     }
-    if !path_folders().contains(p.bin) { plan.warnings.push("${p.bin} ist nicht im Suchpfad (PATH). Der Befehl geht deshalb nur mit dem ganzen Pfad.") }
-    if plan.tool is .OpenCode { plan_desktop(mut plan, p) }
+    if !path_folders().contains(p.bin) { plan.warnings.push(l.say(.NotOnPath).replace("{a}", "${p.bin}")) }
+    if plan.tool is .OpenCode { plan_desktop(mut plan, p, l) }
 }
 
-priv fn plan_disconnect(mut plan: ConnectPlan, p: Places) needs { std.sys.Fs, std.sys.Clock } fails { ConnectRefused } {
+priv fn plan_disconnect(mut plan: ConnectPlan, p: Places, l: Language = .German) needs { std.sys.Fs, std.sys.Clock } fails { ConnectRefused } {
     // The script goes first: without it a leftover entry does nothing.
-    let script = see_script(plan.tool, p)
+    let script = see_script(plan.tool, p, l)
     if is_own_script(script) {
         let change = change_of(script, .Delete)
         change.removed = script.text.clone()
         change.backup = ""
-        warn_changed_script(mut change, plan.tool, p)
+        warn_changed_script(mut change, plan.tool, p, l)
         plan.changes.push(change)
     } else if script.there {
-        plan.warnings.push("${script.path} stammt nicht von diesem Dashboard und bleibt.")
+        plan.warnings.push(l.say(.WrapperForeignStays).replace("{a}", "${script.path}"))
     }
     if !(plan.tool is .OpenCode) { return }
     // A configuration that cannot be changed must not keep the menu entry from being put back.
     let stuck: Vec<str> = []
-    for seen in see_configs(p) {
+    for seen in see_configs(p, l) {
         if !seen.there && seen.problem.is_empty() { continue }
-        let entry = look_at(seen)
+        let entry = look_at(seen, l)
         if !entry.problem.is_empty() {
             // Where our id does not even occur, there is nothing to take out.
             if seen.text.contains(CONNECT_ID) || seen.text.is_empty() { stuck.push("${seen.path}: ${entry.problem}") }
@@ -790,35 +789,35 @@ priv fn plan_disconnect(mut plan: ConnectPlan, p: Places) needs { std.sys.Fs, st
         }
         if !entry.found { continue }
         if !entry.ours {
-            plan.warnings.push("Der Eintrag «$CONNECT_ID» in ${seen.path} stammt nicht von diesem Dashboard und bleibt.")
+            plan.warnings.push(l.say(.EntryForeignStays).replace("{a}", "${CONNECT_ID}").replace("{b}", "${seen.path}"))
             continue
         }
         let after = ""
-        try { after = config_without(seen.text)? } catch { ConnectRefused { text } => {
+        try { after = config_without(seen.text, l)? } catch { ConnectRefused { text } => {
             stuck.push("${seen.path}: $text")
             continue
         } }
         let change = change_of(seen, if is_config_empty(after) && !seen.linked { .Delete } else { .Change })
         change.removed = entry.entry.clone()
         change.after = after
-        if entry.changed { change.warnings.push("Der Eintrag wurde von Hand geändert oder stammt von einer anderen Version. Er wird ganz entfernt.") }
-        if change.kind is .Delete { change.warnings.push("Ausser unserem Eintrag steht nichts in der Datei. Sie wird deshalb gelöscht.") }
-        if seen.linked { change.warnings.push("Die Datei ist eine Verknüpfung. Geändert wird ihr Ziel: ${seen.target}") }
+        if entry.changed { change.warnings.push(l.say(.EntryRemoved)) }
+        if change.kind is .Delete { change.warnings.push(l.say(.FileDeleted)) }
+        if seen.linked { change.warnings.push(l.say(.LinkTargetChanged).replace("{a}", "${seen.target}")) }
         plan.changes.push(change)
     }
-    if plan_desktop_removal(mut plan, p) {
-        for why in stuck { desktop_warning(mut plan, "$why Sie bleibt unverändert.") }
+    if plan_desktop_removal(mut plan, p, l) {
+        for why in stuck { desktop_warning(mut plan, l.say(.StaysAsIs).replace("{a}", "${why}")) }
     } else if !stuck.is_empty() {
-        fail ConnectRefused { text: "${stuck[0]} Es wurde nichts geändert." }
+        fail ConnectRefused { text: l.say(.NothingChanged).replace("{a}", "${stuck[0]}") }
     }
 }
 
-priv fn refused(s: FileSeen, why: str) -> ConnectRefused { ConnectRefused { text: "${s.path}: $why Es wurde nichts geändert." } }
+priv fn refused(s: FileSeen, why: str, l: Language = .German) -> ConnectRefused { ConnectRefused { text: l.say(.RefusedAt).replace("{a}", "${s.path}").replace("{b}", "${why}") } }
 
 /// Scripts of ours are not copied before a change, so what somebody put into them would be lost.
-priv fn warn_changed_script(mut change: ConnectChange, t: ConnectTool, p: Places) {
+priv fn warn_changed_script(mut change: ConnectChange, t: ConnectTool, p: Places, l: Language = .German) {
     if !change.before.is_empty() && change.before != script_text(t, script_model(change.before), p.key_file) {
-        change.warnings.push("Das bisherige Skript wurde von Hand geändert oder stammt von einer anderen Version. Sein Inhalt geht verloren.")
+        change.warnings.push(l.say(.ScriptChanged))
     }
 }
 
@@ -863,50 +862,50 @@ priv fn confirm_plan(mut c: Connect, facts: ConnectFacts) needs { std.sys.Fs, st
     preview(mut c, facts, plan.tool, plan.disconnect)
     let .Some(now) = c.plan.clone() else {
         // Refused by now, or somebody else has done it.
-        if !c.error.is_empty() { c.error = "Inzwischen hat sich etwas geändert. ${c.error}" }
+        if !c.error.is_empty() { c.error = facts.lang.say(.ChangedMeanwhile).replace("{a}", "${c.error}") }
         return
     }
     if !is_same_plan(plan, now) {
-        c.notice = "Seit der Vorschau hat sich eine Datei oder das Modell geändert. Es wurde nichts geschrieben. Das ist die neue Vorschau."
+        c.notice = facts.lang.say(.PreviewStale)
         return
     }
     c.plan = .None
     let done: Vec<str> = []
     for change in plan.changes {
-        let why = carry_out(change)
+        let why = carry_out(change, facts.lang)
         if !why.is_empty() {
             c.error = "${change.path}: $why"
-            if !done.is_empty() { c.error.push("\nBereits geändert: ${std.text.join(done, ", ")}") }
+            if !done.is_empty() { c.error.push(facts.lang.say(.AlreadyChanged).replace("{a}", "${std.text.join(done, ", ")}")) }
             return
         }
         done.push(change.path.clone())
     }
-    c.notice = if plan.disconnect { "Getrennt." } else { "Verbunden." }
+    c.notice = if plan.disconnect { facts.lang.say(.Disconnected) } else { facts.lang.say(.ConnectedDone) }
     for change in plan.changes {
-        if !change.backup.is_empty() { c.notice.push(" Sicherung: ${change.backup}") }
+        if !change.backup.is_empty() { c.notice.push(facts.lang.say(.BackupAt).replace("{a}", "${change.backup}")) }
     }
     for note in plan.desktop { c.notice.push(" $note") }
 }
 
 /// Does one change, or says why not; the file is as before then.
-priv fn carry_out(change: ConnectChange) -> str needs { std.sys.Fs, std.sys.Clock } {
+priv fn carry_out(change: ConnectChange, l: Language = .German) -> str needs { std.sys.Fs, std.sys.Clock } {
     if change.kind is .Create {
         let made = try std.sys.Fs.make_dir_all(std.path.parent(change.target) ?? "/")
-        if made.is_err() { return "Der Ordner lässt sich nicht anlegen." }
+        if made.is_err() { return l.say(.FolderNotMade) }
     }
-    if !change.backup.is_empty() && !write_new(change.backup, change.before, 0o600) { return "Die Sicherung liess sich nicht schreiben. Die Datei wurde nicht geändert." }
+    if !change.backup.is_empty() && !write_new(change.backup, change.before, 0o600) { return l.say(.BackupFailed) }
     // Once more, as late as possible: an editor may just have saved.
-    let seen = see(change.path)
-    if seen.there == (change.kind is .Create) || seen.text != change.before || seen.target != change.target || !seen.problem.is_empty() { return "Die Datei hat sich gerade geändert. Sie wurde nicht angerührt." }
+    let seen = see(change.path, l)
+    if seen.there == (change.kind is .Create) || seen.text != change.before || seen.target != change.target || !seen.problem.is_empty() { return l.say(.FileJustChanged) }
     if change.kind is .Delete {
-        return if (try std.sys.Fs.remove(change.target)).is_ok() { "" } else { "Die Datei liess sich nicht löschen." }
+        return if (try std.sys.Fs.remove(change.target)).is_ok() { "" } else { l.say(.FileNotDeleted) }
     }
     let folder = std.path.parent(change.target) ?? "/"
     let staged = "$folder/.bloodcloud-${std.sys.Fs.read_link("/proc/self") ?? "0"}-${std.time.wall_ns()}"
-    if !write_new(staged, change.after, change.mode) { return "Die Datei liess sich nicht schreiben." }
+    if !write_new(staged, change.after, change.mode) { return l.say(.FileNotWritten) }
     if (try std.sys.Fs.rename(staged, change.target)).is_err() {
         let _ = (try std.sys.Fs.remove(staged)).ok()
-        return "Die Datei liess sich nicht ersetzen."
+        return l.say(.FileNotReplaced)
     }
     ""
 }
@@ -932,7 +931,7 @@ priv fn begin_test(mut c: Connect, mut jobs: ConnectJobs, facts: ConnectFacts, t
     if is_testing(c) { return false }
     c.notice = ""
     c.error = ""
-    let refusal = if connect_card(c, tool) is .Some(card) { card.test_refusal.clone() } else { NO_HOME.clone() }
+    let refusal = if connect_card(c, tool) is .Some(card) { card.test_refusal.clone() } else { facts.lang.say(.NoHome).clone() }
     c.trial = ConnectTest { phase: .Waiting, tool, model: facts.model.id.clone() }
     if !refusal.is_empty() {
         finish(mut c, mut jobs, .Failed, refusal)
@@ -953,11 +952,11 @@ priv fn go_on(mut c: Connect, mut jobs: ConnectJobs, facts: ConnectFacts, now_ns
     c.trial.seconds = (now_ns - jobs.asked_ns) / SECOND_NS
     // Like the chat: a request during a stop would wake the server again.
     if facts.stopping {
-        finish(mut c, mut jobs, .Failed, "Der Test wurde abgebrochen, weil der Server gestoppt wird.")
+        finish(mut c, mut jobs, .Failed, facts.lang.say(.TestStoppedServer))
         return
     }
     if facts.model.id != c.trial.model {
-        finish(mut c, mut jobs, .Failed, "Der Test wurde abgebrochen, weil das aktive Modell gewechselt hat.")
+        finish(mut c, mut jobs, .Failed, facts.lang.say(.TestModelSwitched))
         return
     }
     if c.trial.phase is .Running {
@@ -978,18 +977,18 @@ priv fn go_on(mut c: Connect, mut jobs: ConnectJobs, facts: ConnectFacts, now_ns
     if !facts.wake_error.is_empty() {
         finish(mut c, mut jobs, .Failed, facts.wake_error)
     } else if now_ns >= after(jobs.asked_ns, START_SHOWS_S) {
-        finish(mut c, mut jobs, .Failed, "Der Server liess sich nicht starten.")
+        finish(mut c, mut jobs, .Failed, facts.lang.say(.ServerNotStarted))
     }
 }
 
 priv fn launch_test(mut c: Connect, mut jobs: ConnectJobs, facts: ConnectFacts, now_ns: u64) needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
     let .Some(p) = places() else {
-        finish(mut c, mut jobs, .Failed, NO_HOME)
+        finish(mut c, mut jobs, .Failed, facts.lang.say(.NoHome))
         return
     }
     let dir = "${std.sys.temp_dir()}/bloodcloud-test-${std.sys.Fs.read_link("/proc/self") ?? "0"}-$now_ns"
     if (try std.sys.Fs.create_dir_mode(dir, 0o700)).is_err() {
-        finish(mut c, mut jobs, .Failed, "Der leere Ordner für den Test liess sich nicht anlegen: $dir")
+        finish(mut c, mut jobs, .Failed, facts.lang.say(.TestFolderFailed).replace("{a}", "${dir}"))
         return
     }
     jobs.dir = dir.clone()
@@ -1010,12 +1009,12 @@ priv fn launch_test(mut c: Connect, mut jobs: ConnectJobs, facts: ConnectFacts, 
         abort_run(move std.mem.replace(mut jobs.run, .Some(move run)))
         jobs.began_ns = now_ns
         c.trial.phase = .Running
-    } catch { std.sys.IoError { .. } => finish(mut c, mut jobs, .Failed, "Das Skript liess sich nicht starten: ${argv[0]}") }
+    } catch { std.sys.IoError { .. } => finish(mut c, mut jobs, .Failed, facts.lang.say(.ScriptNotStarted).replace("{a}", "${argv[0]}")) }
 }
 
 priv fn poll_test(mut c: Connect, mut jobs: ConnectJobs, facts: ConnectFacts, now_ns: u64) needs { std.sys.Process, std.sys.Fs } {
     let .Some(run) = move std.mem.replace(mut jobs.run, .None) else {
-        finish(mut c, mut jobs, .Failed, "Der Test wurde unerwartet beendet.")
+        finish(mut c, mut jobs, .Failed, facts.lang.say(.TestEnded))
         return
     }
     let TestRun { child, out, err } = move run
@@ -1039,15 +1038,15 @@ priv fn poll_test(mut c: Connect, mut jobs: ConnectJobs, facts: ConnectFacts, no
     let code: Option<u8> = if exit is .Some(.Code { code }) { .Some(code) } else { .None }
     let passed = false
     let text = if late && exit.is_none() {
-        "Nach ${TEST_MAX_S / 60} Minuten war noch keine Antwort da. Der Test wurde beendet."
+        facts.lang.say(.TestTimedOut).replace("{a}", "${TEST_MAX_S / 60}")
     } else if code is .Some(0) {
         let reply = if c.trial.tool is .OpenAi { parse_reply(said) ?? "" } else { said }
         passed = !reply.trim().is_empty()
-        if passed { reply } else { "Das Programm hat keine Antwort ausgegeben." }
+        if passed { reply } else { facts.lang.say(.NoProgramOutput) }
     } else if code is .Some(n) {
-        "Fehlgeschlagen mit Code $n."
+        facts.lang.say(.FailedWithCode).replace("{a}", "${n}")
     } else {
-        "Das Programm wurde unerwartet beendet."
+        facts.lang.say(.ProgramEnded)
     }
     text = tail_text(text, 12)
     if !passed {
@@ -1055,7 +1054,7 @@ priv fn poll_test(mut c: Connect, mut jobs: ConnectJobs, facts: ConnectFacts, no
             if !more.is_empty() { text.push("\n$more") }
         }
     }
-    finish(mut c, mut jobs, if passed { .Passed } else { .Failed }, without_key(text, facts.secret))
+    finish(mut c, mut jobs, if passed { .Passed } else { .Failed }, without_key(text, facts.secret, facts.lang))
 }
 
 priv fn finish(mut c: Connect, mut jobs: ConnectJobs, phase: TestPhase, text: str) needs { std.sys.Process, std.sys.Fs } {

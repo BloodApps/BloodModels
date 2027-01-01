@@ -7,9 +7,6 @@ pub const BILLING_EVERY_S: u64 = 60
 const MEMORY_GIB: f64 = 32.0
 const CPU_CORES: f64 = 0.125
 
-pub const BILLING_NO_MODAL: str = "Das Programm modal wurde nicht gefunden."
-pub const BILLING_FAILED: str = "Die Abrechnungsdaten konnten nicht vollständig bei Modal abgefragt werden."
-
 @derive(Copy)
 pub enum BillingQuery {
     Summary
@@ -66,7 +63,7 @@ pub fn on_billing(mut s: Session, mut t: Track, r: JobResult, now_ns: u64) {
         } catch { std.json.Bad { .. } | std.Malformed { .. } => false }
     }
     if !ok {
-        t.billing_problem = if r is .NotFound { BILLING_NO_MODAL } else { BILLING_FAILED }
+        t.billing_problem = if r is .NotFound { s.lang.say(.ModalNotFound) } else { s.lang.say(.BillingFailed) }
         // The other queries would fail, or wait, the same way.
         if r is .NotFound | .TimedOut { t.billing_queue = [] }
     }

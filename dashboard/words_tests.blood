@@ -1,0 +1,34 @@
+/// The parts in braces of a text, sorted.
+priv fn gaps(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let pieces = text.split("{")
+    for i in 1..pieces.len() { out.push(pieces[i].split("}")[0].clone()) }
+    out.sort()
+    out
+}
+
+test "every text is there in both languages, with the same gaps" {
+    for i in 0..TEXTS {
+        let t = Text.of(i)
+        let (en, de) = t.both()
+        assert !en.trim().is_empty() && !de.trim().is_empty()
+        // Some texts are parts of a line and carry the space or line break around them.
+        assert en.starts_with(" ") == de.starts_with(" ") && en.ends_with(" ") == de.ends_with(" ")
+        assert en.starts_with("\n") == de.starts_with("\n") && en.ends_with("\n") == de.ends_with("\n")
+        assert gaps(en) == gaps(de)
+        // Swiss spelling.
+        assert !de.contains("ß")
+    }
+}
+
+test "a German system gets German, any other English" {
+    assert system_language("", "", "", "de_CH.UTF-8") == .German
+    assert system_language("", "", "", "de") == .German
+    assert system_language("", "", "de_DE.UTF-8", "en_US.UTF-8") == .German
+    assert system_language("", "fr_FR.UTF-8", "", "de_DE.UTF-8") == .English
+    assert system_language("de_AT:en", "", "", "en_GB.UTF-8") == .German
+    assert system_language("de", "", "", "C") == .English
+    assert system_language("de", "", "", "C.UTF-8") == .English
+    assert system_language("", "", "", "den_CA.UTF-8") == .English
+    assert system_language("", "", "", "") == .English
+}

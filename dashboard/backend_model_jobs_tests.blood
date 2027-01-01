@@ -171,7 +171,7 @@ test "containers of an unknown app id make the list unreadable, not empty" {
         let jobs = model_jobs(d)
         put_in(d, "apps", "kein JSON")
         put_in(d, "containers", "[${container_row("ta-1", "ap-1", "qwen4-35b")}]")
-        assert check_until(mut s, mut jobs, 1000) { s => s.notice == NOTICE_UNSURE }
+        assert check_until(mut s, mut jobs, 1000) { s => s.notice == Language.German.say(.NoticeUnsure) }
         assert s.status is .Unknown && s.unsure == 1
         // The other app is not concerned.
         assert row_of(s, "app-zwei").status is .Off
@@ -190,7 +190,7 @@ test "starting another model makes it active and only asks the address Modal nam
         assert s.model.id == "zwei" && s.starting && s.model.url == ""
         // Modal does not know it: the start ends, and nothing was sent anywhere.
         assert check_until(mut s, mut jobs, 1000) { s => !s.starting }
-        assert s.wake_error == NOTICE_NO_URL && got(d, "urls") == ""
+        assert s.wake_error == Language.German.say(.NoticeNoUrl) && got(d, "urls") == ""
         put_in(d, "info", r#"{"server_url":"https://test--app-zwei-server.modal.direct"}"#)
         tell(mut s, mut jobs, .Start { id: "zwei" })
         assert check_until(mut s, mut jobs, 1000) { s => !s.starting }
@@ -223,7 +223,7 @@ test "an answer of the old server does not count for the new model" {
             step(mut s, mut jobs, .Tick)
             wait_really()
         }
-        assert s.chat.len() == 2 && s.chat[1].text == CHAT_SWITCHED
+        assert s.chat.len() == 2 && s.chat[1].text == Language.German.say(.ChatSwitched)
         assert !(s.status is .Ready) && s.key.server is .Unknown
         shutdown(move jobs)
     }
@@ -550,7 +550,7 @@ test "a container stop that fails says why, is not repeated and never stops the 
         assert stop_state(s, "ta-1") is .Stopping && stop_failure(s, "ta-1") == ""
         // Accepted, but still listed: the button comes back.
         pass(mut s, mut jobs, SINGLE_STOP_PATIENCE_S)
-        assert stop_state(s, "ta-1") is .Idle && stop_failure(s, "ta-1") == SINGLE_STOP_NO_EFFECT
+        assert stop_state(s, "ta-1") is .Idle && stop_failure(s, "ta-1") == Language.German.say(.SingleStopNoEffect)
         assert got(d, "stops").lines().len() == 4 && got(d, "app-stops") == ""
         shutdown(move jobs)
     }
@@ -576,7 +576,7 @@ test "containers that come back after single stops are marked, and nothing else 
         assert dashboard.container_text(s.containers[0]).contains("· neu ·")
         pass(mut s, mut jobs, 90)
         assert got(d, "stops").lines().len() == 3 && got(d, "app-stops") == ""
-        assert !s.stopping && s.notice != NOTICE_STOPPED_GUARDING
+        assert !s.stopping && s.notice != Language.German.say(.NoticeStoppedGuarding)
         shutdown(move jobs)
     }
 }
@@ -644,7 +644,7 @@ test "after an accepted command nothing is claimed that no list has shown" {
             step(mut s, mut jobs, .StopContainer { id: "ta-1" })
             put_in(d, "containers", if breakage == "kaputt" { "kaputt" } else { "[${container_row("ta-9", "ap-neu", "qwen4-35b")}]" })
             pass(mut s, mut jobs, SINGLE_STOP_PATIENCE_S + 5)
-            assert stop_state(s, "ta-1") is .Idle && stop_failure(s, "ta-1") == SINGLE_STOP_UNKNOWN
+            assert stop_state(s, "ta-1") is .Idle && stop_failure(s, "ta-1") == Language.German.say(.SingleStopUnknown)
             assert got(d, "stops") == "ta-1\n" && got(d, "app-stops") == ""
             shutdown(move jobs)
         }

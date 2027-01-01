@@ -82,7 +82,7 @@ test "the cost of a test is said before any click" {
     for tool in [ConnectTool.OpenCode, ConnectTool.ClaudeCode, ConnectTool.OpenAi] {
         assert drawn(a, in_buttons(tool, "costs"))
     }
-    assert TEST_COSTS.contains("weckt den Server") && TEST_COSTS.contains("kostet Geld")
+    assert Language.German.say(.TestCosts).contains("weckt den Server") && Language.German.say(.TestCosts).contains("kostet Geld")
 }
 
 test "the states of a card have their words" {

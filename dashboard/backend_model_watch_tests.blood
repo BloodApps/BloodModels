@@ -53,7 +53,7 @@ test "the error of a failed or cancelled redeploy stays" {
         tell(mut s, mut jobs, .Deploy { id: "zwei" })
         tell(mut s, mut jobs, .CancelDeploy { app: "app-zwei" })
         ticks(mut s, mut jobs, 60, 1000)
-        assert row_of(s, "app-zwei").deploy_error == DEPLOY_CANCELLED
+        assert row_of(s, "app-zwei").deploy_error == Language.German.say(.DeployCancelled)
         shutdown(move jobs)
     }
 }
@@ -212,7 +212,7 @@ test "containers that no list explains are shown on every page, and stopped once
         put_in(d, "containers", "[${container_row("ta-2", "ap-neu", "app-zwei")},${container_row("ta-1", "ap-lauf", "qwen4-35b")}]")
         assert check_until(mut s, mut jobs, 1000) { s => row_of(s, "app-zwei").unsure == 1 && s.unsure == 1 }
         assert s.status is .Unknown && row_of(s, "app-zwei").status is .Unknown
-        assert s.notice == NOTICE_UNSURE && dashboard.running_others(s).len() == 1
+        assert s.notice == Language.German.say(.NoticeUnsure) && dashboard.running_others(s).len() == 1
         assert dashboard.actions(s).contains(.Stop)
         tell(mut s, mut jobs, .Remove { id: "zwei" })
         assert s.models.error.contains("unklar")
@@ -401,7 +401,7 @@ test "another app stopped from its row is ended as a whole too" {
         assert check_until(mut s, mut jobs, 1000) { s => !row_of(s, "app-zwei").stopping }
         ticks(mut s, mut jobs, 40, 1000)
         let row = row_of(s, "app-zwei")
-        assert row.status is .NotDeployed && row.notice == NOTICE_APP_STOPPED
+        assert row.status is .NotDeployed && row.notice == Language.German.say(.NoticeAppStopped)
         assert got(d, "app-stops") == "app stop ap-2 --yes\n"
         assert s.status is .Off
         shutdown(move jobs)

@@ -7,8 +7,15 @@ pub fn main() -> u8 {
 fn run_window() -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Signals, ui.WindowHost } {
     // First of all: what follows reads and writes in that folder.
     move_old_config()
+    let session = session_new()
+    session.lang = system_language(
+        std.sys.Env.var("LANGUAGE") ?? "",
+        std.sys.Env.var("LC_ALL") ?? "",
+        std.sys.Env.var("LC_MESSAGES") ?? "",
+        std.sys.Env.var("LANG") ?? "",
+    )
     let app = window_app(
-        session_new(),
+        move session,
         std.sys.Env.var("DASHBOARD_PROJECT_DIR") ?? "",
         std.sys.Env.var("LLM_CONTEXT") ?? "",
     )

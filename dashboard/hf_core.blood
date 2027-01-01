@@ -53,15 +53,15 @@ pub struct HfRepo {
 // ---- Pasted references ----
 
 /// `owner/repo` or a huggingface.co address of a model, also with /tree, /blob or /resolve.
-pub fn hf_parse_ref(input: str) -> HfRef fails { HfError } {
+pub fn hf_parse_ref(input: str, l: Language = .German) -> HfRef fails { HfError } {
     let text = input.trim()
     for mark in ["?", "#"] {
         if text.contains(mark) { text = text.split(mark)[0].clone() }
     }
-    if text.len() > 600 { fail hf_bad_ref() }
+    if text.len() > 600 { fail hf_bad_ref(l) }
     let is_url = false
     if text.contains("://") {
-        if !std.text.ascii_lower_str(text).starts_with("https://") { fail HfError { text: "Nur https-Adressen von huggingface.co sind möglich." } }
+        if !std.text.ascii_lower_str(text).starts_with("https://") { fail HfError { text: l.say(.HfHttpsOnly) } }
         text = text[8..].clone()
         is_url = true
     }
@@ -69,33 +69,33 @@ pub fn hf_parse_ref(input: str) -> HfRef fails { HfError } {
     if !parts.is_empty() && hf_is_host(parts[0]) { is_url = true }
     if is_url {
         // The host must be exactly one of these: no user name, port or other domain.
-        if parts.is_empty() || !hf_is_host(parts[0]) { fail HfError { text: "Nur Adressen von huggingface.co sind möglich." } }
-        let _ = parts.remove(0) catch { NotFound { .. } => fail hf_bad_ref() }
+        if parts.is_empty() || !hf_is_host(parts[0]) { fail HfError { text: l.say(.HfHostOnly) } }
+        let _ = parts.remove(0) catch { NotFound { .. } => fail hf_bad_ref(l) }
     }
     while !parts.is_empty() && parts[parts.len() - 1].is_empty() {
-        let _ = parts.pop() catch { NotFound { .. } => fail hf_bad_ref() }
+        let _ = parts.pop() catch { NotFound { .. } => fail hf_bad_ref(l) }
     }
-    if parts.len() < 2 { fail hf_bad_ref() }
+    if parts.len() < 2 { fail hf_bad_ref(l) }
     let reserved: Vec<str> = ["datasets", "spaces", "api", "docs", "collections", "blog", "papers", "models", "organizations", "settings"]
     if reserved.contains(parts[0]) {
-        fail HfError { text: "Nur Modelle sind möglich, keine Datasets, Spaces oder anderen Seiten." }
+        fail HfError { text: l.say(.HfModelsOnly) }
     }
     let repo = "${parts[0]}/${parts[1]}"
-    if !model_is_safe_repo(repo) { fail hf_bad_ref() }
+    if !model_is_safe_repo(repo) { fail hf_bad_ref(l) }
     let revision = ""
     let path = ""
     if parts.len() > 2 {
         let kind = parts[2].clone()
-        if !is_url || parts.len() < 4 || !(kind == "tree" || kind == "blob" || kind == "resolve") { fail hf_bad_ref() }
-        revision = hf_decode(parts[3])?
-        if !hf_is_revision(revision) { fail hf_bad_ref() }
+        if !is_url || parts.len() < 4 || !(kind == "tree" || kind == "blob" || kind == "resolve") { fail hf_bad_ref(l) }
+        revision = hf_decode(parts[3], l)?
+        if !hf_is_revision(revision) { fail hf_bad_ref(l) }
         if parts.len() > 4 {
             let rest: Vec<str> = []
-            for i in 4..parts.len() { rest.push(hf_decode(parts[i])?) }
+            for i in 4..parts.len() { rest.push(hf_decode(parts[i], l)?) }
             path = std.text.join(rest, "/")
-            if !model_is_safe_path(path) { fail hf_bad_ref() }
+            if !model_is_safe_path(path) { fail hf_bad_ref(l) }
         } else if kind != "tree" {
-            fail hf_bad_ref()
+            fail hf_bad_ref(l)
         }
     }
     HfRef { repo, revision, path }
@@ -106,7 +106,7 @@ priv fn hf_is_host(text: str) -> bool {
     host == "huggingface.co" || host == "www.huggingface.co" || host == "hf.co"
 }
 
-priv fn hf_bad_ref() -> HfError { HfError { text: "Das ist keine Modell-Adresse. Erwartet wird «besitzer/name» oder https://huggingface.co/besitzer/name." } }
+priv fn hf_bad_ref(l: Language = .German) -> HfError { HfError { text: l.say(.HfBadRef) } }
 
 /// A branch, tag, commit or `refs/pr/1`.
 priv fn hf_is_revision(revision: str) -> bool {
@@ -127,15 +127,15 @@ priv fn hf_hex_value(c: u8) -> Option<u8> {
 }
 
 /// Percent decoding of one segment of an address.
-priv fn hf_decode(text: str) -> str fails { HfError } {
+priv fn hf_decode(text: str, l: Language = .German) -> str fails { HfError } {
     let out = std.bytes.Bytes.new()
     let i: u64 = 0
     while i < text.len() {
         let c = text.byte(i)
         if c == '%' {
-            if i + 2 >= text.len() { fail hf_bad_ref() }
-            let .Some(high) = hf_hex_value(text.byte(i + 1)) else { fail hf_bad_ref() }
-            let .Some(low) = hf_hex_value(text.byte(i + 2)) else { fail hf_bad_ref() }
+            if i + 2 >= text.len() { fail hf_bad_ref(l) }
+            let .Some(high) = hf_hex_value(text.byte(i + 1)) else { fail hf_bad_ref(l) }
+            let .Some(low) = hf_hex_value(text.byte(i + 2)) else { fail hf_bad_ref(l) }
             out.push_byte(high * 16 + low)
             i += 3
         } else {
@@ -143,7 +143,7 @@ priv fn hf_decode(text: str) -> str fails { HfError } {
             i += 1
         }
     }
-    out.to_str() catch { std.Malformed { .. } => fail hf_bad_ref() }
+    out.to_str() catch { std.Malformed { .. } => fail hf_bad_ref(l) }
 }
 
 /// Percent encoding of everything that is not unreserved, `/` included.
@@ -204,7 +204,7 @@ pub enum HfReply {
 }
 
 /// Never quotes the body of a failed request or anything curl said.
-pub fn hf_reply(r: JobResult, has_token: bool) -> HfReply {
+pub fn hf_reply(r: JobResult, has_token: bool, l: Language = .German) -> HfReply {
     match classify_http(r) {
         .Answer { status, body } => {
             let cut: u64 = 0
@@ -216,32 +216,32 @@ pub fn hf_reply(r: JobResult, has_token: bool) -> HfReply {
             if status == 200 { return .Body { text } }
             // Renamed repos. Only addresses of the Hub's interface are asked again.
             if status >= 301 && status <= 308 && target.starts_with("$HF_BASE/api/") { return .Redirect { url: target.clone() } }
-            .Failed { text: hf_status_text(status, has_token) }
+            .Failed { text: hf_status_text(status, has_token, l) }
         }
-        .TimedOut => .Failed { text: "Hugging Face hat nicht rechtzeitig geantwortet." }
-        .Unreachable => .Failed { text: "Hugging Face ist nicht erreichbar." }
-        .NoCurl => .Failed { text: NOTICE_NO_CURL }
-        .CurlError { code } => .Failed { text: if code == 63 { "Die Antwort von Hugging Face ist zu gross." } else { "Die Anfrage an Hugging Face ist fehlgeschlagen (curl-Fehler $code)." } }
+        .TimedOut => .Failed { text: l.say(.HfTimedOut) }
+        .Unreachable => .Failed { text: l.say(.HfUnreachable) }
+        .NoCurl => .Failed { text: l.say(.NoticeNoCurl) }
+        .CurlError { code } => .Failed { text: if code == 63 { l.say(.HfTooLarge) } else { l.say(.HfCurlFailed).replace("{a}", "${code}") } }
     }
 }
 
-pub fn hf_status_text(status: u64, has_token: bool) -> str {
+pub fn hf_status_text(status: u64, has_token: bool, l: Language = .German) -> str {
     match status {
         // The Hub says 401 for a repo that does not exist, too.
-        401 => if has_token { "Nicht gefunden oder kein Zugriff (HTTP 401). Bitte den Namen und das Token (HF_TOKEN) prüfen." } else { "Nicht gefunden oder privat (HTTP 401). Bitte den Namen prüfen; für private Modelle ein Token eingeben oder HF_TOKEN setzen." }
-        403 => "Kein Zugriff (HTTP 403). Bei beschränkten Modellen zuerst auf huggingface.co die Bedingungen annehmen und ein Token eingeben oder HF_TOKEN setzen."
-        404 => "Modell oder Revision nicht gefunden (HTTP 404)."
-        429 => "Zu viele Anfragen an Hugging Face (HTTP 429). Bitte kurz warten."
-        _ => "Hugging Face antwortet mit einem Fehler (HTTP $status)."
+        401 => if has_token { l.say(.HfNoAccessToken) } else { l.say(.HfPrivate) }
+        403 => l.say(.HfForbidden)
+        404 => l.say(.HfNotFound)
+        429 => l.say(.HfRateLimit)
+        _ => l.say(.HfError).replace("{a}", "${status}")
     }
 }
 
 // ---- Answers ----
 
-priv fn hf_unreadable() -> HfError { HfError { text: "Die Antwort von Hugging Face ist nicht lesbar." } }
+priv fn hf_unreadable(l: Language = .German) -> HfError { HfError { text: l.say(.HfUnreadable) } }
 
-pub fn hf_parse_search(body: str) -> Vec<HfHit> fails { HfError } {
-    hf_read_search(body) catch { std.json.Bad { .. } => fail hf_unreadable() }
+pub fn hf_parse_search(body: str, l: Language = .German) -> Vec<HfHit> fails { HfError } {
+    hf_read_search(body) catch { std.json.Bad { .. } => fail hf_unreadable(l) }
 }
 
 priv fn hf_read_search(body: str) -> Vec<HfHit> fails { std.json.Bad } {
@@ -255,9 +255,9 @@ priv fn hf_read_search(body: str) -> Vec<HfHit> fails { std.json.Bad } {
 }
 
 /// The answer of `hf_repo_url`; `repo` is used when the answer does not name one.
-pub fn hf_parse_repo(body: str, repo: str) -> HfRepo fails { HfError } {
-    let found = hf_read_repo(body, repo) catch { std.json.Bad { .. } => fail hf_unreadable() }
-    if !model_is_commit(found.revision) || !model_is_safe_repo(found.repo) { fail hf_unreadable() }
+pub fn hf_parse_repo(body: str, repo: str, l: Language = .German) -> HfRepo fails { HfError } {
+    let found = hf_read_repo(body, repo, l) catch { std.json.Bad { .. } => fail hf_unreadable(l) }
+    if !model_is_commit(found.revision) || !model_is_safe_repo(found.repo) { fail hf_unreadable(l) }
     found
 }
 
@@ -266,7 +266,7 @@ priv struct HfBlob {
     size: u64
 }
 
-priv fn hf_read_repo(body: str, repo: str) -> HfRepo fails { std.json.Bad } {
+priv fn hf_read_repo(body: str, repo: str, l: Language = .German) -> HfRepo fails { std.json.Bad } {
     let root = std.json.Cursor.new(body)
     // `gated` is false or the kind of approval.
     let gated = root.opt_field("gated")?
@@ -283,13 +283,13 @@ priv fn hf_read_repo(body: str, repo: str) -> HfRepo fails { std.json.Bad } {
         revision: root.field("sha")?.as_str()?,
         gated: is_gated,
         private: root.bool_or("private", false)?,
-        files: hf_group(blobs),
+        files: hf_group(blobs, l),
     }
 }
 
 /// Puts the parts of split files together. The order is that of the names, which for the parts
 /// of one file is that of their numbers. Only what is there is walked, whatever the names claim.
-priv fn hf_group(blobs: Vec<HfBlob>) -> Vec<HfFile> {
+priv fn hf_group(blobs: Vec<HfBlob>, l: Language = .German) -> Vec<HfFile> {
     let sizes: Map<str, u64> = Map.new()
     for b in blobs { sizes.insert(b.path.clone(), b.size) }
     let names: Vec<str> = []
@@ -315,7 +315,7 @@ priv fn hf_group(blobs: Vec<HfBlob>) -> Vec<HfFile> {
         hf_group_add(mut found[at], path, size)
     }
     let out: Vec<HfFile> = []
-    for g in found { out.push(hf_file(g)) }
+    for g in found { out.push(hf_file(g, l)) }
     out
 }
 
@@ -337,7 +337,7 @@ priv fn hf_group_add(mut g: HfGroup, path: str, size: u64) {
     }
 }
 
-priv fn hf_file(g: HfGroup) -> HfFile {
+priv fn hf_file(g: HfGroup, l: Language = .German) -> HfFile {
     let parts = g.name.split("/")
     let last = std.text.ascii_lower_str(parts[parts.len() - 1])
     let safe = true
@@ -345,17 +345,17 @@ priv fn hf_file(g: HfGroup) -> HfFile {
         if !model_is_safe_path(f) { safe = false }
     }
     let note = if g.total > MODEL_FILES_MAX {
-        "Zu viele Teile (${g.total}, höchstens $MODEL_FILES_MAX)."
+        l.say(.TooManyParts).replace("{a}", "${g.total}").replace("{b}", "${MODEL_FILES_MAX}")
     } else if g.files.len() != g.total {
-        "Unvollständig: ${g.files.len()} von ${g.total} Teilen vorhanden."
+        l.say(.PartsMissing).replace("{a}", "${g.files.len()}").replace("{b}", "${g.total}")
     } else if last.contains("mmproj") {
-        "Zusatz für Bilder (mmproj), kein eigenständiges Modell."
+        l.say(.Mmproj)
     } else if last.contains("imatrix") {
-        "Messdaten zum Quantisieren (imatrix), kein Modell."
+        l.say(.Imatrix)
     } else if !safe {
-        "Der Dateiname enthält unerlaubte Zeichen."
+        l.say(.FileNameBad)
     } else if !g.sizes_known {
-        "Die Grösse ist unbekannt."
+        l.say(.SizeUnknown)
     } else {
         ""
     }

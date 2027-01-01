@@ -246,7 +246,7 @@ pub fn step(mut s: Session, mut jobs: Jobs, move cmd: Command) needs { std.sys.P
         .StopContainer { id } => on_each_app(mut s, mut jobs) { mut _s, mut t => ask_single_stop(mut t, id) }
         .Tick => {
             collect_keys(mut s, mut jobs, wall_s)
-            launch_keys(mut jobs, now_ns)
+            launch_keys(mut jobs, now_ns, s.lang)
             jobs.track.key_count = jobs.keys.count
             collect(mut s, mut jobs, now_ns, wall_s)
             collect_models(mut s, mut jobs, now_ns)
@@ -356,7 +356,7 @@ priv fn server_url(jobs: Jobs) -> str {
 
 pub fn start_server(mut s: Session, mut jobs: Jobs, now_ns: u64) needs { std.sys.Env } {
     if s.stopping {
-        s.notice = NOTICE_STOPPING
+        s.notice = s.lang.say(.NoticeStopping)
         return
     }
     if s.starting || s.deploying || s.status is .Ready { return }
@@ -367,7 +367,7 @@ pub fn start_server(mut s: Session, mut jobs: Jobs, now_ns: u64) needs { std.sys
     }
     // An old deploy error would hide why this start is refused.
     s.deploy_error = ""
-    let refusal = key_refusal(jobs.keys)
+    let refusal = key_refusal(jobs.keys, s.lang)
     if !refusal.is_empty() {
         s.wake_error = refusal
         return
@@ -394,7 +394,7 @@ pub fn stop_server(mut s: Session, mut jobs: Jobs, app: str, now_ns: u64) needs 
     // A deploy under way would bring the app back.
     if jobs.deploy.is_some() && jobs.deploy_app == app {
         stop_deploy(mut s, mut jobs, app, now_ns)
-        on_app(mut s, mut jobs, app) { mut s, mut _t => s.deploy_error = DEPLOY_CANCELLED_BY_STOP }
+        on_app(mut s, mut jobs, app) { mut s, mut _t => s.deploy_error = s.lang.say(.DeployCancelledByStop) }
     }
     if jobs.logs_app == app { drop_child(mut jobs.logs) }
     // A list from before Stop could be out of date.
@@ -436,11 +436,11 @@ priv fn send_chat(mut s: Session, mut jobs: Jobs, text: str, now_ns: u64) needs 
     s.deploy_error = ""
     if !s.stopping && !jobs.keys.loaded && active_key(jobs.keys).is_none() {
         // The window keeps the text for the next try.
-        s.wake_error = NOTICE_KEY_LOADING
+        s.wake_error = s.lang.say(.NoticeKeyLoading)
         return
     }
     // A request during a stop would wake the server again.
-    let refusal = if s.stopping { NOTICE_STOPPING } else { key_refusal(jobs.keys) }
+    let refusal = if s.stopping { s.lang.say(.NoticeStopping) } else { key_refusal(jobs.keys, s.lang) }
     if !refusal.is_empty() {
         s.chat.push(Line { role: .User, text: text.clone() })
         s.chat.push(Line { role: .Failure, text: refusal.clone() })
@@ -460,7 +460,7 @@ priv fn launch_chat(mut s: Session, mut jobs: Jobs, now_ns: u64) needs { std.sys
     let .Some(key) = active_key(jobs.keys) else {
         // It was removed while the message waited for the app list.
         refuse_waiting(mut s, mut jobs.track)
-        s.wake_error = NOTICE_NO_KEY
+        s.wake_error = s.lang.say(.NoticeNoKey)
         return
     }
     jobs.track.context = s.model.context
@@ -481,11 +481,11 @@ pub fn start_deploy(mut s: Session, mut jobs: Jobs, app: str, id: str, context: 
     let dir = find_project(dirs) ?? ""
     let wanted = std.sys.Env.var("LLM_CONTEXT") ?? ""
     if jobs.deploy.is_some() {
-        problem = "Es wird gerade die App ${jobs.deploy_app} bereitgestellt. Bitte warten, bis das fertig ist."
+        problem = s.lang.say(.DeployBusy).replace("{a}", "${jobs.deploy_app}")
     } else if configured_context(wanted, context).is_none() {
-        problem = CONTEXT_REFUSED
+        problem = s.lang.say(.ContextRefused)
     } else if dir.is_empty() {
-        problem = no_project_text(dirs)
+        problem = no_project_text(dirs, s.lang)
     }
     on_app(mut s, mut jobs, app) { mut s, mut t =>
         if problem.is_empty() { begin_deploy(mut s, mut t, now_ns) } else { s.deploy_error = problem.clone() }
@@ -542,7 +542,7 @@ priv fn collect_deploy(mut s: Session, mut jobs: Jobs, now_ns: u64, wall_s: i64)
         note_deploy_ended(mut jobs, app, r, wall_s)
         if r is .Exited { code: 0, .. } && app == jobs.track.app { note_deployed(mut jobs.keys, wall_s) }
     } else if jobs.deploy.is_some() {
-        let line = last_line(jobs.deploy, "")
+        let line = last_line(jobs.deploy, "", s.lang)
         on_app(mut s, mut jobs, app) { mut s, mut _t => s.deploy_line = line.clone() }
     }
 }
@@ -551,7 +551,7 @@ priv fn collect_deploy(mut s: Session, mut jobs: Jobs, now_ns: u64, wall_s: i64)
 priv fn open_usage(mut s: Session, p: Programs) needs { std.sys.Process, std.sys.Env } {
     let argv = p.browser.clone()
     argv.push("https://modal.com/settings/usage")
-    if launch_detached(argv).is_some() { s.notice = NOTICE_NO_BROWSER }
+    if launch_detached(argv).is_some() { s.notice = s.lang.say(.NoticeNoBrowser) }
 }
 
 /// Starts a program that outlives this app, or says why it could not.
@@ -585,7 +585,7 @@ priv fn collect(mut s: Session, mut jobs: Jobs, now_ns: u64, wall_s: i64) needs 
     if poll_child(mut jobs.single) is .Some(r) {
         let app = jobs.single_app.clone()
         let id = jobs.single_id.clone()
-        on_app(mut s, mut jobs, app) { mut _s, mut t => on_single_stop(mut t, id, r, now_ns, wall_s) }
+        on_app(mut s, mut jobs, app) { mut w, mut t => on_single_stop(mut t, id, r, now_ns, wall_s, w.lang) }
     }
     if poll_child(mut jobs.list) is .Some(r) {
         jobs.held = .Some(r)
@@ -603,7 +603,7 @@ priv fn collect(mut s: Session, mut jobs: Jobs, now_ns: u64, wall_s: i64) needs 
         if id.is_empty() {
             take_app_stop(mut s, mut jobs, app, r, now_ns)
         } else {
-            on_app(mut s, mut jobs, app) { mut _s, mut t => on_stop(mut t, id, r, now_ns) }
+            on_app(mut s, mut jobs, app) { mut w, mut t => on_stop(mut t, id, r, now_ns, w.lang) }
         }
     }
     if poll_child(mut jobs.url) is .Some(r) {
@@ -617,7 +617,7 @@ priv fn collect(mut s: Session, mut jobs: Jobs, now_ns: u64, wall_s: i64) needs 
     collect_deploy(mut s, mut jobs, now_ns, wall_s)
     if s.starting && now_ns >= after(jobs.track.start_began_ns, START_LIMIT_S) {
         s.starting = false
-        s.wake_error = NOTICE_START_LIMIT
+        s.wake_error = s.lang.say(.NoticeStartLimit)
     }
     // Every further request would keep the server awake.
     if !s.starting { drop_child(mut jobs.health) }
@@ -625,7 +625,7 @@ priv fn collect(mut s: Session, mut jobs: Jobs, now_ns: u64, wall_s: i64) needs 
     on_each_app(mut s, mut jobs) { mut s, mut t =>
         if s.stopping && no_stop && is_stop_hopeless(t, now_ns) { on_stop_hopeless(mut s, mut t, now_ns) }
         expire_guard(mut s, mut t, now_ns)
-        expire_single_stops(mut t, now_ns)
+        expire_single_stops(mut t, now_ns, s.lang)
     }
 }
 
@@ -648,7 +648,7 @@ priv fn retry_chat(mut s: Session, mut jobs: Jobs, now_ns: u64) needs { std.sys.
     if now_ns < at || jobs.chat.is_some() || s.stopping || s.deploying || server_url(jobs).is_empty() { return }
     if active_key(jobs.keys).is_none() {
         // It was removed meanwhile.
-        if jobs.keys.loaded { fail_chat(mut s, mut jobs.track, NOTICE_NO_KEY) }
+        if jobs.keys.loaded { fail_chat(mut s, mut jobs.track, s.lang.say(.NoticeNoKey)) }
         return
     }
     launch_chat(mut s, mut jobs, now_ns)
@@ -697,7 +697,7 @@ priv fn launch_due(mut s: Session, mut jobs: Jobs, now_ns: u64, wall_s: i64) nee
     if s.starting && jobs.keys.loaded && active_key(jobs.keys).is_none() {
         // It was removed during the start.
         s.starting = false
-        s.wake_error = NOTICE_NO_KEY
+        s.wake_error = s.lang.say(.NoticeNoKey)
         drop_child(mut jobs.health)
     }
     if s.starting && ready && jobs.health.is_none() && now_ns >= jobs.track.next_health_ns {
@@ -808,7 +808,7 @@ priv fn launch_stop(mut s: Session, mut jobs: Jobs, now_ns: u64) needs { std.sys
     jobs.stop_app = app.clone()
     jobs.stop_id = id.clone()
     if launch_modal(mut jobs.stop, jobs.programs, stop_args(id)) is .Some(failed) {
-        on_app(mut s, mut jobs, app) { mut _s, mut t => on_stop(mut t, id, failed, now_ns) }
+        on_app(mut s, mut jobs, app) { mut w, mut t => on_stop(mut t, id, failed, now_ns, w.lang) }
     }
 }
 
@@ -826,7 +826,7 @@ priv fn launch_single_stop(mut s: Session, mut jobs: Jobs, now_ns: u64, wall_s: 
     jobs.single_app = app.clone()
     jobs.single_id = id.clone()
     if launch_modal(mut jobs.single, jobs.programs, stop_args(id)) is .Some(failed) {
-        on_app(mut s, mut jobs, app) { mut _s, mut t => on_single_stop(mut t, id, failed, now_ns, wall_s) }
+        on_app(mut s, mut jobs, app) { mut w, mut t => on_single_stop(mut t, id, failed, now_ns, wall_s, w.lang) }
     }
 }
 
@@ -891,8 +891,8 @@ priv fn poll_within(mut slot: Option<Proc>, wait_ns: u64, take: |mut std.bytes.B
 pub fn child_pid(slot: Option<Proc>) -> u32 { if slot is .Some(p) { p.child.pid() } else { 0 } }
 
 /// The last line that a running command has printed, unless `secret` is in its output.
-pub fn last_line(slot: Option<Proc>, secret: str) -> str {
-    if slot is .Some(p) { tail_text(without_key(std.text.from_utf8_lossy(p.out), secret), 1) } else { "" }
+pub fn last_line(slot: Option<Proc>, secret: str, l: Language = .German) -> str {
+    if slot is .Some(p) { tail_text(without_key(std.text.from_utf8_lossy(p.out), secret, l), 1) } else { "" }
 }
 
 /// Only the kind is kept: the text of an error must not end up in the window.

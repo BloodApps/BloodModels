@@ -21,10 +21,10 @@ fn draw_kpis(s: Session, mut v: ui.View<Msg>) {
     let b = s.billing
     let uptime = uptime_text(s)
     v.row("kpis", ui.Box { gap: 8.0 }) { mut v =>
-        kpi("status", "Status", status_text(s), badge_color(s), ui.FACE_MEDIUM, uptime, mut v)
-        kpi("today", "Kosten heute", usd_or_dash(b.today_loaded, b.today_usd), ink(), ui.FACE_TABULAR_MONO, "Sitzung ≈ ${money_text(session_cost(s))} USD", mut v)
-        kpi("month", "Kosten diesen Monat", usd_or_dash(b.loaded, b.month_metered_usd), ink(), ui.FACE_TABULAR_MONO, "Zu bezahlen: ${usd_or_dash(b.loaded, b.month_billed_usd)}", mut v)
-        kpi("credit", "Restguthaben", usd_or_dash(b.loaded, b.credits_left_usd), ink(), ui.FACE_TABULAR_MONO, "Berechnet (von ${money_text(b.credits_included_usd)})", mut v)
+        kpi("status", s.lang.say(.StatusWord), status_text(s), badge_color(s), ui.FACE_MEDIUM, uptime, mut v)
+        kpi("today", s.lang.say(.CostToday), usd_or_dash(b.today_loaded, b.today_usd), ink(), ui.FACE_TABULAR_MONO, s.lang.say(.SessionCost).replace("{a}", "${money_text(session_cost(s))}"), mut v)
+        kpi("month", s.lang.say(.CostMonth), usd_or_dash(b.loaded, b.month_metered_usd), ink(), ui.FACE_TABULAR_MONO, s.lang.say(.ToPay).replace("{a}", "${usd_or_dash(b.loaded, b.month_billed_usd)}"), mut v)
+        kpi("credit", s.lang.say(.CreditLeft), usd_or_dash(b.loaded, b.credits_left_usd), ink(), ui.FACE_TABULAR_MONO, s.lang.say(.Calculated).replace("{a}", "${money_text(b.credits_included_usd)}"), mut v)
     }
 }
 
@@ -44,7 +44,7 @@ fn draw_chat(app: App, mut v: ui.View<Msg>) {
             let st = panel(ui.Insets.all(14.0), mut v)
             v.scroll("live", ui.Box { w: .Fixed { pt: 260.0 }, h: .Fill, gap: 10.0, style: st }) { mut v =>
                 heading("title", "Live", 15.0, mut v)
-                stacked("requests", request_facts(s.metrics), mut v)
+                stacked("requests", request_facts(s.metrics, app.session.lang), mut v)
             }
         }
     }
@@ -107,7 +107,7 @@ pub fn measure_chat(mut app: App, w: ui.Scene<Msg>) -> bool {
 fn draw_log(app: App, width: f32, mut v: ui.View<Msg>) {
     let s = app.session
     if s.chat.is_empty() {
-        caption("empty", "Noch keine Nachrichten. Schreibe unten eine Nachricht an das Modell; die neueste steht jeweils zuunterst.", mut v)
+        caption("empty", app.session.lang.say(.NoMessages), mut v)
     }
     for i in 0..s.chat.len() {
         if s.chat.get_view(i) is .Some(message) {
@@ -130,12 +130,12 @@ fn draw_log(app: App, width: f32, mut v: ui.View<Msg>) {
                         }
                         let thought = !message.reasoning.is_empty()
                         let open = thought && app.open_thoughts.contains(i)
-                        let w = bubble_width(message, answer, open, width, mut v)
+                        let w = bubble_width(message, answer, open, width, mut v, app.session.lang)
                         v.col("bubble", ui.Box { w: .Fixed { pt: w }, gap: 4.0, style: bubble }) { mut v =>
                             let head = v.style(ui.Style { color: .Some(who), font: ui.Font.sized(12.0, ui.FACE_MEDIUM) })
-                            v.text("who", role_name(message.role), head)
+                            v.text("who", role_name(message.role, app.session.lang), head)
                             if thought {
-                                thought_toggle(i, open, mut v)
+                                thought_toggle(i, open, mut v, app.session.lang)
                                 if open { draw_thought(message.reasoning, mut v) }
                             }
                             if answer is .Some(laid) {
@@ -143,7 +143,7 @@ fn draw_log(app: App, width: f32, mut v: ui.View<Msg>) {
                             } else if !message.text.is_empty() {
                                 line("line", message.text, mut v)
                             } else if !arriving {
-                                caption("no-answer", "Keine Antwort erhalten.", mut v)
+                                caption("no-answer", app.session.lang.say(.NoAnswer), mut v)
                             }
                         }
                     }
@@ -159,13 +159,11 @@ fn draw_log(app: App, width: f32, mut v: ui.View<Msg>) {
     }
 }
 
-const SHOW_THOUGHT: str = "Gedankengang anzeigen"
-const HIDE_THOUGHT: str = "Gedankengang ausblenden"
 // Padding and border of the toggle, left and right.
 const TOGGLE_EDGE: f32 = 16.0
 
 // Small, so that it reads as an extra to the answer.
-fn thought_toggle(index: u64, open: bool, mut v: ui.View<Msg>) {
+fn thought_toggle(index: u64, open: bool, mut v: ui.View<Msg>, l: Language = .German) {
     let st = v.style(ui.Style {
         color: .Some(faint())
         hover_color: .Some(ink())
@@ -179,7 +177,7 @@ fn thought_toggle(index: u64, open: bool, mut v: ui.View<Msg>) {
         pad: pad(6.0, 3.0)
         font: ui.Font.aligned(12.0, ui.FACE_MEDIUM, .Left)
     })
-    v.button_box("toggle", if open { HIDE_THOUGHT } else { SHOW_THOUGHT }, .Hug, .Hug, st, .ToggleThought { index })
+    v.button_box("toggle", if open { l.say(.HideThought) } else { l.say(.ShowThought) }, .Hug, .Hug, st, .ToggleThought { index })
 }
 
 fn draw_thought(reasoning: str, mut v: ui.View<Msg>) {
@@ -202,12 +200,12 @@ fn most_width(width: f32) -> f32 { std.num.max(width * BUBBLE_SHARE, 160.0) }
 
 // As wide as its text needs, but never so wide that the other side is no longer visible. An open
 // thought is not measured: it takes the full width.
-fn bubble_width(message: Line, answer: Option<Laid>, open: bool, width: f32, mut v: ui.View<Msg>) -> f32 {
+fn bubble_width(message: Line, answer: Option<Laid>, open: bool, width: f32, mut v: ui.View<Msg>, l: Language = .German) -> f32 {
     let most = most_width(width)
     if open { return most }
     // Room for the toggle, under either of its labels.
     let least: f32 = 90.0
-    if !message.reasoning.is_empty() { least = v.measure_text(HIDE_THOUGHT, ui.Font.sized(12.0, ui.FACE_MEDIUM)) + TOGGLE_EDGE }
+    if !message.reasoning.is_empty() { least = v.measure_text(l.say(.HideThought), ui.Font.sized(12.0, ui.FACE_MEDIUM)) + TOGGLE_EDGE }
     if answer is .Some(laid) { return std.num.clamp(laid.width + BUBBLE_EDGE, least + 28.0, most) }
     if message.text.len() > 400 { return most }
     let widest = least
@@ -218,14 +216,14 @@ fn bubble_width(message: Line, answer: Option<Laid>, open: bool, width: f32, mut
 fn draw_input(app: App, mut v: ui.View<Msg>) {
     v.row("input", ui.Box { gap: 8.0, align: .Center }) { mut v =>
         let boxed = field_style(surface(), mut v)
-        v.field("draft", "Nachricht", app.draft, ui.FieldSpec { h: .Fixed { pt: 38.0 }, style: boxed }) { move text => Msg.Draft { text } }
+        v.field("draft", app.session.lang.say(.Message), app.draft, ui.FieldSpec { h: .Fixed { pt: 38.0 }, style: boxed }) { move text => Msg.Draft { text } }
         v.on_key(ui.KeyIn.Enter, ui.Mods {}, Msg.Send)
         // «Abbrechen» stands beside «Senden», never in its place: a double click must not cancel.
         if app.session.sending {
-            button("cancel", "Abbrechen", .Secondary, .Fixed { pt: 110.0 }, .CancelChat, mut v)
-            v.col("send-off", ui.Box { w: .Fixed { pt: 100.0 } }) { mut v => off_box("off", "Senden", mut v) }
+            button("cancel", app.session.lang.say(.Cancel), .Secondary, .Fixed { pt: 110.0 }, .CancelChat, mut v)
+            v.col("send-off", ui.Box { w: .Fixed { pt: 100.0 } }) { mut v => off_box("off", app.session.lang.say(.Send), mut v) }
         } else {
-            button("send", "Senden", .Primary, .Fixed { pt: 100.0 }, .Send, mut v)
+            button("send", app.session.lang.say(.Send), .Primary, .Fixed { pt: 100.0 }, .Send, mut v)
         }
     }
 }
@@ -234,14 +232,14 @@ fn draw_status(s: Session, mut v: ui.View<Msg>) {
     v.scroll("status", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
         draw_running(s, mut v)
         card("server", mut v) { mut v =>
-            heading("title", "Server", 15.0, mut v)
+            heading("title", s.lang.say(.ServerTitle), 15.0, mut v)
             fact_rows(server_facts(s), mut v)
-            caption("note", "Die Schätzung ist Container-Laufzeit mal Stundensatz (${rate_source(s)}). Zur Laufzeit zählt auch die Zeit vor dem Öffnen des Fensters.", mut v)
+            caption("note", s.lang.say(.EstimateNote).replace("{a}", "${rate_source(s)}"), mut v)
         }
         card("requests", mut v) { mut v =>
-            heading("title", "Anfragen und Tokens", 15.0, mut v)
-            fact_rows(request_facts(s.metrics), mut v)
-            caption("note", "Nur für diese Sitzung. Dafür wird keine zusätzliche Anfrage gestellt.", mut v)
+            heading("title", s.lang.say(.RequestsTokens), 15.0, mut v)
+            fact_rows(request_facts(s.metrics, s.lang), mut v)
+            caption("note", s.lang.say(.SessionOnly), mut v)
         }
     }
 }
@@ -253,7 +251,7 @@ fn draw_usage(s: Session, mut v: ui.View<Msg>) {
     v.scroll("usage", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
         draw_running(s, mut v)
         card("credit", mut v) { mut v =>
-            caption("title", "Restguthaben (berechnet)", mut v)
+            caption("title", s.lang.say(.CreditLeftCalculated), mut v)
             heading("left", usd_or_dash(b.loaded, b.credits_left_usd), 26.0, mut v)
             let share = if b.loaded && b.credits_included_usd > 0.0 { b.credits_left_usd / b.credits_included_usd } else { 0.0 }
             let filled = std.num.clamp(share, 0.0, 1.0)
@@ -262,21 +260,21 @@ fn draw_usage(s: Session, mut v: ui.View<Msg>) {
                 let front = v.style(ui.Style { bg: .Some(accent()), radius: 4.0 })
                 v.rect("fill", ui.Box { w: .Fixed { pt: track * ratio(filled) }, h: .Fixed { pt: 8.0 }, style: front })
             }
-            line("used", credits_used_text(b), mut v)
-            caption("state", billing_state_text(b), mut v)
+            line("used", credits_used_text(b, s.lang), mut v)
+            caption("state", billing_state_text(b, s.lang), mut v)
             if !b.error.is_empty() { colored("error", b.error, danger_ink(), mut v) }
-            caption("lag", "Die Abrechnungsdaten von Modal können verzögert sein.", mut v)
+            caption("lag", s.lang.say(.BillingLag), mut v)
         }
         card("spend", mut v) { mut v =>
-            heading("title", "Verbrauch", 15.0, mut v)
-            fact_rows(spend_facts(b), mut v)
+            heading("title", s.lang.say(.UsageTitle), 15.0, mut v)
+            fact_rows(spend_facts(b, s.lang), mut v)
         }
         card("apps", mut v) { mut v =>
-            heading("title", "Dieser Monat nach App", 15.0, mut v)
+            heading("title", s.lang.say(.MonthByApp), 15.0, mut v)
             fact_rows(usage_facts(b.month_by_app), mut v)
         }
         card("resources", mut v) { mut v =>
-            heading("title", "Heute nach Ressource", 15.0, mut v)
+            heading("title", s.lang.say(.TodayByResource), 15.0, mut v)
             fact_rows(today_resource_facts(b), mut v)
         }
     }
@@ -294,7 +292,7 @@ fn draw_settings(app: App, mut v: ui.View<Msg>) {
     let all = settings(app)
     v.scroll("settings", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
         draw_key_card(app, mut v)
-        caption("how", "Die folgenden Werte sind nur zur Ansicht. Ändern: die Umgebungsvariable vor dem Start des Dashboards setzen und es neu starten.", mut v)
+        caption("how", app.session.lang.say(.SettingsReadOnly), mut v)
         for i in 0..all.len() {
             if all.get_view(i) is .Some(item) {
                 let st = panel(ui.Insets.all(14.0), mut v)

@@ -42,7 +42,7 @@ pub struct Billing {
     pub today_usd: f64
     pub month_by_app: Vec<Usage>       // largest first
     pub today_by_resource: Vec<Usage>  // largest first
-    pub error: str               // German sentence, empty if fine
+    pub error: str               // one sentence, empty if fine
 }
 
 @derive(Copy, Eq)
@@ -315,7 +315,7 @@ pub struct Session {
     pub deploy_error: str        // why the last deploy failed or ended, possibly several lines
     pub wake_error: str          // why the last start or message failed; stays until the next one
     pub returned_draft: str      // a message refused before it was sent; the window takes it back
-    pub notice: str              // one German status sentence, may be empty
+    pub notice: str              // one status sentence, may be empty
     pub run_seconds: u64         // container running time seen by this app
     pub cost_usd: f64            // estimate, each container with the price of its GPU
     pub usd_per_hour: f64        // of the running container, else of the active model's GPU
@@ -334,6 +334,7 @@ pub struct Session {
     pub containers: Vec<RunningContainer> = []  // of all watched apps, the active one first
     pub containers_stale: bool = false  // the last look for one of them failed: the list is older
     pub containers_unsure: u64 = 0      // more that are the server or a download, not in `containers`
+    pub lang: Language = .German        // of the texts; set from the system's before the first step
 }
 
 pub enum Command {

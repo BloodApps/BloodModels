@@ -59,14 +59,16 @@ pub fn new_track(app: str) -> Track {
 }
 
 /// Starts to watch an app. It takes part in lists that are under way: they name every app.
-priv fn new_watch(app: str, beside: Track, now_ns: u64) -> Watch {
+priv fn new_watch(app: str, beside: Track, now_ns: u64, l: Language) -> Watch {
     let t = new_track(app)
     t.list_began_ns = beside.list_began_ns
     t.next_list_ns = beside.next_list_ns
     t.apps_began_ns = beside.apps_began_ns
     t.next_apps_ns = now_ns
     t.key_count = beside.key_count
-    Watch { s: session_with(DEFAULT_CREDITS_USD, .None), t }
+    let s = session_with(DEFAULT_CREDITS_USD, .None)
+    s.lang = l
+    Watch { s: move s, t }
 }
 
 pub fn entry_of(list: ModelList, id: str) -> Option<ModelEntry> {
@@ -84,13 +86,13 @@ pub fn is_alive(s: Session, t: Track) -> bool {
 /// Why the app may not be let go, empty if it may.
 pub fn alive_reason(s: Session, t: Track) -> str {
     let app = t.app
-    if s.stopping { return "Die App $app wird gerade gestoppt. Bitte das Ende abwarten." }
-    if s.deploying { return "Die App $app wird gerade bereitgestellt. Bitte das Ende abwarten oder abbrechen." }
-    if !t.unsure.is_empty() { return "Unter dem Namen $app laufen Container, deren Zuordnung unklar ist. Bitte zuerst stoppen oder ihr Ende abwarten." }
-    if has_containers(t) || t.served_ns.is_some() { return "Die App $app läuft noch. Bitte zuerst stoppen und das Ende abwarten." }
-    if t.woken_ns.is_some() { return "Die App $app wurde vor Kurzem geweckt und startet vielleicht noch. Bitte zuerst stoppen." }
-    if t.guard_until_ns.is_some() { return "Die App $app wurde gerade gestoppt. Bis 5 Minuten danach werden Nachzügler noch gestoppt; erst dann geht es." }
-    if !t.listed { return "Ob die App $app noch läuft, ist noch nicht bekannt. Bitte in einem Moment nochmals versuchen." }
+    if s.stopping { return s.lang.say(.AppStopping).replace("{a}", "${app}") }
+    if s.deploying { return s.lang.say(.AppDeploying).replace("{a}", "${app}") }
+    if !t.unsure.is_empty() { return s.lang.say(.AppUnsure).replace("{a}", "${app}") }
+    if has_containers(t) || t.served_ns.is_some() { return s.lang.say(.AppStillRuns).replace("{a}", "${app}") }
+    if t.woken_ns.is_some() { return s.lang.say(.AppJustWoken).replace("{a}", "${app}") }
+    if t.guard_until_ns.is_some() { return s.lang.say(.AppJustStopped).replace("{a}", "${app}") }
+    if !t.listed { return s.lang.say(.AppNotListedYet).replace("{a}", "${app}") }
     ""
 }
 
@@ -115,7 +117,7 @@ priv fn swap_apps(mut a: Watch, mut s: Session, mut t: Track) {
 /// their answers nor the wait for its start mean anything for the new one.
 pub fn switch_app(mut s: Session, mut t: Track, mut others: Vec<Watch>, app: str, now_ns: u64) {
     if s.sending && !t.chat_waits {
-        s.chat.push(Line { role: .Failure, text: CHAT_SWITCHED })
+        s.chat.push(Line { role: .Failure, text: s.lang.say(.ChatSwitched) })
         s.metrics.failures += 1
     }
     refuse_waiting(mut s, mut t)
@@ -132,7 +134,7 @@ pub fn switch_app(mut s: Session, mut t: Track, mut others: Vec<Watch>, app: str
             break
         }
     }
-    let w = move next ?? new_watch(app, t, now_ns)
+    let w = move next ?? new_watch(app, t, now_ns, s.lang)
     swap_apps(mut w, mut s, mut t)
     others.push(move w)
 }
@@ -164,7 +166,7 @@ pub fn apply_list(mut s: Session, mut t: Track, mut others: Vec<Watch>, move lis
         for w in others {
             if w.t.app == app { known = true }
         }
-        if !known { others.push(new_watch(app, t, now_ns)) }
+        if !known { others.push(new_watch(app, t, now_ns, s.lang)) }
     }
     others.retain { w => apps.contains(w.t.app) || is_alive(w.s, w.t) }
     apply_rate(mut s)
@@ -256,7 +258,7 @@ pub fn on_url(mut s: Session, mut t: Track, r: JobResult, now_ns: u64) {
 pub fn refuse_without_url(mut s: Session, mut t: Track) {
     if !s.starting && !t.chat_waits { return }
     refuse_waiting(mut s, mut t)
-    s.wake_error = NOTICE_NO_URL
+    s.wake_error = s.lang.say(.NoticeNoUrl)
 }
 
 // ---- Files in the volume ----
@@ -449,9 +451,9 @@ pub fn unlisted_entry(app: str) -> ModelEntry {
 /// An entry for a chosen file, with free names and the GPU of `model_pick`; without a GPU
 /// if it fits on none, as the largest are too expensive to be chosen unasked. `bytes` is
 /// `HfFile.size`. The user may change everything before `Add`.
-pub fn propose_entry(m: ModelsState, repo: str, revision: str, files: Vec<str>, bytes: u64) -> ModelEntry {
+pub fn propose_entry(m: ModelsState, repo: str, revision: str, files: Vec<str>, bytes: u64, l: Language = .German) -> ModelEntry {
     let entry = model_suggest(m.list, repo, revision, files)
-    if bytes > 0 { entry.gpu = model_pick_gpu(bytes, entry.context, m.rates) ?? "" }
+    if bytes > 0 { entry.gpu = model_pick_gpu(bytes, entry.context, m.rates, l) ?? "" }
     entry
 }
 
@@ -461,24 +463,24 @@ pub struct ModelPreset {
     pub bytes: u64
 }
 
-pub fn model_presets() -> Vec<ModelPreset> {
+pub fn model_presets(l: Language = .German) -> Vec<ModelPreset> {
     [
-        preset("qwen3.5-9b", "Qwen3.5 9B", "unsloth/Qwen3.5-9B-GGUF", "3885219b6810b007914f3a7950a8d1b469d598a5", ["Qwen3.5-9B-Q4_K_M.gguf"], 5_680_522_464, 65_536),
-        preset("gpt-oss-20b", "gpt-oss 20B", "ggml-org/gpt-oss-20b-GGUF", "41e8a94d15d62070b36cf4553a0250717ecf46b8", ["gpt-oss-20b-MXFP4.gguf"], 12_109_566_624, 32_768),
-        preset("qwen3.8-27b", "Qwen3.8 27B", "unsloth/Qwen3.8-27B-GGUF", "4af51b3542f775b0a8e4b310bfb3f17e01c306c9", ["Qwen3.8-27B-UD-Q4_K_M.gguf"], 16_564_259_744, 65_536),
-        preset("gemma-4-31b", "Gemma 4 31B", "unsloth/gemma-4-31B-it-GGUF", "c1ac76e99d5513b141e8adde7288b85c3f9c32ec", ["gemma-4-31B-it-Q4_K_M.gguf"], 18_323_733_440, 65_536),
+        preset("qwen3.5-9b", "Qwen3.5 9B", "unsloth/Qwen3.5-9B-GGUF", "3885219b6810b007914f3a7950a8d1b469d598a5", ["Qwen3.5-9B-Q4_K_M.gguf"], 5_680_522_464, 65_536, l),
+        preset("gpt-oss-20b", "gpt-oss 20B", "ggml-org/gpt-oss-20b-GGUF", "41e8a94d15d62070b36cf4553a0250717ecf46b8", ["gpt-oss-20b-MXFP4.gguf"], 12_109_566_624, 32_768, l),
+        preset("qwen3.8-27b", "Qwen3.8 27B", "unsloth/Qwen3.8-27B-GGUF", "4af51b3542f775b0a8e4b310bfb3f17e01c306c9", ["Qwen3.8-27B-UD-Q4_K_M.gguf"], 16_564_259_744, 65_536, l),
+        preset("gemma-4-31b", "Gemma 4 31B", "unsloth/gemma-4-31B-it-GGUF", "c1ac76e99d5513b141e8adde7288b85c3f9c32ec", ["gemma-4-31B-it-Q4_K_M.gguf"], 18_323_733_440, 65_536, l),
         preset("qwen3-coder-next", "Qwen3 Coder Next 80B", "Qwen/Qwen3-Coder-Next-GGUF", "b82fb7382639d97b38fa7672e526c760c2fb358e", [
             "Qwen3-Coder-Next-Q4_K_M/Qwen3-Coder-Next-Q4_K_M-00001-of-00004.gguf",
             "Qwen3-Coder-Next-Q4_K_M/Qwen3-Coder-Next-Q4_K_M-00002-of-00004.gguf",
             "Qwen3-Coder-Next-Q4_K_M/Qwen3-Coder-Next-Q4_K_M-00003-of-00004.gguf",
             "Qwen3-Coder-Next-Q4_K_M/Qwen3-Coder-Next-Q4_K_M-00004-of-00004.gguf",
-        ], 48_410_992_032, 65_536),
+        ], 48_410_992_032, 65_536, l),
     ]
 }
 
-priv fn preset(id: str, name: str, repo: str, revision: str, files: Vec<str>, bytes: u64, context: u64) -> ModelPreset {
+priv fn preset(id: str, name: str, repo: str, revision: str, files: Vec<str>, bytes: u64, context: u64, l: Language = .German) -> ModelPreset {
     ModelPreset {
-        entry: ModelEntry { id: id.clone(), name: name.clone(), app: id.replace(".", "-"), repo: repo.clone(), revision: revision.clone(), files: files.clone(), gpu: model_pick_gpu(bytes, context, GpuRates {}) ?? "L40S", context, scaledown: 120 },
+        entry: ModelEntry { id: id.clone(), name: name.clone(), app: id.replace(".", "-"), repo: repo.clone(), revision: revision.clone(), files: files.clone(), gpu: model_pick_gpu(bytes, context, GpuRates {}, l) ?? "L40S", context, scaledown: 120 },
         bytes,
     }
 }

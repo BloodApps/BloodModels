@@ -91,15 +91,15 @@ pub struct ModelsPage {
 
 // ---- What a row says and offers ----
 
-pub fn row_status_text(row: ModelRow) -> str {
-    if row.stopping { return "Wird gestoppt …" }
-    if row.deploying { return "Wird bereitgestellt …" }
+pub fn row_status_text(row: ModelRow, l: Language = .German) -> str {
+    if row.stopping { return l.say(.Stopping) }
+    if row.deploying { return l.say(.Deploying) }
     match row.status {
-        .Unknown => "Unbekannt"
-        .NotDeployed => "Nicht bereitgestellt"
-        .Off => if row.starting { "Startet" } else if row.woken { "Wurde geweckt" } else { "Aus" }
-        .Starting => "Startet"
-        .Ready => "Bereit"
+        .Unknown => l.say(.StateUnknown)
+        .NotDeployed => l.say(.StateNotDeployed)
+        .Off => if row.starting { l.say(.StateStarting) } else if row.woken { l.say(.StateWoken) } else { l.say(.StateOff) }
+        .Starting => l.say(.StateStarting)
+        .Ready => l.say(.StateReady)
     }
 }
 
@@ -128,8 +128,8 @@ pub fn session_cost(s: Session) -> f64 {
     total
 }
 
-pub fn price_text(price: Option<f64>) -> str {
-    if price is .Some(usd) { "≈ ${money_text(usd)} USD/h" } else { "Preis noch unbekannt" }
+pub fn price_text(price: Option<f64>, l: Language = .German) -> str {
+    if price is .Some(usd) { "≈ ${money_text(usd)} USD/h" } else { l.say(.PriceUnknown) }
 }
 
 pub fn row_price(s: Session, row: ModelRow) -> Option<f64> {
@@ -142,32 +142,32 @@ pub fn running_rate(s: Session, row: ModelRow) -> Option<f64> {
     if row.running_usd_per_hour.is_some() { row.running_usd_per_hour } else { row_price(s, row) }
 }
 
-pub fn files_text(row: ModelRow, loading: bool) -> str {
+pub fn files_text(row: ModelRow, loading: bool, l: Language = .German) -> str {
     let size = if row.file_bytes > 0 { " (${model_gb(row.file_bytes)} GB)" } else { "" }
     let state = match row.files {
-        .Unknown => if loading { "werden geprüft …" } else { "Stand unbekannt" }
-        .Missing => "noch nicht heruntergeladen"
-        .Partial => "unvollständig"
-        .OtherSize => "vorhanden, aber mit anderer Grösse als bei Hugging Face"
-        .Present => "vorhanden"
+        .Unknown => if loading { l.say(.FilesChecking) } else { l.say(.FilesUnknown) }
+        .Missing => l.say(.FilesMissing)
+        .Partial => l.say(.FilesPartial)
+        .OtherSize => l.say(.FilesOtherSize)
+        .Present => l.say(.FilesPresent)
     }
-    "Dateien: $state$size"
+    l.say(.FilesLine).replace("{a}", "${state}").replace("{b}", "${size}")
 }
 
 /// What stands in the way of believing in the files, empty if nothing does.
-pub fn source_text(row: ModelRow) -> str {
+pub fn source_text(row: ModelRow, l: Language = .German) -> str {
     if row.files is .Unknown | .Missing { return "" }
     match row.source {
         .Confirmed => ""
-        .Other => "Die Dateien stammen aus einer anderen Revision als der angegebenen. Der Server würde die alten verwenden: bitte erneut herunterladen."
-        .Unknown => "Ob die Dateien aus der angegebenen Revision stammen, ist nicht bestätigt. Erneut herunterladen schafft Klarheit."
+        .Other => l.say(.SourceOther)
+        .Unknown => l.say(.SourceUnknown)
     }
 }
 
 /// What the running container is, where that is not what the card names.
-pub fn running_text(row: ModelRow) -> str {
-    let gpu = if row.running_gpu.is_empty() || row.running_gpu == row.entry.gpu { "" } else { " auf ${row.running_gpu}, ${price_text(row.running_usd_per_hour)}," }
-    "Läuft seit ${duration_text(row.uptime_seconds)}$gpu und kostet Geld. Sitzung ≈ ${money_text(row.cost_usd)} USD"
+pub fn running_text(row: ModelRow, l: Language = .German) -> str {
+    let gpu = if row.running_gpu.is_empty() || row.running_gpu == row.entry.gpu { "" } else { l.say(.RunsOn).replace("{a}", "${row.running_gpu}").replace("{b}", "${price_text(row.running_usd_per_hour, l)}") }
+    l.say(.RunningCosts).replace("{a}", "${duration_text(row.uptime_seconds, l)}").replace("{b}", "${gpu}").replace("{c}", "${money_text(row.cost_usd)}")
 }
 
 /// An action of a card; `off` says why it cannot be used just now, empty if it can.
@@ -184,93 +184,93 @@ fn offer(act: RowAct, label: str, off: str) -> Offer {
 fn start_offer(app: App, row: ModelRow) -> Offer {
     let missing = row.containers == 0 && row.files is .Missing | .Partial
     let off = if row.stopping {
-        "Wird gerade gestoppt."
+        app.session.lang.say(.BeingStopped)
     } else if row.deploying {
-        "Wird gerade bereitgestellt."
+        app.session.lang.say(.BeingDeployed)
     } else if row.starting || row.status is .Starting {
-        "Startet bereits."
+        app.session.lang.say(.StartingAlready)
     } else if row.status is .Ready {
-        "Läuft schon."
+        app.session.lang.say(.RunsAlready)
     } else if row.status is .NotDeployed {
-        "Zuerst bereitstellen."
+        app.session.lang.say(.DeployFirst)
     } else if missing {
-        "Zuerst herunterladen."
+        app.session.lang.say(.DownloadFirst)
     } else {
         ""
     }
-    offer(.Start, "Starten", off)
+    offer(.Start, app.session.lang.say(.Start), off)
 }
 
 fn stop_offer(app: App, row: ModelRow) -> Offer {
     if row.stopping {
-        if row.stop_seconds >= STOP_PATIENCE_S { return offer(.StopWaiting, "Nicht mehr warten", "") }
-        return offer(.Stop, "Stoppen", "Der Stopp läuft schon.")
+        if row.stop_seconds >= STOP_PATIENCE_S { return offer(.StopWaiting, app.session.lang.say(.StopWaiting), "") }
+        return offer(.Stop, app.session.lang.say(.Stop), app.session.lang.say(.StopUnderWay))
     }
     let runs = row_runs(row) || row.starting || row.status is .Starting | .Ready
     // A message under way wakes the active model.
     let can = runs || row.active && app.session.sending
-    offer(.Stop, "Stoppen", if can { "" } else { "Läuft nicht." })
+    offer(.Stop, app.session.lang.say(.Stop), if can { "" } else { app.session.lang.say(.NotRunning) })
 }
 
 fn deploy_offer(app: App, row: ModelRow) -> Offer {
-    if row.deploying { return offer(.CancelDeploy, "Bereitstellen abbrechen", "") }
+    if row.deploying { return offer(.CancelDeploy, app.session.lang.say(.CancelDeployButton), "") }
     let other = ""
     for r in app.session.models.rows {
         if r.deploying { other = r.entry.name.clone() }
     }
     let off = if row.stopping {
-        "Zuerst das Stoppen abwarten."
+        app.session.lang.say(.AwaitStop)
     } else if !other.is_empty() {
-        "Es wird gerade «$other» bereitgestellt."
+        app.session.lang.say(.OtherDeploying).replace("{a}", "${other}")
     } else if app.context_bad {
-        "LLM_CONTEXT ist keine positive ganze Zahl."
+        app.session.lang.say(.ContextNotNumber)
     } else {
         ""
     }
-    offer(.Deploy, "Bereitstellen", off)
+    offer(.Deploy, app.session.lang.say(.Deploy), off)
 }
 
 fn download_offer(app: App, row: ModelRow) -> Offer {
     if row.downloading {
-        return offer(.CancelDownload, "Download abbrechen", if row.download_cancelling { "Wird abgebrochen …" } else { "" })
+        return offer(.CancelDownload, app.session.lang.say(.CancelDownloadButton), if row.download_cancelling { app.session.lang.say(.Cancelling) } else { "" })
     }
     let other = ""
     for r in app.session.models.rows {
         if r.downloading { other = r.entry.name.clone() }
     }
-    let off = if other.is_empty() { "" } else { "Es lädt gerade «$other»." }
+    let off = if other.is_empty() { "" } else { app.session.lang.say(.OtherDownloading).replace("{a}", "${other}") }
     // Always possible: files that are there may be another version. What is right is not loaded twice.
-    offer(.Download, if row.files is .Present | .OtherSize { "Erneut herunterladen" } else { "Herunterladen" }, off)
+    offer(.Download, if row.files is .Present | .OtherSize { app.session.lang.say(.DownloadAgain) } else { app.session.lang.say(.DownloadButton) }, off)
 }
 
 fn remove_offer(app: App, row: ModelRow) -> Offer {
     let listed = app.session.models.list.models.len()
     let off = if row.active {
-        "Zuerst ein anderes Modell aktivieren."
+        app.session.lang.say(.ActivateOtherFirst)
     } else if listed == 1 {
-        "Das letzte Modell bleibt in der Liste."
+        app.session.lang.say(.LastStays)
     } else if row.woken && !row.stopping && row.containers == 0 {
-        "Wurde geweckt und startet vielleicht noch. Zuerst stoppen."
+        app.session.lang.say(.WokenStopFirst)
     } else if row_runs(row) || row.starting || row.deploying {
-        "Zuerst stoppen und das Ende abwarten."
+        app.session.lang.say(.StopAndWait)
     } else if row.guarding {
-        "Erst 5 Minuten nach dem Stoppen; so lange werden Nachzügler noch gestoppt."
+        app.session.lang.say(.FiveMinutes)
     } else if row.downloading {
-        "Zuerst den Download abbrechen."
+        app.session.lang.say(.CancelDownloadFirst)
     } else {
         ""
     }
-    offer(.Remove, "Entfernen", off)
+    offer(.Remove, app.session.lang.say(.Remove), off)
 }
 
 /// The actions of a card, in the order shown. An app without an entry can only be stopped.
 pub fn row_offers(app: App, row: ModelRow) -> Vec<Offer> {
     if !row.listed { return [stop_offer(app, row)] }
     let out: Vec<Offer> = [start_offer(app, row), stop_offer(app, row)]
-    if !row.active { out.push(offer(.Activate, "Aktivieren", "")) }
+    if !row.active { out.push(offer(.Activate, app.session.lang.say(.Activate), "")) }
     out.push(deploy_offer(app, row))
     out.push(download_offer(app, row))
-    out.push(offer(.Edit, "Bearbeiten", ""))
+    out.push(offer(.Edit, app.session.lang.say(.Edit), ""))
     out.push(remove_offer(app, row))
     out
 }
@@ -290,14 +290,14 @@ fn offered(app: App, row: ModelRow, act: RowAct) -> bool {
 }
 
 /// What a tight choice leaves open: « · sicher passt erst H200: +3.00 USD/h».
-pub fn safe_text(rates: GpuRates, choice: GpuChoice) -> str {
+pub fn safe_text(rates: GpuRates, choice: GpuChoice, l: Language = .German) -> str {
     if choice.safe.is_empty() { return "" }
     let more = if gpu_usd_per_hour(rates, choice.safe) is .Some(safe) && gpu_usd_per_hour(rates, choice.gpu) is .Some(chosen) { ": ${difference_text(safe - chosen)}" } else { "" }
-    " · sicher passt erst ${choice.safe}$more"
+    l.say(.SafeOnly).replace("{a}", "${choice.safe}").replace("{b}", "${more}")
 }
 
-pub fn choice_text(rates: GpuRates, choice: GpuChoice) -> str {
-    "${choice.gpu}${if choice.tight { ", knapp" } else { "" }}${safe_text(rates, choice)}"
+pub fn choice_text(rates: GpuRates, choice: GpuChoice, l: Language = .German) -> str {
+    "${choice.gpu}${if choice.tight { l.say(.TightMark) } else { "" }}${safe_text(rates, choice, l)}"
 }
 
 fn difference_text(usd: f64) -> str {
@@ -305,13 +305,13 @@ fn difference_text(usd: f64) -> str {
 }
 
 /// What saving would do to the GPU and its price; empty unless an edit changes it.
-pub fn gpu_change_text(rates: GpuRates, f: Form) -> str {
+pub fn gpu_change_text(rates: GpuRates, f: Form, l: Language = .German) -> str {
     let .Some(was) = f.was else { return "" }
     if was.gpu == f.gpu || f.gpu.is_empty() { return "" }
     let old = gpu_usd_per_hour(rates, was.gpu)
     let new = gpu_usd_per_hour(rates, f.gpu)
     let more = if old is .Some(before) && new is .Some(now) { ", ${difference_text(now - before)}" } else { "" }
-    "GPU geändert: ${was.gpu}, ${price_text(old)} → ${f.gpu}, ${price_text(new)}$more"
+    l.say(.GpuChanged).replace("{a}", "${was.gpu}").replace("{b}", "${price_text(old, l)}").replace("{c}", "${f.gpu}").replace("{d}", "${price_text(new, l)}").replace("{e}", "${more}")
 }
 
 // ---- The form ----
@@ -357,7 +357,7 @@ pub fn form_bytes(s: Session, f: Form) -> u64 {
             if files_key(repo, revision, file.files) == key { return file.size }
         }
     }
-    for p in model_presets() {
+    for p in model_presets(s.lang) {
         if files_key(p.entry.repo, p.entry.revision, p.entry.files) == key { return p.bytes }
     }
     0
@@ -372,12 +372,12 @@ pub fn form_entry(s: Session, f: Form) -> Result<ModelEntry, str> {
     let repo = f.repo.trim().clone()
     let revision = f.revision.trim().clone()
     let files = form_files(f.files)
-    if name.is_empty() { return .Err("Der Anzeigename fehlt.") }
-    if !model_is_safe_repo(repo) { return .Err("Das Repository muss die Form «besitzer/name» haben.") }
-    if !model_is_commit(revision) { return .Err("Die Revision muss ein Commit mit 40 Hex-Zeichen sein.") }
-    if files.is_empty() { return .Err("Es ist keine GGUF-Datei angegeben.") }
-    let .Some(context) = number(f.context) else { return .Err("Die Kontextgrösse muss eine ganze Zahl sein.") }
-    let .Some(scaledown) = number(f.scaledown) else { return .Err("Die Leerlaufzeit muss eine ganze Zahl sein.") }
+    if name.is_empty() { return .Err(s.lang.say(.NameMissing)) }
+    if !model_is_safe_repo(repo) { return .Err(s.lang.say(.RepoForm)) }
+    if !model_is_commit(revision) { return .Err(s.lang.say(.RevisionForm)) }
+    if files.is_empty() { return .Err(s.lang.say(.NoGguf)) }
+    let .Some(context) = number(f.context) else { return .Err(s.lang.say(.ContextNumber)) }
+    let .Some(scaledown) = number(f.scaledown) else { return .Err(s.lang.say(.ScaledownNumber)) }
     let made = model_suggest(s.models.list, repo, revision, files)
     let entry = ModelEntry {
         id: if f.id.is_empty() { made.id.clone() } else { f.id.clone() },
@@ -390,13 +390,13 @@ pub fn form_entry(s: Session, f: Form) -> Result<ModelEntry, str> {
         context,
         scaledown,
     }
-    if f.gpu.is_empty() { return .Err("Laut Schätzung passt das Modell auf keine GPU. Eine kleinere Datei oder weniger Kontext wählen, oder selbst eine GPU wählen.") }
-    let problem = model_problem(entry)
+    if f.gpu.is_empty() { return .Err(s.lang.say(.NoGpuFits)) }
+    let problem = model_problem(entry, s.lang)
     if !problem.is_empty() { return .Err(problem) }
     // Names that are taken and files shared with another model show only against the list.
     let list = ModelList { active: s.models.list.active.clone(), models: s.models.list.models.clone() }
     try {
-        if f.editing.is_empty() { model_list_add(mut list, entry)? } else { model_list_edit(mut list, f.editing, entry)? }
+        if f.editing.is_empty() { model_list_add(mut list, entry, s.lang)? } else { model_list_edit(mut list, f.editing, entry, s.lang)? }
     } catch { ModelError { text } => return .Err(text.clone()) }
     .Ok(entry)
 }
@@ -404,7 +404,7 @@ pub fn form_entry(s: Session, f: Form) -> Result<ModelEntry, str> {
 fn follow_estimate(s: Session, mut f: Form) {
     let bytes = form_bytes(s, f)
     // None fits: then none is chosen, as the largest ones are very expensive.
-    if f.auto_gpu && bytes > 0 { f.gpu = model_pick_gpu(bytes, form_context(f), s.models.rates) ?? "" }
+    if f.auto_gpu && bytes > 0 { f.gpu = model_pick_gpu(bytes, form_context(f), s.models.rates, s.lang) ?? "" }
 }
 
 fn form_of(entry: ModelEntry, bytes: u64) -> Form {
@@ -502,13 +502,13 @@ fn pick_file(mut app: App, index: u64) {
         follow_estimate(app.session, mut app.models.form)
         app.models.view = .Form
     } else {
-        let entry = propose_entry(app.session.models, found.repo, found.revision, file.files, file.size)
+        let entry = propose_entry(app.session.models, found.repo, found.revision, file.files, file.size, app.session.lang)
         open_form(mut app, form_of(entry, file.size))
     }
 }
 
 fn pick_preset(mut app: App, index: u64) {
-    let presets = model_presets()
+    let presets = model_presets(app.session.lang)
     if index >= presets.len() { return }
     let p = presets[index]
     let f = form_of(p.entry, p.bytes)

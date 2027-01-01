@@ -222,7 +222,7 @@ test "failures arrive as events; abort and a new request drop the old one" {
     provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test } {
         let none = hf_with(["/nonexistent/programm"])
         hf_start_search(mut none, "x")
-        assert failure_of_event(wait_for(mut none)) == NOTICE_NO_CURL
+        assert failure_of_event(wait_for(mut none)) == Language.German.say(.NoticeNoCurl)
         hf_start_search(mut none, "  ")
         assert failure_of_event(wait_for(mut none)).contains("Suchbegriff")
         std.sys.Env.Test.set("HF_TOKEN", "a b")

@@ -76,8 +76,8 @@ test "the masked key shows its end only if it is long" {
 
 test "output with the key, or with a piece of it, is not shown" {
     assert without_key("Token missing", OLD) == "Token missing"
-    for text in ["key $OLD", "│ alter-dummy-   │\n│ schluessel-00  │", "alter-du…"] { assert without_key(text, OLD) == KEY_OUTPUT_HIDDEN }
-    assert without_key("x abc y", "abc") == KEY_OUTPUT_HIDDEN
+    for text in ["key $OLD", "│ alter-dummy-   │\n│ schluessel-00  │", "alter-du…"] { assert without_key(text, OLD) == Language.German.say(.KeyOutputHidden) }
+    assert without_key("x abc y", "abc") == Language.German.say(.KeyOutputHidden)
 }
 
 test "the shell word quotes the path" {
@@ -96,7 +96,7 @@ test "the environment wins over the keyring, and the keyring over nothing" {
         let jobs = key_jobs(d, "exit 1")
         // Nothing is refused for good before the keyring has answered.
         step(mut s, mut jobs, .Send { text: "Hallo" })
-        assert s.wake_error == NOTICE_KEY_LOADING && s.chat.is_empty() && !s.sending
+        assert s.wake_error == Language.German.say(.NoticeKeyLoading) && s.chat.is_empty() && !s.sending
         assert check_until(mut s, mut jobs, 1000, is_idle)
         assert s.key.source is .Missing
         put("$d/ring/active", OLD)
@@ -109,7 +109,7 @@ test "the environment wins over the keyring, and the keyring over nothing" {
         step(mut s, mut jobs, .Tick)
         assert s.key.source is .Environment
         assert s.key.overridden
-        assert s.key.advice == KEY_OVERRIDDEN
+        assert s.key.advice == Language.German.say(.KeyOverridden)
         assert s.key.masked == masked_key(NEW)
         shutdown(move jobs)
         assert !key_texts(s).contains("dummy")
@@ -188,7 +188,7 @@ test "a new key replaces the old one only after Modal took it, and shows up nowh
         let jobs = key_jobs(d, TAKES_IT)
         assert check_until(mut s, mut jobs, 1000, is_idle)
         s.key.server = .Differs
-        s.wake_error = NOTICE_BAD_KEY
+        s.wake_error = Language.German.say(.NoticeBadKey)
         ask(mut s, mut jobs, .Generate)
         assert s.key.work is .Saving
         // Not before it is saved.
@@ -203,7 +203,7 @@ test "a new key replaces the old one only after Modal took it, and shows up nowh
         assert check_until(mut s, mut jobs, 1000, is_writing)
         assert check_until(mut s, mut jobs, 1000, is_idle)
         assert s.key.error == ""
-        assert s.key.notice == KEY_WRITTEN
+        assert s.key.notice == Language.German.say(.KeyWritten)
         assert text_of("$d/server") == "{\"VLLM_API_KEY\":\"$fresh\"}"
         assert text_of("$d/mode") == "600\n"
         assert text_of("$d/ring/active") == fresh
@@ -232,7 +232,7 @@ test "a write that fails keeps the old key and does not show the new one" {
         key_world(d)
         put("$d/ring/active", OLD)
         put("$d/ring/pending", NEW)
-        for c in [("echo 'Token missing. Could not authenticate client. If' >&2; exit 1", "Token missing"), ("cat \"$$5\"; exit 2", KEY_OUTPUT_HIDDEN)] {
+        for c in [("echo 'Token missing. Could not authenticate client. If' >&2; exit 1", "Token missing"), ("cat \"$$5\"; exit 2", Language.German.say(.KeyOutputHidden))] {
             let s = session_new()
             let jobs = key_jobs(d, c.0)
             assert check_until(mut s, mut jobs, 1000, is_idle)
@@ -265,7 +265,7 @@ test "a write that is killed or takes too long is not taken for a failure" {
             ask(mut s, mut jobs, .WriteToModal)
             assert check_until(mut s, mut jobs, 1000, is_writing)
             assert check_until(mut s, mut jobs, 1000, is_idle)
-            assert s.key.unconfirmed && s.key.advice == KEY_UNCONFIRMED && !s.key.error.contains("unklar")
+            assert s.key.unconfirmed && s.key.advice == Language.German.say(.KeyUnconfirmed) && !s.key.error.contains("unklar")
             assert leftovers(d) == 0
             assert text_of("$d/ring/active") == OLD && text_of("$d/ring/pending") == NEW
             assert s.key.masked == masked_key(OLD)
@@ -291,10 +291,10 @@ test "a write with an open end keeps both keys, also across a restart, until it 
             assert leftovers(d) == 1
             if !closed {
                 ask(mut s, mut jobs, .CancelWrite)
-                assert s.key.unconfirmed && s.key.advice == KEY_UNCONFIRMED && !s.key.error.contains("unklar")
+                assert s.key.unconfirmed && s.key.advice == Language.German.say(.KeyUnconfirmed) && !s.key.error.contains("unklar")
                 ask(mut s, mut jobs, .Generate)
                 assert check_until(mut s, mut jobs, 1000, is_idle)
-                assert s.key.error == KEY_REFUSED_UNCONFIRMED
+                assert s.key.error == Language.German.say(.KeyRefusedUnconfirmed)
             }
             shutdown(move jobs)
             assert leftovers(d) == 0
@@ -302,7 +302,7 @@ test "a write with an open end keeps both keys, also across a restart, until it 
             let again = session_new()
             let failing = key_jobs(d, "exit 2")
             assert check_until(mut again, mut failing, 1000, is_idle)
-            assert again.key.unconfirmed && again.key.advice == KEY_UNCONFIRMED
+            assert again.key.unconfirmed && again.key.advice == Language.German.say(.KeyUnconfirmed)
             // A later failure does not say how the first attempt ended, not even a sure one.
             ask(mut again, mut failing, .WriteToModal)
             assert check_until(mut again, mut failing, 1000, is_idle)
@@ -334,7 +334,7 @@ test "without XDG_RUNTIME_DIR nothing is written to Modal" {
         ask(mut s, mut jobs, .WriteToModal)
         assert check_until(mut s, mut jobs, 1000, is_idle)
         shutdown(move jobs)
-        assert s.key.error == KEY_NO_RUNTIME_DIR
+        assert s.key.error == Language.German.say(.KeyNoRuntimeDir)
         assert !text_of("$d/log").contains("secret create")
         assert s.key.pending_masked == masked_key(NEW)
     }
@@ -442,7 +442,7 @@ test "only a chat answer says that the key matches" {
         begin_chat(mut s, mut t, 0)
         on_chat(mut s, mut t, .Exited { code: 0, stdout: "{}\n401" }, 1)
         assert s.key.server is .Differs
-        assert s.wake_error == NOTICE_BAD_KEY
+        assert s.wake_error == Language.German.say(.NoticeBadKey)
         begin_start(mut s, mut t, 2)
         on_health(mut s, mut t, .Exited { code: 0, stdout: "{}\n200" }, 3)
         assert s.key.server is .Differs
@@ -522,7 +522,7 @@ test "an old key that cannot be saved as the previous one stays in use" {
         assert check_until(mut s, mut jobs, 1000, is_idle)
         assert settled(mut s, mut jobs, .KeepLocally)
         shutdown(move jobs)
-        assert s.key.error.contains(KEY_NOT_SWAPPED)
+        assert s.key.error.contains(Language.German.say(.KeyNotSwapped))
         assert text_of("$d/ring/active") == OLD && text_of("$d/ring/pending") == NEW
     }
 }
@@ -549,14 +549,14 @@ test "after an open write nothing replaces a pending key that cannot be read" {
         let ring = jobs.programs.secret_tool.clone()
         jobs.programs.secret_tool = ["sh", "-c", NO_RING]
         assert check_until(mut s, mut jobs, 1000, is_idle)
-        assert s.key.unreadable && s.key.advice == KEY_UNREADABLE
+        assert s.key.unreadable && s.key.advice == Language.German.say(.KeyUnreadable)
         assert settled(mut s, mut jobs, .Generate)
-        assert s.key.error == KEY_UNREADABLE && s.key.pending_masked == ""
+        assert s.key.error == Language.German.say(.KeyUnreadable) && s.key.pending_masked == ""
         assert key_files(d) == ["write-unconfirmed"]
         // The keyring is back.
         jobs.programs.secret_tool = move ring
         assert settled(mut s, mut jobs, .Enter { text: "dritter-dummy-schluessel" })
-        assert s.key.error == KEY_CHANGED
+        assert s.key.error == Language.German.say(.KeyChanged)
         assert s.key.unconfirmed && !s.key.unreadable
         assert s.key.pending_masked == masked_key(NEW)
         shutdown(move jobs)
@@ -582,16 +582,16 @@ test "two windows do not overwrite each other's keys" {
         assert check_until(mut one, mut jobs_one, 1000, is_writing)
         // While the first one is at it.
         ask(mut two, mut jobs_two, .Generate)
-        assert two.key.error == KEY_OTHER_WINDOW && is_idle(two)
+        assert two.key.error == Language.German.say(.KeyOtherWindow) && is_idle(two)
         ask(mut one, mut jobs_one, .CancelWrite)
         assert one.key.unconfirmed
         step(mut one, mut jobs_one, .Tick)
         // Afterwards: the second one has not seen the pending key yet.
         assert settled(mut two, mut jobs_two, .Generate)
-        assert two.key.error == KEY_CHANGED
+        assert two.key.error == Language.German.say(.KeyChanged)
         assert two.key.unconfirmed && two.key.pending_masked == masked_key(NEW)
         assert settled(mut two, mut jobs_two, .Generate)
-        assert two.key.error == KEY_REFUSED_UNCONFIRMED
+        assert two.key.error == Language.German.say(.KeyRefusedUnconfirmed)
         assert text_of("$d/ring/pending") == NEW
         shutdown(move jobs_one)
         shutdown(move jobs_two)
@@ -631,7 +631,7 @@ test "an answer to a request with the old key says nothing about the new one" {
             on_chat(mut s, mut t, .Exited { code: 0, stdout: "data: {\"choices\":[{\"delta\":{\"content\":\"ja\"},\"finish_reason\":\"stop\"}]}\n\n\n$status" }, 1)
             assert s.key.server is .Unknown
         }
-        assert s.wake_error == OLD_KEY_ANSWER
+        assert s.wake_error == Language.German.say(.OldKeyAnswer)
         begin_start(mut s, mut t, 2)
         on_health(mut s, mut t, .Exited { code: 0, stdout: "\n401" }, 3)
         assert s.key.server is .Unknown && s.starting
@@ -664,7 +664,7 @@ test "a key change during a request is noticed" {
         assert settled(mut s, mut jobs, .Forget)
         step(mut s, mut jobs, .Tick)
         shutdown(move jobs)
-        assert !s.starting && s.wake_error == NOTICE_NO_KEY
+        assert !s.starting && s.wake_error == Language.German.say(.NoticeNoKey)
     }
 }
 
@@ -700,7 +700,7 @@ test "writing the same key again makes no container outdated, and a deploy ends 
         ks.written_s = .Some(980)
         refresh_key(mut s, mut ks, t, 0)
         s.key.server = .Differs
-        s.wake_error = NOTICE_BAD_KEY
+        s.wake_error = Language.German.say(.NoticeBadKey)
         refresh_key(mut s, mut ks, t, 0)
         assert s.key.redeploy
         note_deployed(mut ks, 1010)
@@ -795,7 +795,7 @@ test "a dismissed keyring prompt does not let a new key replace the hidden one" 
         assert s.key.source is .Missing
         assert settled(mut s, mut jobs, .Enter { text: NEW })
         // Now the old key can be seen, so nothing was done.
-        assert s.key.error == KEY_CHANGED && s.key.masked == masked_key(OLD)
+        assert s.key.error == Language.German.say(.KeyChanged) && s.key.masked == masked_key(OLD)
         assert settled(mut s, mut jobs, .Enter { text: NEW })
         assert s.key.replaces_saved
         shutdown(move jobs)
@@ -816,7 +816,7 @@ test "a keyring key joins the previous ones even if files hold two newer keys" {
         let s = session_new()
         let jobs = key_jobs(d, "exit 1")
         assert check_until(mut s, mut jobs, 1000, is_idle)
-        assert s.key.notice == KEY_FOUND_ANOTHER
+        assert s.key.notice == Language.German.say(.KeyFoundAnother)
         assert text_of("$d/ring/active") == "dummy-key-c-0003"
         assert text_of("$d/ring/previous") == "dummy-key-b-0002\ndummy-key-a-0001"
         // The older one can be used again, and one can be removed on its own.
@@ -843,19 +843,19 @@ test "a key that is already in use or pending is not taken over again" {
         let jobs = key_jobs(d, TAKES_IT)
         assert check_until(mut s, mut jobs, 1000, is_idle)
         assert settled(mut s, mut jobs, .Enter { text: OLD })
-        assert s.key.notice == KEY_IN_USE && s.key.pending_masked == "" && s.key.error == ""
+        assert s.key.notice == Language.German.say(.KeyInUse) && s.key.pending_masked == "" && s.key.error == ""
         // Writing it is still possible.
         assert settled(mut s, mut jobs, .WriteToModal)
-        assert s.key.notice == KEY_WRITTEN && s.key.error == ""
+        assert s.key.notice == Language.German.say(.KeyWritten) && s.key.error == ""
         assert settled(mut s, mut jobs, .Enter { text: NEW })
         assert settled(mut s, mut jobs, .Enter { text: NEW })
-        assert s.key.notice == KEY_IS_PENDING && s.key.previous_masked.is_empty()
+        assert s.key.notice == Language.German.say(.KeyIsPending) && s.key.previous_masked.is_empty()
         // One sentence about the file, however many are written.
         set_ring(mut jobs, d, "down")
         assert settled(mut s, mut jobs, .KeepLocally)
         assert settled(mut s, mut jobs, .Restore { index: 0 })
         shutdown(move jobs)
-        assert s.key.notice.starts_with(IN_A_FILE) && s.key.notice.lines().len() == 1
+        assert s.key.notice.starts_with(Language.German.say(.KeyInAFile)) && s.key.notice.lines().len() == 1
     }
 }
 
@@ -872,6 +872,6 @@ test "a keyring that only claims to have stored something is not relied on" {
         assert settled(mut s, mut jobs, .Enter { text: NEW })
         shutdown(move jobs)
         assert key_files(d) == ["key-pending"]
-        assert s.key.notice.contains(KEY_LOCKED)
+        assert s.key.notice.contains(Language.German.say(.KeyLocked))
     }
 }

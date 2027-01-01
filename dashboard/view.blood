@@ -265,14 +265,14 @@ pub fn actions(s: Session) -> Vec<Action> {
 }
 
 pub fn status_text(s: Session) -> str {
-    if s.stopping { return "Wird gestoppt …" }
-    if s.deploying { return "Wird bereitgestellt …" }
+    if s.stopping { return s.lang.say(.Stopping) }
+    if s.deploying { return s.lang.say(.Deploying) }
     match s.status {
-        .Unknown => "Unbekannt"
-        .NotDeployed => "Nicht bereitgestellt"
-        .Off => if s.starting { "Startet" } else if s.woken { "Wurde geweckt" } else { "Aus" }
-        .Starting => "Startet"
-        .Ready => "Bereit"
+        .Unknown => s.lang.say(.StateUnknown)
+        .NotDeployed => s.lang.say(.StateNotDeployed)
+        .Off => if s.starting { s.lang.say(.StateStarting) } else if s.woken { s.lang.say(.StateWoken) } else { s.lang.say(.StateOff) }
+        .Starting => s.lang.say(.StateStarting)
+        .Ready => s.lang.say(.StateReady)
     }
 }
 
@@ -281,20 +281,20 @@ pub fn problem_text(s: Session) -> str {
     if !s.stop_error.is_empty() { return s.stop_error.clone() }
     if s.deploying { return "" }
     if !s.deploy_error.is_empty() { return s.deploy_error.clone() }
-    if s.status is .NotDeployed { not_deployed_text(s.model.app) } else { s.wake_error.clone() }
+    if s.status is .NotDeployed { not_deployed_text(s.model.app, s.lang) } else { s.wake_error.clone() }
 }
 
 pub fn progress_text(s: Session) -> str {
-    if s.stopping { return "Stoppt seit ${duration_text(s.stop_seconds)}. ${s.stop_detail}".trim() }
-    if s.deploying { return "Wird bereitgestellt … seit ${duration_text(s.deploy_seconds)}. ${s.deploy_line}".trim() }
+    if s.stopping { return s.lang.say(.ProgressStopping).replace("{a}", "${duration_text(s.stop_seconds, s.lang)}").replace("{b}", "${s.stop_detail}").trim() }
+    if s.deploying { return s.lang.say(.ProgressDeploying).replace("{a}", "${duration_text(s.deploy_seconds, s.lang)}").replace("{b}", "${s.deploy_line}").trim() }
     // Loading: a start waits, or a container runs and its server has not answered, whoever woke it.
-    let loads = "Das Laden des Modells kann mehrere Minuten dauern."
+    let loads = s.lang.say(.LoadingTakes)
     let rate = "≈ ${money_text(s.usd_per_hour)} USD/h"
-    let gpu = if s.loading_gpu.is_empty() { "" } else { " auf ${s.loading_gpu}" }
-    let cost = if s.metrics.containers > 0 { "Der Container läuft$gpu und kostet $rate." } else { "Sobald ein Container$gpu läuft, kostet er $rate." }
-    if s.starting { return "Wartet seit ${duration_text(s.start_seconds)} auf den Server. $loads $cost ${s.start_detail}".trim() }
+    let gpu = if s.loading_gpu.is_empty() { "" } else { s.lang.say(.OnGpu).replace("{a}", "${s.loading_gpu}") }
+    let cost = if s.metrics.containers > 0 { s.lang.say(.ContainerCosts).replace("{a}", "${gpu}").replace("{b}", "${rate}") } else { s.lang.say(.ContainerWillCost).replace("{a}", "${gpu}").replace("{b}", "${rate}") }
+    if s.starting { return s.lang.say(.WaitingForServer).replace("{a}", "${duration_text(s.start_seconds, s.lang)}").replace("{b}", "${loads}").replace("{c}", "${cost}").replace("{d}", "${s.start_detail}").trim() }
     if !(s.status is .Starting) || s.metrics.containers == 0 { return "" }
-    "Das Modell wird geladen, seit ${duration_text(s.metrics.uptime_seconds)}. $loads $cost"
+    s.lang.say(.ModelLoading).replace("{a}", "${duration_text(s.metrics.uptime_seconds, s.lang)}").replace("{b}", "${loads}").replace("{c}", "${cost}")
 }
 
 // A long problem, split so that its headline and its last lines show without scrolling; the
@@ -317,7 +317,7 @@ pub fn problem_parts(text: str) -> (str, str) {
 
 // The backend's sentence, unless the progress or problem box already says it.
 pub fn notice_text(s: Session) -> str {
-    if s.stopping && s.notice != NOTICE_LIST_FAILED && s.notice != NOTICE_NO_MODAL && s.notice != NOTICE_UNSURE { return "" }
+    if s.stopping && s.notice != s.lang.say(.NoticeListFailed) && s.notice != s.lang.say(.NoticeNoModal) && s.notice != s.lang.say(.NoticeUnsure) { return "" }
     if s.notice == problem_text(s) { return "" }
     s.notice.clone()
 }
@@ -331,17 +331,17 @@ pub fn running_others(s: Session) -> Vec<ModelRow> {
     out
 }
 
-pub fn other_text(row: ModelRow) -> str {
+pub fn other_text(row: ModelRow, l: Language = .German) -> str {
     if row.stopping {
-        let about_app: Vec<str> = [DETAIL_APP_STOP, DETAIL_APP_STOP_FAILING, DETAIL_APP_STOPPED, DETAIL_APP_UNDONE]
+        let about_app: Vec<str> = [l.say(.DetailAppStop), l.say(.DetailAppStopFailing), l.say(.DetailAppStopped), l.say(.DetailAppUndone)]
         let whole = if about_app.contains(row.stop_detail) { row.stop_detail.clone() } else { "" }
         let said = "$whole ${row.stop_error}".trim()
-        return "${row.entry.name} (nicht aktiv) wird gestoppt, seit ${duration_text(row.stop_seconds)}. $said".trim()
+        return l.say(.OtherStopping).replace("{a}", "${row.entry.name}").replace("{b}", "${duration_text(row.stop_seconds, l)}").replace("{c}", "${said}").trim()
     }
-    if !row.stop_error.is_empty() { return "${row.entry.name} (nicht aktiv): ${row.stop_error}" }
-    if row.containers > 0 { return "${row.entry.name} ist nicht mehr aktiv, läuft aber noch und kostet Geld." }
-    if row.unsure > 0 { return "${row.entry.name} (nicht aktiv): Container laufen, Zuordnung unklar (Server oder Download)." }
-    "${row.entry.name} (nicht aktiv) wurde geweckt und startet vielleicht noch. Dann kostet es Geld."
+    if !row.stop_error.is_empty() { return l.say(.OtherError).replace("{a}", "${row.entry.name}").replace("{b}", "${row.stop_error}") }
+    if row.containers > 0 { return l.say(.OtherRunning).replace("{a}", "${row.entry.name}") }
+    if row.unsure > 0 { return l.say(.OtherUnsure).replace("{a}", "${row.entry.name}") }
+    l.say(.OtherWoken).replace("{a}", "${row.entry.name}")
 }
 
 /// The end of a container's id: its start is a time, which containers started together share.
@@ -351,8 +351,8 @@ pub fn short_id(id: str) -> str {
 
 /// How many containers run and what they cost together; a sum that lacks a price or rests on a
 /// guessed GPU says so. Without a listed one, how many there are that nobody can attribute.
-pub fn containers_title(list: Vec<RunningContainer>, unsure: u64) -> str {
-    if list.is_empty() { return "$unsure Container mit unklarer Zuordnung (Server oder Download)" }
+pub fn containers_title(list: Vec<RunningContainer>, unsure: u64, l: Language = .German) -> str {
+    if list.is_empty() { return l.say(.UnsureTitle).replace("{a}", "${unsure}") }
     let sum = 0.0
     let running: u64 = 0
     let unknown: u64 = 0
@@ -369,41 +369,41 @@ pub fn containers_title(list: Vec<RunningContainer>, unsure: u64) -> str {
     }
     let waiting = list.len() - running
     if running == 0 {
-        return if waiting == 1 { "1 Container wartet auf Start" } else { "$waiting Container warten auf Start" }
+        return if waiting == 1 { l.say(.OneWaiting) } else { l.say(.ManyWaiting).replace("{a}", "${waiting}") }
     }
     let count = if waiting > 0 {
-        "$running Container ${if running == 1 { "läuft" } else { "laufen" }}, $waiting ${if waiting == 1 { "wartet" } else { "warten" }}"
+        l.say(.RunningAndWaiting).replace("{a}", "${running}").replace("{b}", "${if running == 1 { l.say(.OneRuns) } else { l.say(.ManyRun) }}").replace("{c}", "${waiting}").replace("{d}", "${if waiting == 1 { l.say(.OneWaits) } else { l.say(.ManyWait) }}")
     } else if running == 1 {
-        "1 Container läuft"
+        l.say(.OneRunning)
     } else {
-        "$running Container laufen gleichzeitig"
+        l.say(.ManyAtOnce).replace("{a}", "${running}")
     }
     let rate = if unknown == 0 {
-        "${if running == 1 { "" } else { "zusammen " }}≈ ${money_text(sum)} USD/h"
+        "${if running == 1 { "" } else { l.say(.Together) }}≈ ${money_text(sum)} USD/h"
     } else if unknown == running {
-        "Stundensatz unbekannt"
+        l.say(.RateUnknown)
     } else {
-        "zusammen mindestens ≈ ${money_text(sum)} USD/h (ohne $unknown mit unbekanntem Preis)"
+        l.say(.AtLeastTogether).replace("{a}", "${money_text(sum)}").replace("{b}", "${unknown}")
     }
-    "$count · $rate${if guessed { " (unsicher: GPU vermutet)" } else { "" }}"
+    "$count · $rate${if guessed { l.say(.GpuGuessed) } else { "" }}"
 }
 
 /// One row. The model's name comes last, as it is what may be shortened.
-pub fn container_text(c: RunningContainer) -> str { row_text(c, false) }
+pub fn container_text(c: RunningContainer, l: Language = .German) -> str { row_text(c, false, l) }
 
 /// `brief` is for a row that would not fit beside its button: the same facts in fewer words.
-pub fn row_text(c: RunningContainer, brief: bool) -> str {
-    let gpu = if c.gpu.is_empty() { "GPU unbekannt" } else if c.gpu_sure { c.gpu.clone() } else { "vermutlich ${c.gpu}" }
-    let head = "${short_id(c.id)}${if c.new_since_stop { " · neu" } else { "" }} · $gpu"
-    if c.state is .Waiting { return "$head · wartet auf Start · ${c.model}" }
+pub fn row_text(c: RunningContainer, brief: bool, l: Language = .German) -> str {
+    let gpu = if c.gpu.is_empty() { l.say(.GpuUnknown) } else if c.gpu_sure { c.gpu.clone() } else { l.say(.ProbablyGpu).replace("{a}", "${c.gpu}") }
+    let head = "${short_id(c.id)}${if c.new_since_stop { l.say(.NewMark) } else { "" }} · $gpu"
+    if c.state is .Waiting { return l.say(.WaitsToStart).replace("{a}", "${head}").replace("{b}", "${c.model}") }
     let state = match c.state {
-        .Ready => "bereit"
-        .Checking => if brief { "wird geprüft" } else { "Zustand wird geprüft" }
-        .Starting | .Waiting => "startet noch"
+        .Ready => l.say(.StateReadyShort)
+        .Checking => if brief { l.say(.BeingChecked) } else { l.say(.StateBeingChecked) }
+        .Starting | .Waiting => l.say(.StillStarting)
     }
-    let cost = if c.cost_usd is .Some(usd) { "≈ ${money_text(usd)} USD" } else { "Kosten unbekannt" }
+    let cost = if c.cost_usd is .Some(usd) { "≈ ${money_text(usd)} USD" } else { l.say(.CostUnknown) }
     let time = if !brief {
-        "seit ${duration_text(c.run_seconds)}"
+        l.say(.SinceTime).replace("{a}", "${duration_text(c.run_seconds, l)}")
     } else if c.run_seconds >= 3600 {
         "${c.run_seconds / 3600} h ${c.run_seconds % 3600 / 60} min"
     } else if c.run_seconds >= 60 {
@@ -416,19 +416,19 @@ pub fn row_text(c: RunningContainer, brief: bool) -> str {
 
 /// What the list cannot vouch for; empty if nothing.
 pub fn containers_note(s: Session) -> str {
-    let note = if s.containers_stale { "Stand unsicher: Modal liess sich zuletzt nicht zuverlässig abfragen." } else { "" }
+    let note = if s.containers_stale { s.lang.say(.ListStale) } else { "" }
     // Without a listed container, the title says it.
-    if s.containers_unsure > 0 && !s.containers.is_empty() { note = "$note Nicht mitgezählt: ${s.containers_unsure} mit unklarer Zuordnung (Server oder Download).".trim().clone() }
+    if s.containers_unsure > 0 && !s.containers.is_empty() { note = s.lang.say(.NotCounted).replace("{a}", "${note}").replace("{b}", "${s.containers_unsure}").trim().clone() }
     note
 }
 
 /// What a container's own «Stoppen» does not do, and where to end everything: the sidebar has the
 /// active model, any other one its line above the page.
 pub fn single_stop_hint(s: Session) -> str {
-    let place = if running_others(s).is_empty() { "«Stoppen» in der Seitenleiste" } else { "«Stoppen» in der Seitenleiste, beim anderen Modell in dessen Zeile" }
+    let place = if running_others(s).is_empty() { s.lang.say(.StopInSidebar) } else { s.lang.say(.StopInSidebarOrRow) }
     // The app's own requests wake the server again.
-    let next = if s.starting || s.sending { "Anfragen brechen ab, die App fragt neu an" } else { "Anfragen brechen ab, Neustart möglich" }
-    "$next. Ganz aus: $place."
+    let next = if s.starting || s.sending { s.lang.say(.RequestsAbortAsksAgain) } else { s.lang.say(.RequestsAbortRestart) }
+    s.lang.say(.FullyOff).replace("{a}", "${next}").replace("{b}", "${place}")
 }
 
 /// The title of the list: in the crowded layout it is all there is beside one row, so it is shorter
@@ -438,32 +438,32 @@ pub fn containers_head(s: Session, crowded: bool) -> str {
     for c in s.containers {
         if !c.stop_error.is_empty() { failed = true }
     }
-    let title = containers_title(s.containers, s.containers_unsure)
+    let title = containers_title(s.containers, s.containers_unsure, s.lang)
     if crowded {
-        title = title.replace(" laufen gleichzeitig", "").replace("zusammen ", "")
-        if s.containers_stale { title.push(" · Stand unsicher") }
+        title = title.replace(s.lang.say(.ManyAtOnceSuffix), "").replace(s.lang.say(.Together), "")
+        if s.containers_stale { title.push(s.lang.say(.StandUnsure)) }
     }
-    if failed { title.push(" · Stopp fehlgeschlagen") }
+    if failed { title.push(s.lang.say(.StopFailedMark)) }
     if crowded && !s.containers.is_empty() {
-        title.push(if s.starting || s.sending { " · Anfragen brechen ab, App fragt neu an" } else { " · Anfragen brechen ab, Neustart möglich" })
-        title.push(if running_others(s).is_empty() { " · ganz aus: Seitenleiste" } else { " · ganz aus: Seitenleiste/Modellzeile" })
+        title.push(if s.starting || s.sending { s.lang.say(.CrowdedAsksAgain) } else { s.lang.say(.CrowdedRestart) })
+        title.push(if running_others(s).is_empty() { s.lang.say(.CrowdedOffSidebar) } else { s.lang.say(.CrowdedOffRow) })
     }
     title
 }
 
 /// The line of the status tile about the active model's containers.
 pub fn uptime_text(s: Session) -> str {
-    if s.metrics.containers > 0 { return "Läuft seit ${duration_text(s.metrics.uptime_seconds)}" }
+    if s.metrics.containers > 0 { return s.lang.say(.RunningFor).replace("{a}", "${duration_text(s.metrics.uptime_seconds, s.lang)}") }
     // The list above may well show those of other models.
-    if s.containers.is_empty() { "Kein Container" } else { "Kein Container dieses Modells" }
+    if s.containers.is_empty() { s.lang.say(.NoContainer) } else { s.lang.say(.NoContainerOfModel) }
 }
 
-pub fn role_name(r: Role) -> str {
+pub fn role_name(r: Role, l: Language = .German) -> str {
     match r {
-        .User => "Du"
-        .Assistant => "Modell"
-        .Failure => "Fehler"
-        .Notice => "Hinweis"
+        .User => l.say(.RoleYou)
+        .Assistant => l.say(.RoleModel)
+        .Failure => l.say(.RoleError)
+        .Notice => l.say(.RoleNotice)
     }
 }
 
@@ -522,24 +522,24 @@ pub fn waiting_text(s: Session) -> str {
     let answering = if s.chat.len() > 0 && s.chat.get_view(s.chat.len() - 1) is .Some(last) { last.role is .Assistant } else { false }
     let thinking = answering && s.chat.get_view(s.chat.len() - 1) is .Some(end) && end.text.is_empty()
     let what = if thinking {
-        "Denkt nach …"
+        s.lang.say(.Thinking)
     } else if answering {
-        "Antwort wird erzeugt …"
+        s.lang.say(.Answering)
     } else if s.send_loading {
-        "Der Server lädt das Modell noch (HTTP 503). Die Nachricht wird erneut versucht …"
+        s.lang.say(.StillLoading)
     } else {
-        "Warte auf Antwort …"
+        s.lang.say(.WaitingForAnswer)
     }
-    "$what (${duration_text(s.send_seconds)})"
+    "$what (${duration_text(s.send_seconds, s.lang)})"
 }
 
 // "45 s", "4 min 10 s", "1 h 2 min 5 s"
-pub fn duration_text(secs: u64) -> str {
+pub fn duration_text(secs: u64, l: Language = .German) -> str {
     let h = secs / 3600
     let m = secs % 3600 / 60
     let s = secs % 60
-    if h > 0 { return "$h h $m min $s s" }
-    if m > 0 { return "$m min $s s" }
+    if h > 0 { return l.say(.DurationHours).replace("{a}", "${h}").replace("{b}", "${m}").replace("{c}", "${s}") }
+    if m > 0 { return l.say(.DurationMinutes).replace("{a}", "${m}").replace("{b}", "${s}") }
     "$s s"
 }
 
@@ -557,24 +557,24 @@ fn usd_or_dash(known: bool, x: f64) -> str {
 
 pub fn rate_source(s: Session) -> str {
     if s.rate_from_env {
-        "Tarif aus DASHBOARD_USD_PER_HOUR"
+        s.lang.say(.RateFromVariable)
     } else if s.rate_from_modal {
-        "Tarif von Modal"
+        s.lang.say(.RateFromModal)
     } else {
-        "Standardtarif"
+        s.lang.say(.RateDefault)
     }
 }
 
-pub fn credits_used_text(b: Billing) -> str {
+pub fn credits_used_text(b: Billing, l: Language = .German) -> str {
     let used = if b.loaded { money_text(b.credits_used_usd) } else { "–" }
-    "$used von ${money_text(b.credits_included_usd)} USD Gratisguthaben verbraucht"
+    l.say(.CreditsUsed).replace("{a}", "${used}").replace("{b}", "${money_text(b.credits_included_usd)}")
 }
 
-pub fn billing_state_text(b: Billing) -> str {
+pub fn billing_state_text(b: Billing, l: Language = .German) -> str {
     if b.loading {
-        return if b.loaded { "Stand vor ${duration_text(b.age_seconds)}, wird aktualisiert …" } else { "Wird geladen …" }
+        return if b.loaded { l.say(.AgeUpdating).replace("{a}", "${duration_text(b.age_seconds, l)}") } else { l.say(.Loading) }
     }
-    if b.loaded { "Stand vor ${duration_text(b.age_seconds)}" } else { "Noch keine Daten von Modal." }
+    if b.loaded { l.say(.Age).replace("{a}", "${duration_text(b.age_seconds, l)}") } else { l.say(.NoBillingData) }
 }
 
 // A label and its value, shown side by side.
@@ -587,11 +587,11 @@ fn fact(label: str, move value: str) -> Fact {
     Fact { label: label.clone(), value: move value }
 }
 
-pub fn spend_facts(b: Billing) -> Vec<Fact> {
+pub fn spend_facts(b: Billing, l: Language = .German) -> Vec<Fact> {
     [
-        fact("Heute", usd_or_dash(b.today_loaded, b.today_usd)),
-        fact("Monat verbraucht (vor Guthaben)", usd_or_dash(b.loaded, b.month_metered_usd)),
-        fact("Monat zu bezahlen", usd_or_dash(b.loaded, b.month_billed_usd)),
+        fact(l.say(.Today), usd_or_dash(b.today_loaded, b.today_usd)),
+        fact(l.say(.MonthUsed), usd_or_dash(b.loaded, b.month_metered_usd)),
+        fact(l.say(.MonthBilled), usd_or_dash(b.loaded, b.month_billed_usd)),
     ]
 }
 
@@ -612,18 +612,18 @@ pub fn today_resource_facts(b: Billing) -> Vec<Fact> {
 
 pub fn server_facts(s: Session) -> Vec<Fact> {
     let m = s.metrics
-    let uptime = if m.containers > 0 { duration_text(m.uptime_seconds) } else { "–" }
+    let uptime = if m.containers > 0 { duration_text(m.uptime_seconds, s.lang) } else { "–" }
     [
-        fact("Status", status_text(s)),
-        fact("Laufende Container", "${m.containers}"),
-        fact("Laufzeit (ältester Container)", move uptime),
-        fact("Laufzeit für die Schätzung", duration_text(s.run_seconds)),
-        fact("Stundensatz", "${money_text(s.usd_per_hour)} USD/h"),
-        fact("Geschätzte Kosten", "≈ ${money_text(s.cost_usd)} USD"),
+        fact(s.lang.say(.StatusWord), status_text(s)),
+        fact(s.lang.say(.RunningContainers), "${m.containers}"),
+        fact(s.lang.say(.UptimeOldest), move uptime),
+        fact(s.lang.say(.UptimeEstimate), duration_text(s.run_seconds, s.lang)),
+        fact(s.lang.say(.HourlyRate), "${money_text(s.usd_per_hour)} USD/h"),
+        fact(s.lang.say(.EstimatedCost), "≈ ${money_text(s.cost_usd)} USD"),
     ]
 }
 
-pub fn request_facts(m: Metrics) -> Vec<Fact> {
+pub fn request_facts(m: Metrics, l: Language = .German) -> Vec<Fact> {
     // Token figures exist only once a request has succeeded.
     let replied = m.requests > m.failures && (m.prompt_tokens > 0 || m.completion_tokens > 0)
     let total = if replied { "${m.prompt_tokens} / ${m.completion_tokens}" } else { "–" }
@@ -631,12 +631,12 @@ pub fn request_facts(m: Metrics) -> Vec<Fact> {
     let speed = if m.last_tokens_per_second > 0.0 { money_text(m.last_tokens_per_second) } else { "–" }
     let seconds = if m.last_reply_seconds > 0.0 { "${money_text(m.last_reply_seconds)} s" } else { "–" }
     [
-        fact("Anfragen", "${m.requests}"),
-        fact("davon fehlgeschlagen", "${m.failures}"),
-        fact("Tokens gesamt (Eingabe / Ausgabe)", move total),
-        fact("Tokens letzte Antwort (Eingabe / Ausgabe)", move last),
-        fact("Tokens pro Sekunde", move speed),
-        fact("Dauer der letzten Anfrage", move seconds),
+        fact(l.say(.Requests), "${m.requests}"),
+        fact(l.say(.OfWhichFailed), "${m.failures}"),
+        fact(l.say(.TokensTotal), move total),
+        fact(l.say(.TokensLast), move last),
+        fact(l.say(.TokensPerSecond), move speed),
+        fact(l.say(.LastDuration), move seconds),
     ]
 }
 
@@ -651,11 +651,11 @@ pub struct Setting {
 pub fn settings(app: App) -> Vec<Setting> {
     let s = app.session
     let dir = if app.project_dir.is_empty() { "~/modal" } else { app.project_dir.clone() }
-    let context = if app.context_bad { "${s.model.context} Tokens (LLM_CONTEXT ist keine positive ganze Zahl; so wird nicht bereitgestellt)" } else { "${s.model.context} Tokens" }
+    let context = if app.context_bad { app.session.lang.say(.ContextRefusedSetting).replace("{a}", "${s.model.context}") } else { "${s.model.context} Tokens" }
     [
-        Setting { title: "Stundensatz", value: "${money_text(s.usd_per_hour)} USD/h (${rate_source(s)})", variable: "DASHBOARD_USD_PER_HOUR", note: "Für die Kostenschätzung. Ohne Angabe gilt der Tarif von Modal, sonst 2.00 USD/h." },
-        Setting { title: "Gratisguthaben pro Monat", value: "${money_text(s.billing.credits_included_usd)} USD", variable: "DASHBOARD_USD_CREDITS", note: "Daraus wird das Restguthaben berechnet. Standard: 30 USD." },
-        Setting { title: "Datenordner", value: move dir, variable: "DASHBOARD_PROJECT_DIR", note: "Hier liegen serve.py und deine Modelle (models.json), gebraucht für «Bereitstellen» und «Herunterladen»." },
-        Setting { title: "Kontextgrösse", value: move context, variable: "LLM_CONTEXT", note: "Des aktiven Modells. Die Variable gilt für jedes Modell und wirkt erst beim Bereitstellen. Ein im Terminal mit anderem Wert bereitgestellter Server wird hier nicht erkannt." },
+        Setting { title: app.session.lang.say(.HourlyRate), value: "${money_text(s.usd_per_hour)} USD/h (${rate_source(s)})", variable: "DASHBOARD_USD_PER_HOUR", note: app.session.lang.say(.HourlyRateNote) },
+        Setting { title: app.session.lang.say(.FreeCredit), value: "${money_text(s.billing.credits_included_usd)} USD", variable: "DASHBOARD_USD_CREDITS", note: app.session.lang.say(.FreeCreditNote) },
+        Setting { title: app.session.lang.say(.DataFolder), value: move dir, variable: "DASHBOARD_PROJECT_DIR", note: app.session.lang.say(.DataFolderNote) },
+        Setting { title: app.session.lang.say(.ContextSizeTitle), value: move context, variable: "LLM_CONTEXT", note: app.session.lang.say(.ContextSizeNote) },
     ]
 }

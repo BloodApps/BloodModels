@@ -8,7 +8,6 @@ const FILES_EVERY_S: u64 = 300
 const DOWNLOAD_MAX_S: u64 = 5400
 /// How long a cancelled download may take to end by itself, which also ends it at Modal.
 const CANCEL_MAX_S: u64 = 10
-const NOTICE_NO_LIST: str = "Die Datei models.json wurde nicht gefunden."
 
 /// What the backend remembers about the models besides their apps.
 pub struct Shelf {
@@ -40,20 +39,20 @@ pub struct Shelf {
 /// Reads models.json. A file that is broken or gone leaves the list as it was.
 pub fn read_models(mut s: Session, mut jobs: Jobs, now_ns: u64) needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
     if jobs.shelf.next_read_ns == 0 {
-        for p in model_presets() { note_size(mut jobs.shelf.sizes, p.entry.repo, p.entry.revision, p.entry.files[0], p.bytes) }
+        for p in model_presets(s.lang) { note_size(mut jobs.shelf.sizes, p.entry.repo, p.entry.revision, p.entry.files[0], p.bytes) }
     }
     jobs.shelf.next_read_ns = after(now_ns, MODELS_EVERY_S)
     let dirs = project_dirs()
     let list = s.models.list.clone()
     s.models.list_error = ""
     if find_project(dirs) is .Some(dir) {
-        let read = model_load(std.path.join(dir, "models.json")) catch { ModelError { text } => {
+        let read = model_load(std.path.join(dir, "models.json"), s.lang) catch { ModelError { text } => {
             s.models.list_error = text.clone()
             list.clone()
         } }
-        if s.models.list_error.is_empty() && read.models.is_empty() { s.models.list_error = NOTICE_NO_LIST } else { list = read }
+        if s.models.list_error.is_empty() && read.models.is_empty() { s.models.list_error = s.lang.say(.NoticeNoList) } else { list = read }
     } else {
-        s.models.list_error = no_project_text(dirs)
+        s.models.list_error = no_project_text(dirs, s.lang)
     }
     load_records(mut jobs.shelf)
     take_list(mut s, mut jobs, move list, now_ns)
@@ -71,11 +70,11 @@ priv fn take_list(mut s: Session, mut jobs: Jobs, move list: ModelList, now_ns: 
 /// the window would be replaced by the change alone.
 priv fn list_path(mut s: Session) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
     let .Some(path) = model_file_path() else {
-        s.models.error = no_project_text(project_dirs())
+        s.models.error = no_project_text(project_dirs(), s.lang)
         return .None
     }
     if !s.models.list.models.is_empty() && !(std.sys.Fs.exists(path) ?? true) {
-        s.models.error = "$NOTICE_NO_LIST Die gezeigte Liste ist die zuletzt gelesene; es wurde nichts geändert. Bitte die Datei zuerst wiederherstellen: $path"
+        s.models.error = s.lang.say(.ListGone).replace("{a}", "${s.lang.say(.NoticeNoList)}").replace("{b}", "${path}")
         return .None
     }
     .Some(path)
@@ -105,13 +104,13 @@ pub fn model_command(mut s: Session, mut jobs: Jobs, move ask: ModelCommand, now
     match move ask {
         .Add { entry } => {
             let .Some(path) = list_path(mut s) else { return }
-            let _ = show_change(mut s, mut jobs, try model_add(path, entry), now_ns)
+            let _ = show_change(mut s, mut jobs, try model_add(path, entry, s.lang), now_ns)
         }
         .Edit { id, entry, was } => edit_model(mut s, mut jobs, id, entry, was, now_ns)
         .Remove { id } => remove_model(mut s, mut jobs, id, now_ns)
         .SetActive { id } => {
             let .Some(path) = list_path(mut s) else { return }
-            let _ = show_change(mut s, mut jobs, try model_set_active(path, id), now_ns)
+            let _ = show_change(mut s, mut jobs, try model_set_active(path, id, s.lang), now_ns)
         }
         .Download { id } => start_download(mut s, mut jobs, id, now_ns)
         .CancelDownload => cancel_download(mut jobs, now_ns)
@@ -126,7 +125,7 @@ pub fn model_command(mut s: Session, mut jobs: Jobs, move ask: ModelCommand, now
             begin_search(mut s)
             s.models.repo = .None
             s.models.repo_path = ""
-            hf_start_repo(mut jobs.hub, HfRef { repo, revision: "", path: "" })
+            hf_start_repo(mut jobs.hub, HfRef { repo, revision: "", path: "" }, s.lang)
         }
         .CloseSearch => {
             hf_abort(mut jobs.hub)
@@ -139,7 +138,7 @@ pub fn model_command(mut s: Session, mut jobs: Jobs, move ask: ModelCommand, now
             if hf_is_token(text.trim()) {
                 hf_set_token(mut jobs.hub, text)
             } else {
-                s.models.error = "Das Token enthält unerlaubte Zeichen oder ist zu lang."
+                s.models.error = s.lang.say(.TokenInvalid)
             }
         }
     }
@@ -148,7 +147,7 @@ pub fn model_command(mut s: Session, mut jobs: Jobs, move ask: ModelCommand, now
 /// The entry with this id in the list as shown, or a refusal.
 priv fn listed_entry(mut s: Session, id: str) -> Option<ModelEntry> {
     let entry = entry_of(s.models.list, id)
-    if entry.is_none() { s.models.error = "Das Modell «$id» steht nicht in der Liste." }
+    if entry.is_none() { s.models.error = s.lang.say(.ModelNotListed).replace("{a}", "${id}") }
     entry
 }
 
@@ -166,7 +165,7 @@ priv fn note_left_app(mut s: Session, mut jobs: Jobs, app: str, may_run: bool, n
         let list = s.models.list.clone()
         take_list(mut s, mut jobs, move list, now_ns)
     }
-    s.models.notice = "Falls die App $app bei Modal bereitgestellt ist, bleibt sie es, und Anfragen an ihre Adresse können sie weiterhin wecken. Beenden: modal app stop $app"
+    s.models.notice = s.lang.say(.AppStaysDeployed).replace("{a}", "${app}").replace("{b}", "${app}")
 }
 
 /// Whether the app may be deployed. Asked before its entry goes, and its watch with it.
@@ -177,9 +176,9 @@ priv fn may_be_deployed(mut s: Session, mut jobs: Jobs, app: str) -> bool {
 }
 
 /// Whether the entry `id` in the file is no longer the one that was edited.
-priv fn has_other_entry(path: str, id: str, was: Option<ModelEntry>) -> bool needs { std.sys.Fs } {
+priv fn has_other_entry(path: str, id: str, was: Option<ModelEntry>, l: Language = .German) -> bool needs { std.sys.Fs } {
     let .Some(old) = was else { return false }
-    let list = model_load(path) catch { ModelError { .. } => return false }
+    let list = model_load(path, l) catch { ModelError { .. } => return false }
     let .Some(now) = entry_of(list, id) else { return true }
     std.json.encode(now) != std.json.encode(old)
 }
@@ -189,26 +188,26 @@ priv fn edit_model(mut s: Session, mut jobs: Jobs, id: str, entry: ModelEntry, w
     let renamed = old.app != entry.app
     if renamed { s.models.error = app_refusal(mut s, mut jobs, old.app) }
     if s.models.error.is_empty() && entry.id != id && jobs.shelf.download.running && jobs.shelf.download.id == id {
-        s.models.error = "Die Kennung kann während des Downloads nicht geändert werden."
+        s.models.error = s.lang.say(.IdWhileDownloading)
     }
     if !s.models.error.is_empty() { return }
     let .Some(path) = list_path(mut s) else { return }
-    if has_other_entry(path, id, was) {
-        s.models.error = "Das Modell wurde inzwischen anderswo geändert oder entfernt. Es wurde nichts gespeichert. Bitte abbrechen und neu bearbeiten."
+    if has_other_entry(path, id, was, s.lang) {
+        s.models.error = s.lang.say(.ModelChangedElsewhere)
         return
     }
     let may_run = may_be_deployed(mut s, mut jobs, old.app)
-    if show_change(mut s, mut jobs, try model_edit(path, id, entry), now_ns) && renamed { note_left_app(mut s, mut jobs, old.app, may_run, now_ns) }
+    if show_change(mut s, mut jobs, try model_edit(path, id, entry, s.lang), now_ns) && renamed { note_left_app(mut s, mut jobs, old.app, may_run, now_ns) }
 }
 
 priv fn remove_model(mut s: Session, mut jobs: Jobs, id: str, now_ns: u64) needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
     let .Some(old) = listed_entry(mut s, id) else { return }
     s.models.error = app_refusal(mut s, mut jobs, old.app)
-    if jobs.shelf.download.running && jobs.shelf.download.id == id { s.models.error = "Das Modell wird gerade heruntergeladen. Bitte zuerst abbrechen." }
+    if jobs.shelf.download.running && jobs.shelf.download.id == id { s.models.error = s.lang.say(.ModelDownloading) }
     if !s.models.error.is_empty() { return }
     let .Some(path) = list_path(mut s) else { return }
     let may_run = may_be_deployed(mut s, mut jobs, old.app)
-    if show_change(mut s, mut jobs, try model_remove(path, id), now_ns) { note_left_app(mut s, mut jobs, old.app, may_run, now_ns) }
+    if show_change(mut s, mut jobs, try model_remove(path, id, s.lang), now_ns) { note_left_app(mut s, mut jobs, old.app, may_run, now_ns) }
 }
 
 priv fn deploy_model(mut s: Session, mut jobs: Jobs, id: str, now_ns: u64) needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
@@ -216,11 +215,11 @@ priv fn deploy_model(mut s: Session, mut jobs: Jobs, id: str, now_ns: u64) needs
     let stopping = false
     on_app(mut s, mut jobs, entry.app) { mut s, mut _t => stopping = s.stopping }
     if stopping {
-        s.models.error = NOTICE_STOPPING
+        s.models.error = s.lang.say(.NoticeStopping)
         return
     }
     if jobs.deploy.is_some() {
-        s.models.error = "Es wird gerade die App ${jobs.deploy_app} bereitgestellt. Bitte warten, bis das fertig ist."
+        s.models.error = s.lang.say(.DeployBusy).replace("{a}", "${jobs.deploy_app}")
         return
     }
     start_deploy(mut s, mut jobs, entry.app, id, entry.context, now_ns)
@@ -230,11 +229,11 @@ priv fn start_model(mut s: Session, mut jobs: Jobs, id: str, now_ns: u64) needs 
     let .Some(entry) = listed_entry(mut s, id) else { return }
     if s.models.list.active != id {
         let .Some(path) = list_path(mut s) else { return }
-        if !show_change(mut s, mut jobs, try model_set_active(path, id), now_ns) { return }
+        if !show_change(mut s, mut jobs, try model_set_active(path, id, s.lang), now_ns) { return }
     }
     // Another window may have been faster.
     if jobs.track.app != entry.app { return }
-    if jobs.track.deployed is .Some(false) { s.models.error = not_deployed_text(entry.app) }
+    if jobs.track.deployed is .Some(false) { s.models.error = not_deployed_text(entry.app, s.lang) }
     start_server(mut s, mut jobs, now_ns)
 }
 
@@ -248,23 +247,23 @@ pub fn files_refusal(s: Session, mut jobs: Jobs) -> str {
     let (state, _) = file_state(m, jobs.shelf.volume, jobs.shelf.sizes)
     if state != .Missing && state != .Partial { return "" }
     jobs.shelf.next_files_ns = 0
-    "Die Dateien von ${m.name} liegen nicht vollständig im Speicher bei Modal. Bitte das Modell zuerst herunterladen."
+    s.lang.say(.FilesIncomplete).replace("{a}", "${m.name}")
 }
 
 priv fn start_download(mut s: Session, mut jobs: Jobs, id: str, now_ns: u64) needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
     let .Some(_) = listed_entry(mut s, id) else { return }
     if jobs.download.is_some() {
-        s.models.error = "Es läuft schon ein Download. Bitte warten, bis er fertig ist."
+        s.models.error = s.lang.say(.DownloadRunning)
         return
     }
     let token = hf_token(jobs.hub)
     if !hf_is_token(token) {
-        s.models.error = "Das Token für Hugging Face enthält unerlaubte Zeichen."
+        s.models.error = s.lang.say(.HfTokenInvalid)
         return
     }
     let dirs = project_dirs()
     let .Some(dir) = find_project(dirs) else {
-        s.models.error = no_project_text(dirs)
+        s.models.error = no_project_text(dirs, s.lang)
         return
     }
     let env = child_env()
@@ -276,7 +275,7 @@ priv fn start_download(mut s: Session, mut jobs: Jobs, id: str, now_ns: u64) nee
     jobs.shelf.download_token = token
     jobs.shelf.download = Download { id: id.clone(), running: true, began_ns: now_ns }
     if launch_in_project(mut jobs.download, jobs.programs, ["run", "-q", "serve.py::download"], dir, move env, DOWNLOAD_MAX_S) is .Some(why) {
-        end_download(mut jobs, why, now_ns)
+        end_download(mut jobs, why, now_ns, s.lang)
     }
 }
 
@@ -288,11 +287,11 @@ priv fn cancel_download(mut jobs: Jobs, now_ns: u64) needs { std.sys.Process, st
     if launch_detached(["kill", "-INT", "$pid"]).is_some() { jobs.shelf.download.cancel_ns = .Some(0) }
 }
 
-priv fn end_download(mut jobs: Jobs, r: JobResult, now_ns: u64) {
+priv fn end_download(mut jobs: Jobs, r: JobResult, now_ns: u64, l: Language = .German) {
     // Checked before anything is cut off: half a token is still a secret.
     let secret = jobs.shelf.download_token.clone()
     jobs.shelf.download_token = ""
-    let shown = if r is .Exited { code, stdout, stderr } { JobResult.Exited { code, stdout: without_key(stdout, secret), stderr: without_key(stderr, secret) } } else { r.clone() }
+    let shown = if r is .Exited { code, stdout, stderr } { JobResult.Exited { code, stdout: without_key(stdout, secret, l), stderr: without_key(stderr, secret, l) } } else { r.clone() }
     let was_cancelled = jobs.shelf.download.cancel_ns.is_some()
     jobs.shelf.download.running = false
     jobs.shelf.download.cancel_ns = .None
@@ -300,21 +299,21 @@ priv fn end_download(mut jobs: Jobs, r: JobResult, now_ns: u64) {
     // Also after a failure: it may have got through.
     jobs.shelf.next_files_ns = now_ns
     if r is .Exited { code: 0, .. } { return }
-    jobs.shelf.download.error = if was_cancelled { "Der Download wurde abgebrochen." } else { "Der Download ist fehlgeschlagen:\n${failure_text(shown, 8)}" }
+    jobs.shelf.download.error = if was_cancelled { l.say(.DownloadCancelled) } else { l.say(.DownloadFailed).replace("{a}", "${failure_text(shown, 8, l)}") }
 }
 
-priv fn collect_download(mut jobs: Jobs, now_ns: u64) needs { std.sys.Process } {
+priv fn collect_download(mut jobs: Jobs, now_ns: u64, l: Language = .German) needs { std.sys.Process } {
     if poll_child(mut jobs.download) is .Some(r) {
-        end_download(mut jobs, r, now_ns)
+        end_download(mut jobs, r, now_ns, l)
         return
     }
     if jobs.download.is_none() { return }
     if jobs.shelf.download.cancel_ns is .Some(at) && now_ns >= after(at, CANCEL_MAX_S) {
         drop_child(mut jobs.download)
-        end_download(mut jobs, .Broken, now_ns)
+        end_download(mut jobs, .Broken, now_ns, l)
         return
     }
-    jobs.shelf.download.line = last_line(jobs.download, jobs.shelf.download_token)
+    jobs.shelf.download.line = last_line(jobs.download, jobs.shelf.download_token, l)
 }
 
 priv fn collect_files(mut jobs: Jobs) needs { std.sys.Process } {
@@ -344,24 +343,24 @@ priv fn search_hub(mut s: Session, mut jobs: Jobs, text: str) needs { std.sys.Pr
     let lower = std.text.ascii_lower_str(text)
     let is_address = lower.contains("://") || lower.contains("huggingface.co") || lower.contains("hf.co/")
     try {
-        let found = hf_parse_ref(text)?
+        let found = hf_parse_ref(text, s.lang)?
         s.models.hits = []
         s.models.repo_path = found.path.clone()
-        hf_start_repo(mut jobs.hub, found)
+        hf_start_repo(mut jobs.hub, found, s.lang)
     } catch {
         HfError { text: why } => {
             if is_address {
                 hf_abort(mut jobs.hub)
                 s.models.search_error = why.clone()
             } else {
-                hf_start_search(mut jobs.hub, text)
+                hf_start_search(mut jobs.hub, text, s.lang)
             }
         }
     }
 }
 
 priv fn collect_hub(mut s: Session, mut jobs: Jobs) needs { std.sys.Process, std.sys.Env } {
-    let .Some(event) = hf_poll(mut jobs.hub) else { return }
+    let .Some(event) = hf_poll(mut jobs.hub, s.lang) else { return }
     match move event {
         .Hits { hits } => s.models.hits = move hits
         .Repo { found } => {
@@ -378,7 +377,7 @@ priv fn collect_hub(mut s: Session, mut jobs: Jobs) needs { std.sys.Process, std
 
 pub fn collect_models(mut s: Session, mut jobs: Jobs, now_ns: u64) needs { std.sys.Process, std.sys.Env } {
     collect_files(mut jobs)
-    collect_download(mut jobs, now_ns)
+    collect_download(mut jobs, now_ns, s.lang)
     collect_hub(mut s, mut jobs)
 }
 
@@ -489,7 +488,7 @@ priv fn finish_row(mut row: ModelRow, shelf: Shelf, s: Session, t: Track, rate: 
 pub fn refresh_models(mut s: Session, mut jobs: Jobs, now_ns: u64, wall_s: i64) needs { std.sys.Env } {
     s.models.files_loading = !jobs.shelf.dirs.is_empty() || !jobs.shelf.marking.is_empty()
     let context = std.sys.Env.var("LLM_CONTEXT") ?? ""
-    s.models.files_error = if jobs.shelf.files_failed { "Der Speicher bei Modal konnte nicht gelesen werden." } else { "" }
+    s.models.files_error = if jobs.shelf.files_failed { s.lang.say(.VolumeUnreadable) } else { "" }
     s.models.searching = hf_is_busy(jobs.hub)
     s.models.token = if hf_has_typed(jobs.hub) { .Typed } else if hf_token(jobs.hub).is_empty() { .Missing } else { .Environment }
     let rows: Vec<ModelRow> = []
