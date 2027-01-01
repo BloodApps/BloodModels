@@ -100,10 +100,10 @@ test "the watched apps follow the list, but one that runs is kept" {
     let t = Track {}
     let others: Vec<Watch> = []
     let _ = apply_list(mut s, mut t, mut others, two_models("eins"), [], "", 0)
-    for w in mut others {
-        if w.t.app == "app-2" {
-            w.t.app_ids = ["ap-2"]
-            on_list(mut w.s, mut w.t, said("[${container_row("ta-2", "ap-2", "app-2")}]"), 0, 1000)
+    for i in 0..others.len() {
+        if others[i].t.app == "app-2" {
+            others[i].t.app_ids = ["ap-2"]
+            on_list(mut others[i].s, mut others[i].t, said("[${container_row("ta-2", "ap-2", "app-2")}]"), 0, 1000)
         }
     }
     let alone = two_models("eins")

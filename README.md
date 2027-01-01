@@ -17,7 +17,7 @@ What it cannot do yet:
 
 ## Install
 
-You need Blood 0.0.25, Clang 19 or newer, wgpu-native, curl and the Modal CLI, signed in with `modal setup`.
+You need Blood 0.0.30, Clang 19 or newer, wgpu-native, curl and the Modal CLI, signed in with `modal setup`.
 
 ```sh
 ./install.sh

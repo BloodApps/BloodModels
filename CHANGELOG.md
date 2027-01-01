@@ -10,6 +10,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- The app is built with Blood 0.0.30 (before: 0.0.25), and scrolling with the mouse wheel is smooth now.
+  Run `blood update`, then `./install.sh` again.
 - The app is now called BloodModels: window, command `bloodmodels`, menu entry, icon and config folder. An existing installation keeps its models and API key; run `./install.sh` again.
 - The app is called BloodCloud everywhere: window, command `bloodcloud`, menu entry, icon and config folder. An existing installation keeps its models and API key; run `./install.sh` again.
 
