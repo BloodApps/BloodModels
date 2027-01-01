@@ -39,6 +39,8 @@ if [ "${CI:-}" = true ]; then
 fi
 
 bash -n install.sh
+# A public address lets anyone start the GPU at the owner's cost.
+if grep -nE 'unauthenticated *=' serve.py; then echo 'serve.py must not accept unauthenticated requests' >&2; exit 1; fi
 cd dashboard
 blood pkg fetch
 blood check

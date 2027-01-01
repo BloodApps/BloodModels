@@ -26,3 +26,8 @@ You need Blood 0.0.25, Clang 19 or newer, wgpu-native, curl and the Modal CLI, s
 Then start it with `bloodcloud` or from the application menu.
 
 **Running a model costs money** on your Modal account. The manual says which actions do.
+
+Every request to a model needs a proxy token of your Modal workspace, which is also the API key:
+create it with `modal workspace proxy-tokens create`, allow it with
+`modal workspace proxy-tokens allow wk-… main` and enter `wk-….ws-…` under “Settings”. Models
+deployed with an earlier version stay public until you deploy them again or stop them.

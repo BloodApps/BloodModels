@@ -200,21 +200,13 @@ fn confirm_box(risk: Risk, k: KeyState, mut v: ui.View<Msg>, l: Language = .Germ
 }
 
 fn key_actions(k: KeyState, mut v: ui.View<Msg>, l: Language = .German) {
-    let pending = !k.pending_masked.is_empty()
-    if !pending && k.source is .Missing | .Loading { return }
+    // The server takes the key from Modal's proxy, so there is nothing to write there.
+    if k.pending_masked.is_empty() { return }
     v.row("actions", ui.Box { gap: 8.0 }) { mut v =>
-        button("write", l.say(.WriteToModal), if pending { .Primary } else { .Secondary }, .Fixed { pt: 180.0 }, .KeyWrite, mut v)
-        if pending {
-            button("keep", l.say(.KeepLocally), .Secondary, .Fixed { pt: 180.0 }, .KeyKeepLocally, mut v)
-            button("discard", l.say(.Discard), .Secondary, .Fixed { pt: 110.0 }, .KeyDiscard, mut v)
-        }
+        button("keep", l.say(.KeepLocally), .Primary, .Fixed { pt: 180.0 }, .KeyKeepLocally, mut v)
+        button("discard", l.say(.Discard), .Secondary, .Fixed { pt: 110.0 }, .KeyDiscard, mut v)
     }
-    let help = if pending {
-        l.say(.KeyHelpPending)
-    } else {
-        l.say(.KeyHelp)
-    }
-    caption("help", help, mut v)
+    caption("help", l.say(.KeyHelpPending), mut v)
 }
 
 fn key_entry(app: App, mut v: ui.View<Msg>) {
@@ -227,10 +219,10 @@ fn key_entry(app: App, mut v: ui.View<Msg>) {
             v.on_key(ui.KeyIn.Enter, ui.Mods {}, Msg.KeyEnter)
             button("enter", app.session.lang.say(.Apply), .Secondary, .Fixed { pt: 120.0 }, .KeyEnter, mut v)
         }
+        caption("token", app.session.lang.say(.ProxyTokenHint), mut v)
         caption("visible", app.session.lang.say(.TypingVisible), mut v)
     }
     v.row("more", ui.Box { gap: 8.0 }) { mut v =>
-        if can_take_key(k) { button("generate", app.session.lang.say(.GenerateKey), .Secondary, .Fixed { pt: 210.0 }, .KeyGenerate, mut v) }
         button("reload", app.session.lang.say(.Reload), .Secondary, .Fixed { pt: 130.0 }, .KeyReload, mut v)
         if has_saved_key(k) { button("forget", app.session.lang.say(.ForgetKey), .Secondary, .Fixed { pt: 200.0 }, .KeyForget, mut v) }
     }
