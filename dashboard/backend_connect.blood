@@ -3,7 +3,7 @@
 //
 // For the window
 //   - Keep one `Connect` (plain data, for drawing) next to the `Session`, and one `ConnectJobs`
-//     (linear, from `connect_jobs()`) next to `Jobs`.
+//     (linear, from `connect_jobs(net)`) next to `Jobs`.
 //   - Pass every click and every tick to `connect_step`, a tick after the backend's own `step`:
 //
 //         let facts = connect_facts(session, active_key(jobs.keys) ?? "")
@@ -63,7 +63,7 @@ pub enum LinkState {
 /// is the reason, ready to be shown.
 pub struct ConnectCard {
     pub tool: ConnectTool
-    /// The program itself; for `OpenAi` that is curl, which only the test needs.
+    /// The program itself; `OpenAi` needs none.
     pub installed: bool = false
     pub link: LinkState = .NotConnected
     /// The id of the model it is connected to; empty if none.
@@ -189,6 +189,10 @@ linear struct TestRun {
 }
 
 pub linear struct ConnectJobs {
+    priv net: Net
+    /// The request of the OpenAI test, once its script has run, and the key that it was sent with.
+    priv ask: Option<Call>
+    priv asked_with: str
     priv run: Option<TestRun>
     /// The empty folder in which it runs.
     priv dir: str
@@ -202,14 +206,17 @@ pub linear struct ConnectJobs {
     priv saw_start: bool
 }
 
-pub fn connect_jobs() -> ConnectJobs {
-    ConnectJobs { run: .None, dir: "", next_look_ns: 0, looked_at: "", asked_ns: 0, began_ns: 0, saw_start: false }
+/// For the window; the OpenAI test asks the server through `net`.
+pub fn connect_jobs(move net: Net) -> ConnectJobs {
+    ConnectJobs { net: move net, ask: .None, asked_with: "", run: .None, dir: "", next_look_ns: 0, looked_at: "", asked_ns: 0, began_ns: 0, saw_start: false }
 }
 
 /// Ends a running test. Files that are written stay.
 pub fn connect_shutdown(move jobs: ConnectJobs) needs { std.sys.Process, std.sys.Fs } {
     end_run(mut jobs)
-    let ConnectJobs { run, dir: _, next_look_ns: _, looked_at: _, asked_ns: _, began_ns: _, saw_start: _ } = move jobs
+    let ConnectJobs { net, ask, asked_with: _, run, dir: _, next_look_ns: _, looked_at: _, asked_ns: _, began_ns: _, saw_start: _ } = move jobs
+    call_close(move ask)
+    net_close(move net)
     abort_run(move run)
 }
 
@@ -318,7 +325,8 @@ priv fn is_installed(t: ConnectTool, p: Places) -> bool needs { std.sys.Fs, std.
     let name = match t {
         .OpenCode => "opencode"
         .ClaudeCode => "claude"
-        .OpenAi => "curl"
+        // Any program can be given to its script, and the test needs none.
+        .OpenAi => return true
     }
     let dirs = path_folders()
     // The scripts look there as well.
@@ -615,7 +623,7 @@ priv fn not_installed(t: ConnectTool, l: Language = .German) -> str {
     match t {
         .OpenCode => l.say(.OpenCodeMissing)
         .ClaudeCode => l.say(.ClaudeCodeMissing)
-        .OpenAi => l.say(.CurlMissingForTest)
+        .OpenAi => ""
     }
 }
 
@@ -1013,6 +1021,10 @@ priv fn launch_test(mut c: Connect, mut jobs: ConnectJobs, facts: ConnectFacts, 
 }
 
 priv fn poll_test(mut c: Connect, mut jobs: ConnectJobs, facts: ConnectFacts, now_ns: u64) needs { std.sys.Process, std.sys.Fs } {
+    if jobs.ask.is_some() {
+        poll_ask(mut c, mut jobs, facts, now_ns)
+        return
+    }
     let .Some(run) = move std.mem.replace(mut jobs.run, .None) else {
         finish(mut c, mut jobs, .Failed, facts.lang.say(.TestEnded))
         return
@@ -1039,8 +1051,12 @@ priv fn poll_test(mut c: Connect, mut jobs: ConnectJobs, facts: ConnectFacts, no
     let passed = false
     let text = if late && exit.is_none() {
         facts.lang.say(.TestTimedOut).replace("{a}", "${TEST_MAX_S / 60}")
+    } else if code is .Some(0) && c.trial.tool is .OpenAi {
+        // The script has run; now the request with what it found.
+        ask_server(mut c, mut jobs, facts, said)
+        return
     } else if code is .Some(0) {
-        let reply = if c.trial.tool is .OpenAi { parse_reply(said) ?? "" } else { said }
+        let reply = said
         passed = !reply.trim().is_empty()
         if passed { reply } else { facts.lang.say(.NoProgramOutput) }
     } else if code is .Some(n) {
@@ -1050,11 +1066,44 @@ priv fn poll_test(mut c: Connect, mut jobs: ConnectJobs, facts: ConnectFacts, no
     }
     text = tail_text(text, 12)
     if !passed {
-        for more in [tail_text(errors, 8), tail_text(said, 8)] {
+        // What the OpenAI script prints holds the key and is never shown.
+        let printed = if c.trial.tool is .OpenAi { "" } else { tail_text(said, 8) }
+        for more in [tail_text(errors, 8), printed] {
             if !more.is_empty() { text.push("\n$more") }
         }
     }
     finish(mut c, mut jobs, if passed { .Passed } else { .Failed }, without_key(text, facts.secret, facts.lang))
+}
+
+priv fn ask_server(mut c: Connect, mut jobs: ConnectJobs, facts: ConnectFacts, printed: str) needs { std.sys.Process, std.sys.Fs } {
+    let .Some(key) = openai_test_key(printed, facts.model) else {
+        finish(mut c, mut jobs, .Failed, facts.lang.say(.ReconnectFirst))
+        return
+    }
+    let request = NetRequest { url: "${facts.model.url}/v1/chat/completions", token: key.clone(), body: openai_test_body(c.trial.model), max_s: TEST_MAX_S - 10 }
+    call_put(mut jobs.ask, net_start(jobs.net, move request))
+    jobs.asked_with = key
+}
+
+priv fn poll_ask(mut c: Connect, mut jobs: ConnectJobs, facts: ConnectFacts, now_ns: u64) needs { std.sys.Process, std.sys.Fs } {
+    let done = call_poll(mut jobs.ask) { _status, mut _body => }
+    let passed = false
+    let text = match done {
+        .None => {
+            if now_ns < after(jobs.began_ns, TEST_MAX_S) { return }
+            facts.lang.say(.TestTimedOut).replace("{a}", "${TEST_MAX_S / 60}")
+        }
+        .Some(.Answer { status: 200, body }) => {
+            let reply = parse_reply(body) ?? ""
+            passed = !reply.trim().is_empty()
+            if passed { tail_text(reply, 12) } else { facts.lang.say(.NoProgramOutput) }
+        }
+        .Some(.Answer { status, body }) => "${facts.lang.say(.ServerError).replace("{a}", "${status}")}\n${tail_text(body, 8)}"
+        .Some(failed) => chat_problem(failed, Reply {}, 0, facts.lang)
+    }
+    // The server may quote what it got: neither this window's key nor the script's is shown.
+    let shown = without_key(without_key(text, jobs.asked_with, facts.lang), facts.secret, facts.lang)
+    finish(mut c, mut jobs, if passed { .Passed } else { .Failed }, shown)
 }
 
 priv fn finish(mut c: Connect, mut jobs: ConnectJobs, phase: TestPhase, text: str) needs { std.sys.Process, std.sys.Fs } {
@@ -1065,6 +1114,8 @@ priv fn finish(mut c: Connect, mut jobs: ConnectJobs, phase: TestPhase, text: st
 
 /// Ends the script with all it has started, and removes its folder.
 priv fn end_run(mut jobs: ConnectJobs) needs { std.sys.Process, std.sys.Fs } {
+    call_drop(mut jobs.ask)
+    jobs.asked_with = ""
     abort_run(move std.mem.replace(mut jobs.run, .None))
     let dir = std.mem.replace(mut jobs.dir, "")
     if !dir.is_empty() { let _ = (try std.sys.Fs.remove_tree(dir)).ok() }

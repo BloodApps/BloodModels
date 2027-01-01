@@ -130,11 +130,19 @@ test "a start under way is not forgotten when the model changes" {
         defer std.r#test.TempDir.close_quiet(move dir)
         let d = dir.path()
         let s = session_new()
-        let jobs = model_jobs(d)
-        put_in(d, "answer", "x\n503")
+        let queue = net_queue()
+        let jobs = model_jobs_with(d, net_of(queue))
         assert check_until(mut s, mut jobs, 1000) { s => s.status is .Off }
         step(mut s, mut jobs, .Start)
-        ticks(mut s, mut jobs, 60, 0)
+        // The server is still loading.
+        for _ in 0..60 {
+            fake_replies(queue) { request =>
+                let _ = note_address(d, request)
+                (503u64, "x")
+            }
+            step(mut s, mut jobs, .Tick)
+            wait_really()
+        }
         assert got(d, "urls").contains("/health")
         tell(mut s, mut jobs, .SetActive { id: "zwei" })
         assert row_of(s, "qwen4-35b").woken && dashboard.running_others(s).len() == 1
@@ -147,6 +155,7 @@ test "a start under way is not forgotten when the model changes" {
         assert check_until(mut s, mut jobs, 1000) { s => row_of(s, "qwen4-35b").containers == 1 }
         assert !row_of(s, "qwen4-35b").woken && !row_of(s, "qwen4-35b").listed
         shutdown(move jobs)
+        net_queue_release(move queue)
     }
 }
 
@@ -157,7 +166,6 @@ test "a woken server that never shows is given up after the start limit" {
         let d = dir.path()
         let s = session_new()
         let jobs = model_jobs(d)
-        put_in(d, "answer", "x\n500")
         assert check_until(mut s, mut jobs, 1000) { s => s.status is .Off }
         step(mut s, mut jobs, .Start)
         ticks(mut s, mut jobs, 60, 0)

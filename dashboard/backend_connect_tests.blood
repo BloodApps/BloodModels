@@ -1,5 +1,6 @@
 // Connecting and testing with fake programs in a temporary home. PATH holds only the fakes and a
-// few harmless tools, so neither a real `opencode`, `claude` or `curl` nor the real keyring can run.
+// few harmless tools, so neither a real `opencode` or `claude` nor the real keyring can run. The
+// request of the OpenAI test goes to a server of the test on 127.0.0.1.
 // `pgrep` is a fake too, so the desktop script can only ever signal processes that a test started.
 
 const CONNECT_KEY: str = "sk-geheim-\"quote\\0123"
@@ -25,8 +26,10 @@ priv fn connect_fakes(dir: str) needs { std.sys.Fs } {
     let log = "{ for a; do echo \"arg:$$a\"; done; env; ls -A; } >'$dir/log'"
     connect_program(dir, "opencode", "$log\necho 'zu viel' >&2\necho OK")
     connect_program(dir, "claude", "$log\necho OK")
-    connect_program(dir, "curl", "$log\ncat >'$dir/curl'\nprintf '%s' '{\"choices\":[{\"message\":{\"content\":\"OK\"}}]}'")
 }
+
+/// What a server answers that does what the test asks.
+const SAYS_OK: str = "{\"choices\":[{\"message\":{\"content\":\"OK\"}}]}"
 
 priv fn connect_ready() -> ConnectFacts {
     ConnectFacts {
@@ -91,7 +94,7 @@ test "connect: a preview writes nothing, confirm writes with a backup, disconnec
         let config = "$dir/home/.config/opencode/opencode.json"
         connect_put(config, "")
         assert (try std.sys.Fs.remove(config)).is_ok() && write_new(config, SOME_CONFIG, 0o640)
-        let jobs = connect_jobs()
+        let jobs = connect_jobs(net_offline())
         let c = Connect {}
         let facts = connect_ready()
         let _ = connect_step(mut c, mut jobs, facts, .Tick)
@@ -148,13 +151,13 @@ test "connect: an entry from before is updated by connecting and removed by disc
         connect_fakes(dir)
         let config = "$dir/home/.config/opencode/opencode.json"
         let old = r#"{"a": 1, "providers": {"modal-dashboard": {"name":"Modal (dashboard)","env":["VLLM_API_KEY"],"package":"@opencode/ai/providers/openai-compatible","settings":{"baseURL":"http://127.0.0.1:9/v1"},"models":{"qwen4-35b":{"name":"qwen4-35b","capabilities":{"tools":true,"input":["text"],"output":["text"]},"limit":{"context":65536,"output":16384},"compatibility":{"reasoningField":"reasoning_content"}}}}}}"#
-        let jobs = connect_jobs()
+        let jobs = connect_jobs(net_offline())
         let c = Connect {}
         let facts = connect_ready()
         connect_now(mut c, mut jobs, facts, .OpenCode)
         connect_put(config, old)
         // A fresh state looks at the files at once; the running one only every few seconds.
-        let fresh_jobs = connect_jobs()
+        let fresh_jobs = connect_jobs(net_offline())
         let fresh = Connect {}
         let _ = connect_step(mut fresh, mut fresh_jobs, facts, .Tick)
         assert link_of(fresh, .OpenCode) == .Outdated
@@ -179,7 +182,7 @@ test "connect: a new configuration is private and goes again, .jsonc wins, a lin
         connect_fakes(dir)
         std.sys.Env.Test.set("XDG_CONFIG_HOME", "$dir/xdg")
         let folder = "$dir/xdg/opencode"
-        let jobs = connect_jobs()
+        let jobs = connect_jobs(net_offline())
         let c = Connect {}
         let facts = connect_ready()
         connect_now(mut c, mut jobs, facts, .OpenCode)
@@ -219,7 +222,7 @@ test "connect: a change between preview and confirm writes nothing and gives a n
         connect_fakes(dir)
         let config = "$dir/home/.config/opencode/opencode.json"
         connect_put(config, "{\"a\": 1}")
-        let jobs = connect_jobs()
+        let jobs = connect_jobs(net_offline())
         let c = Connect {}
         let facts = connect_ready()
         let _ = connect_step(mut c, mut jobs, facts, .PreviewConnect { tool: .OpenCode })
@@ -252,7 +255,7 @@ test "connect: scripts and entries of others stay" {
         let dir = tmp.path().clone()
         connect_world(dir)
         connect_fakes(dir)
-        let jobs = connect_jobs()
+        let jobs = connect_jobs(net_offline())
         let c = Connect {}
         let facts = connect_ready()
         let script = "$dir/home/.local/bin/claude-modal"
@@ -289,7 +292,7 @@ test "connect: a broken configuration is not written, and the card says why" {
         connect_fakes(dir)
         let config = "$dir/home/.config/opencode/opencode.jsonc"
         connect_put(config, "{\"a\": }")
-        let jobs = connect_jobs()
+        let jobs = connect_jobs(net_offline())
         let c = Connect {}
         let facts = connect_ready()
         connect_now(mut c, mut jobs, facts, .OpenCode)
@@ -314,7 +317,7 @@ test "connect: the cards follow the model, the programs and PATH" {
         let dir = tmp.path().clone()
         connect_world(dir)
         connect_program(dir, "opencode", "echo OK")
-        let jobs = connect_jobs()
+        let jobs = connect_jobs(net_offline())
         let c = Connect {}
         let facts = connect_ready()
         connect_now(mut c, mut jobs, facts, .OpenCode)
@@ -343,7 +346,7 @@ test "connect: the cards follow the model, the programs and PATH" {
 }
 
 test "connect: the scripts run, with the key only in the environment or a pipe" {
-    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test } {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Random.Live, FakeNet } {
         let tmp = std.r#test.TempDir.with_prefix("dash")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let dir = tmp.path().clone()
@@ -351,47 +354,65 @@ test "connect: the scripts run, with the key only in the environment or a pipe" 
         connect_fakes(dir)
         std.sys.Env.Test.set("ANTHROPIC_API_KEY", "echt")
         connect_put("$dir/ring", CONNECT_KEY)
-        let jobs = connect_jobs()
-        let c = Connect {}
-        let facts = connect_ready()
-        for tool in [ConnectTool.OpenCode, ConnectTool.ClaudeCode, ConnectTool.OpenAi] {
-            connect_now(mut c, mut jobs, facts, tool)
-            assert !connect_read("$dir/home/.local/bin/${script_name(tool)}").contains("sk-geheim")
-            assert !connect_step(mut c, mut jobs, facts, .Test { tool })
-            assert is_testing(c)
-            connect_wait(mut c, mut jobs, facts)
-            assert c.trial.text == "OK"
-            assert c.trial.phase == .Passed && c.trial.tool == tool
-            let log = connect_read("$dir/log")
-            for line in log.lines() {
-                if line.starts_with("arg:") { assert !line.contains("sk-geheim") }
-            }
-            match tool {
-                .OpenCode => {
-                    assert log.starts_with("arg:run\narg:--standalone\narg:-m\narg:modal-dashboard/qwen4-35b\narg:Antworte nur mit OK\n")
-                    assert log.contains("\nVLLM_API_KEY=$CONNECT_KEY\n")
-                }
-                .ClaudeCode => {
-                    assert log.starts_with("arg:-p\narg:Antworte nur mit OK\n")
-                    assert log.contains("\nANTHROPIC_AUTH_TOKEN=$CONNECT_KEY\n") && log.contains("\nANTHROPIC_BASE_URL=http://127.0.0.1:9\n")
-                    assert log.contains("\nCLAUDE_CONFIG_DIR=$dir/home/.config/bloodmodels/claude\n")
-                    assert !log.contains("ANTHROPIC_API_KEY")
-                }
-                .OpenAi => {
-                    assert log.starts_with("arg:--disable\narg:--config\narg:-\n")
-                    let sent = connect_read("$dir/curl")
-                    assert sent.contains("url = \"http://127.0.0.1:9/v1/chat/completions\"\n")
-                    assert sent.contains("header = \"Authorization: Bearer ${curl_quote(CONNECT_KEY)}\"\n")
-                    assert sent.contains("data-binary = \"${curl_quote("{\"model\":\"qwen4-35b\",\"messages\":[{\"role\":\"user\",\"content\":\"Antworte nur mit OK\"}]}")}\"\n")
-                    assert sent.contains("\nfail-with-body\n")
+        let (listener, queue, url) = fake_server()?
+        let asked: std.sync.Channel<str> = std.sync.Channel.unbounded()
+        scope {
+            let serving = fork {
+                fake_serve(listener, queue) { request, fd =>
+                    let _ = std.sync.Channel.send(asked, request.clone())
+                    fake_answer(fd, "200 OK", SAYS_OK)
                 }
             }
-            // It ran in an empty folder of its own, which is gone.
-            assert log.contains("\nPWD=$dir/tmp/bloodmodels-test-")
-            assert connect_files("$dir/tmp").is_empty() && (std.sys.Fs.list("$dir/tmp") ?? []).is_empty()
+            let jobs = connect_jobs(net_of(queue))
+            let c = Connect {}
+            let facts = connect_ready()
+            facts.model.url = url.clone()
+            for tool in [ConnectTool.OpenCode, ConnectTool.ClaudeCode, ConnectTool.OpenAi] {
+                connect_now(mut c, mut jobs, facts, tool)
+                assert !connect_read("$dir/home/.local/bin/${script_name(tool)}").contains("sk-geheim")
+                let _ = try std.sys.Fs.remove("$dir/log")
+                assert !connect_step(mut c, mut jobs, facts, .Test { tool })
+                assert is_testing(c)
+                connect_wait(mut c, mut jobs, facts)
+                assert c.trial.text == "OK"
+                assert c.trial.phase == .Passed && c.trial.tool == tool
+                let log = connect_read("$dir/log")
+                for line in log.lines() {
+                    if line.starts_with("arg:") { assert !line.contains("sk-geheim") }
+                }
+                match tool {
+                    .OpenCode => {
+                        assert log.starts_with("arg:run\narg:--standalone\narg:-m\narg:modal-dashboard/qwen4-35b\narg:Antworte nur mit OK\n")
+                        assert log.contains("\nVLLM_API_KEY=$CONNECT_KEY\n")
+                        assert log.contains("\nPWD=$dir/tmp/bloodmodels-test-")
+                    }
+                    .ClaudeCode => {
+                        assert log.starts_with("arg:-p\narg:Antworte nur mit OK\n")
+                        assert log.contains("\nANTHROPIC_AUTH_TOKEN=$CONNECT_KEY\n") && log.contains("\nANTHROPIC_BASE_URL=$url\n")
+                        assert log.contains("\nCLAUDE_CONFIG_DIR=$dir/home/.config/bloodmodels/claude\n")
+                        assert !log.contains("ANTHROPIC_API_KEY")
+                        assert log.contains("\nPWD=$dir/tmp/bloodmodels-test-")
+                    }
+                    // The script only hands its settings over; no program asks the server.
+                    .OpenAi => {
+                        assert log == "(nichts)"
+                        let request = std.sync.Channel.try_recv(asked).ok() ?? ""
+                        assert request.starts_with("POST /v1/chat/completions HTTP/1.1\r\n")
+                        assert request.contains("\r\nAuthorization: Bearer $CONNECT_KEY\r\n")
+                        assert request.ends_with("\r\n\r\n{\"model\":\"qwen4-35b\",\"messages\":[{\"role\":\"user\",\"content\":\"Antworte nur mit OK\"}]}")
+                        assert !request.replace("Bearer $CONNECT_KEY", "").contains("sk-geheim")
+                    }
+                }
+                // It ran in an empty folder of its own, which is gone.
+                assert connect_files("$dir/tmp").is_empty() && (std.sys.Fs.list("$dir/tmp") ?? []).is_empty()
+            }
+            assert connect_read("$dir/home/.config/opencode/opencode.json").contains("modal-dashboard")
+            connect_shutdown(move jobs)
+            fake_end(listener, queue)
+            std.tasks.Task.join_ok(move serving)
         }
-        assert connect_read("$dir/home/.config/opencode/opencode.json").contains("modal-dashboard")
-        connect_shutdown(move jobs)
+        std.sync.Channel.release(move asked)
+        fake_close(move listener, move queue)
     }
 }
 
@@ -402,7 +423,7 @@ test "connect: the key comes from the variable, the keyring or the file, in this
         let dir = tmp.path().clone()
         connect_world(dir)
         connect_fakes(dir)
-        let jobs = connect_jobs()
+        let jobs = connect_jobs(net_offline())
         let c = Connect {}
         let facts = connect_ready()
         connect_now(mut c, mut jobs, facts, .OpenCode)
@@ -426,36 +447,111 @@ test "connect: the key comes from the variable, the keyring or the file, in this
 }
 
 test "connect: a failed test shows its code and last lines, but never the key" {
-    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test } {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Random.Live, FakeNet } {
         let tmp = std.r#test.TempDir.with_prefix("dash")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let dir = tmp.path().clone()
         connect_world(dir)
         connect_put("$dir/ring", CONNECT_KEY)
         connect_program(dir, "opencode", ". '$dir/act'")
-        connect_program(dir, "curl", "cat >/dev/null; echo '{\"error\":\"nein\"}'; echo 'curl: (22) 401' >&2; exit 22")
-        let jobs = connect_jobs()
-        let c = Connect {}
-        let facts = connect_ready()
-        connect_now(mut c, mut jobs, facts, .OpenCode)
-        connect_now(mut c, mut jobs, facts, .OpenAi)
-        for act in [("echo weg; echo 'kein Netz' >&2; exit 7", "Code 7.\nkein Netz\nweg"), ("exit 0", "keine Antwort"), ("kill -9 $$$$", "unerwartet"), ("echo \"$$VLLM_API_KEY\"; exit 1", Language.German.say(.KeyOutputHidden))] {
-            connect_put("$dir/act", act.0)
-            let _ = connect_step(mut c, mut jobs, facts, .Test { tool: .OpenCode })
+        let (listener, queue, url) = fake_server()?
+        scope {
+            let serving = fork {
+                fake_serve(listener, queue) { request, fd =>
+                    // The second time, the server quotes the key that it got.
+                    if connect_read("$dir/quote") == "(nichts)" {
+                        fake_answer(fd, "401 Unauthorized", "{\"error\":\"nein\"}")
+                    } else {
+                        fake_answer(fd, "500 Internal Server Error", request)
+                    }
+                }
+            }
+            let jobs = connect_jobs(net_of(queue))
+            let c = Connect {}
+            let facts = connect_ready()
+            facts.model.url = url.clone()
+            connect_now(mut c, mut jobs, facts, .OpenCode)
+            connect_now(mut c, mut jobs, facts, .OpenAi)
+            for act in [("echo weg; echo 'kein Netz' >&2; exit 7", "Code 7.\nkein Netz\nweg"), ("exit 0", "keine Antwort"), ("kill -9 $$$$", "unerwartet"), ("echo \"$$VLLM_API_KEY\"; exit 1", Language.German.say(.KeyOutputHidden))] {
+                connect_put("$dir/act", act.0)
+                let _ = connect_step(mut c, mut jobs, facts, .Test { tool: .OpenCode })
+                connect_wait(mut c, mut jobs, facts)
+                assert c.trial.phase == .Failed
+                assert c.trial.text.contains(act.1) && !c.trial.text.contains("geheim")
+            }
+            let _ = connect_step(mut c, mut jobs, facts, .Test { tool: .OpenAi })
             connect_wait(mut c, mut jobs, facts)
             assert c.trial.phase == .Failed
-            assert c.trial.text.contains(act.1) && !c.trial.text.contains("geheim")
+            assert c.trial.text.contains("401") && c.trial.text.contains("nein") && !c.trial.text.contains("geheim")
+            connect_put("$dir/quote", "x")
+            let _ = connect_step(mut c, mut jobs, facts, .Test { tool: .OpenAi })
+            connect_wait(mut c, mut jobs, facts)
+            assert c.trial.phase == .Failed && c.trial.text == Language.German.say(.KeyOutputHidden)
+            // A lot of output neither blocks the program nor piles up here.
+            connect_put("$dir/act", "i=0; while [ $$i -lt 20000 ]; do echo \"zeile $$i\"; echo \"laut $$i\" >&2; i=$$((i+1)); done")
+            let _ = connect_step(mut c, mut jobs, facts, .Test { tool: .OpenCode })
+            connect_wait(mut c, mut jobs, facts)
+            assert c.trial.phase == .Passed && c.trial.text.ends_with("zeile 19999") && c.trial.text.lines().len() == 12
+            connect_shutdown(move jobs)
+            fake_end(listener, queue)
+            std.tasks.Task.join_ok(move serving)
         }
-        let _ = connect_step(mut c, mut jobs, facts, .Test { tool: .OpenAi })
-        connect_wait(mut c, mut jobs, facts)
-        assert c.trial.phase == .Failed
-        assert c.trial.text.contains("Code 22") && c.trial.text.contains("401") && c.trial.text.contains("nein")
-        // A lot of output neither blocks the program nor piles up here.
-        connect_put("$dir/act", "i=0; while [ $$i -lt 20000 ]; do echo \"zeile $$i\"; echo \"laut $$i\" >&2; i=$$((i+1)); done")
-        let _ = connect_step(mut c, mut jobs, facts, .Test { tool: .OpenCode })
-        connect_wait(mut c, mut jobs, facts)
-        assert c.trial.phase == .Passed && c.trial.text.ends_with("zeile 19999") && c.trial.text.lines().len() == 12
-        connect_shutdown(move jobs)
+        fake_close(move listener, move queue)
+    }
+}
+
+test "connect: cancel and the time limit end the request of the OpenAI test" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Random.Live, FakeNet } {
+        let tmp = std.r#test.TempDir.with_prefix("dash")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path().clone()
+        connect_world(dir)
+        connect_put("$dir/ring", CONNECT_KEY)
+        let (listener, queue, url) = fake_server()?
+        let asked: std.sync.Channel<u8> = std.sync.Channel.unbounded()
+        let hung_up: std.sync.Channel<u8> = std.sync.Channel.unbounded()
+        scope {
+            let serving = fork {
+                fake_serve(listener, queue) { _request, fd =>
+                    let _ = std.sync.Channel.send(asked, 1u8)
+                    fake_wait_for_close(fd)
+                    let _ = std.sync.Channel.send(hung_up, 1u8)
+                }
+            }
+            let jobs = connect_jobs(net_of(queue))
+            let c = Connect {}
+            let facts = connect_ready()
+            facts.model.url = url.clone()
+            connect_now(mut c, mut jobs, facts, .OpenAi)
+            for how in ["cancel", "late"] {
+                let _ = connect_step(mut c, mut jobs, facts, .Test { tool: .OpenAi })
+                let reached = false
+                for _ in 0..2000 {
+                    let _ = connect_step(mut c, mut jobs, facts, .Tick)
+                    wait_really()
+                    if std.sync.Channel.try_recv(asked) is .Ok(_) {
+                        reached = true
+                        break
+                    }
+                }
+                assert reached && c.trial.phase == .Running
+                if how == "cancel" {
+                    let _ = connect_step(mut c, mut jobs, facts, .CancelTest)
+                    assert c.trial.phase == .Cancelled
+                } else {
+                    std.sys.Clock.Test.advance(std.time.seconds(600))
+                    let _ = connect_step(mut c, mut jobs, facts, .Tick)
+                    assert c.trial.phase == .Failed && c.trial.text.contains("10 Minuten")
+                }
+                assert std.sync.Channel.recv_timeout(hung_up, 10_000_000_000) is .Ok(_)
+            }
+            connect_shutdown(move jobs)
+            fake_end(listener, queue)
+            std.tasks.Task.join_ok(move serving)
+        }
+        std.sync.Channel.release(move asked)
+        std.sync.Channel.release(move hung_up)
+        fake_close(move listener, move queue)
     }
 }
 
@@ -486,7 +582,7 @@ test "connect: cancel, stop, time limit, exit and shutdown end the program with 
         connect_world(dir)
         connect_put("$dir/ring", CONNECT_KEY)
         connect_program(dir, "opencode", ". '$dir/act'")
-        let jobs = connect_jobs()
+        let jobs = connect_jobs(net_offline())
         let c = Connect {}
         let facts = connect_ready()
         connect_now(mut c, mut jobs, facts, .OpenCode)
@@ -539,7 +635,7 @@ test "connect: a test starts the server first and waits for it" {
         connect_world(dir)
         connect_fakes(dir)
         connect_put("$dir/ring", CONNECT_KEY)
-        let jobs = connect_jobs()
+        let jobs = connect_jobs(net_offline())
         let c = Connect {}
         let facts = connect_ready()
         facts.status = .Off
@@ -598,7 +694,7 @@ test "connect: a test that cannot work is refused and starts nothing" {
         let dir = tmp.path().clone()
         connect_world(dir)
         connect_fakes(dir)
-        let jobs = connect_jobs()
+        let jobs = connect_jobs(net_offline())
         let c = Connect {}
         let facts = connect_ready()
         facts.status = .Off
@@ -649,7 +745,7 @@ test "desktop: connect wraps the menu entry after a backup, disconnect restores 
         connect_put(first, MENU_ENTRY)
         connect_put(second, "[Desktop Entry]\nExec=opencode-desktop %U\n")
         let wrapper = "$dir/home/.local/bin/opencode-desktop-modal"
-        let jobs = connect_jobs()
+        let jobs = connect_jobs(net_offline())
         let c = Connect {}
         let facts = connect_ready()
         let _ = connect_step(mut c, mut jobs, facts, .PreviewConnect { tool: .OpenCode })
@@ -692,7 +788,7 @@ test "desktop: without a menu entry the step is left out, and the window says so
         let dir = tmp.path().clone()
         connect_world(dir)
         connect_fakes(dir)
-        let jobs = connect_jobs()
+        let jobs = connect_jobs(net_offline())
         let c = Connect {}
         let facts = connect_ready()
         connect_now(mut c, mut jobs, facts, .OpenCode)
@@ -713,7 +809,7 @@ test "desktop: a link, a foreign script and a changed Exec line are left alone" 
         let entry = "$dir/home/.local/share/applications/opencode-desktop.desktop"
         let wrapper = "$dir/home/.local/bin/opencode-desktop-modal"
         let script = "$dir/home/.local/bin/opencode-modal"
-        let jobs = connect_jobs()
+        let jobs = connect_jobs(net_offline())
         let c = Connect {}
         let facts = connect_ready()
 
@@ -1013,7 +1109,7 @@ test "desktop: another data folder at disconnect, and no entry at all" {
         connect_fakes(dir)
         let entry = "$dir/home/.local/share/applications/opencode-desktop.desktop"
         let wrapper = "$dir/home/.local/bin/opencode-desktop-modal"
-        let jobs = connect_jobs()
+        let jobs = connect_jobs(net_offline())
         let c = Connect {}
         let facts = connect_ready()
         connect_put(entry, MENU_ENTRY)
@@ -1043,7 +1139,7 @@ test "desktop: a broken configuration does not keep the menu entry from being pu
         connect_fakes(dir)
         let entry = "$dir/home/.local/share/applications/opencode-desktop.desktop"
         let config = "$dir/home/.config/opencode/opencode.json"
-        let jobs = connect_jobs()
+        let jobs = connect_jobs(net_offline())
         let c = Connect {}
         let facts = connect_ready()
         connect_put(entry, MENU_ENTRY)
@@ -1065,7 +1161,7 @@ test "desktop: without a saved key the card does not promise it" {
         connect_world(dir)
         connect_fakes(dir)
         connect_put("$dir/home/.local/share/applications/opencode-desktop.desktop", MENU_ENTRY)
-        let jobs = connect_jobs()
+        let jobs = connect_jobs(net_offline())
         let c = Connect {}
         let facts = connect_ready()
         connect_now(mut c, mut jobs, facts, .OpenCode)

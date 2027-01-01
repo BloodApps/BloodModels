@@ -39,7 +39,7 @@ pub fn link_text(c: ConnectCard, l: Language = .German) -> str {
         .Foreign => l.say(.ForeignFile)
     }
     if c.installed { return link }
-    let missing = if c.tool is .OpenAi { l.say(.CurlNotInstalled) } else { l.say(.NotInstalled) }
+    let missing = l.say(.NotInstalled)
     if c.link is .NotConnected { missing.clone() } else { "$missing · $link" }
 }
 

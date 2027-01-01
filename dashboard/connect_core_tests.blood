@@ -167,6 +167,15 @@ test "connect: only safe addresses and ids get into a script" {
     assert !connect_model_problem(ConnectModel { id: "a'b", url: "https://a", context: 1 }).is_empty()
 }
 
+test "connect: the key of the OpenAI test goes only to this model" {
+    let m = some_model()
+    assert openai_test_key("${m.url}/v1\n${m.id}\nsk-1\n", m) is .Some(key) && key == "sk-1"
+    for printed in ["https://elsewhere.example/v1\n${m.id}\nsk-1\n", "${m.url}/v1.example\n${m.id}\nsk-1\n", "${m.url}/v1\nother\nsk-1\n", "${m.url}/v1\n${m.id}\n\n", "", "noise\n${m.url}/v1\n${m.id}\nsk-1\n"] {
+        assert openai_test_key(printed, m).is_none()
+    }
+    assert openai_test_body("a\"b") == "{\"model\":\"a\\\"b\",\"messages\":[{\"role\":\"user\",\"content\":\"Antworte nur mit OK\"}]}"
+}
+
 test "connect: a script says what it is for" {
     for t in [ConnectTool.OpenCode, ConnectTool.ClaudeCode, ConnectTool.OpenAi] {
         let text = script_text(t, some_model(), "/home/o'neil/key")

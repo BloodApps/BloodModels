@@ -57,29 +57,6 @@ test "amounts from the environment" {
     assert parse_amount("").is_none()
 }
 
-test "curl config escapes and carries the request" {
-    assert curl_quote("a\"b\\c\nd\r\t") == "a\\\"b\\\\c\\nd\\r\\t"
-    let c = curl_config("http://x/health", "k\"1", "", 30)
-    assert c.contains("url = \"http://x/health\"\n")
-    assert c.contains("header = \"Authorization: Bearer k\\\"1\"\n")
-    assert c.contains("max-time = 30\n")
-    assert c.contains("write-out = \"\\n%{http_code}\"\n")
-    assert !c.contains("data-binary")
-    assert curl_config("http://x", "k", "{\"a\":\"\\n\"}", 30).contains("data-binary = \"{\\\"a\\\":\\\"\\\\n\\\"}\"\n")
-}
-
-test "http classification" {
-    assert classify_http(out("a\nb\n200")) is .Answer { status: 200, body: "a\nb" }
-    assert classify_http(out("\n503")) is .Answer { status: 503, body: "" }
-    assert classify_http(out("\n000")) is .Unreachable
-    assert classify_http(out("")) is .Unreachable
-    assert classify_http(.Exited { code: 28, stdout: "\n000" }) is .TimedOut
-    assert classify_http(.Exited { code: 7, stdout: "\n000" }) is .Unreachable
-    assert classify_http(.Exited { code: 60, stdout: "\n000" }) is .CurlError { code: 60 }
-    assert classify_http(.TimedOut) is .TimedOut
-    assert classify_http(.NotFound) is .NoCurl
-}
-
 test "health verdicts" {
     assert health_verdict(.Answer { status: 200, body: "" }) is .Ready
     assert health_verdict(.Answer { status: 503, body: "no upstreams available" }) is .Retry { .. }
@@ -88,7 +65,10 @@ test "health verdicts" {
     assert health_verdict(.TimedOut) is .Retry { .. }
     assert health_verdict(.Answer { status: 401, body: "" }) is .GiveUp { .. }
     assert health_verdict(.Answer { status: 404, body: "" }) is .GiveUp { .. }
-    assert health_verdict(.NoCurl) is .GiveUp { .. }
+    // A redirect is an answer like any other: it is not followed.
+    assert health_verdict(.Answer { status: 302, body: "", location: "https://example.org/" }) is .GiveUp { .. }
+    // Asking again would not help.
+    for h in [Http.Untrusted, .Refused, .TooLarge] { assert health_verdict(h) is .GiveUp { .. } }
 }
 
 test "chat body has only user and assistant lines and survives a round trip" {
@@ -129,8 +109,10 @@ test "every other chat answer is a German failure text without the server's word
         (.Answer { status: 200, body: "geheim" }, "nicht lesbar"),
         (.TimedOut, "rechtzeitig"),
         (.Unreachable, "nicht erreichbar"),
-        (.NoCurl, "curl"),
-        (.CurlError { code: 3 }, "curl-Fehler 3"),
+        (.Untrusted, "Zertifikat"),
+        (.Refused, "nicht gesendet"),
+        (.TooLarge, "zu gross"),
+        (.Answer { status: 302, body: "geheim" }, "302"),
     ]
     for c in cases {
         let problem = chat_problem(c.0, Reply {}, 70000)
@@ -157,12 +139,12 @@ test "start: 503 waits, 200 ends the health loop and the container is ready" {
         begin_start(mut s, mut t, 0)
         refresh(mut s, t, 0, T0)
         assert is_starting(s)
-        on_health(mut s, mut t, out("no upstreams available\n503"), after(0, 1))
+        on_health(mut s, mut t, .Answer { status: 503, body: "no upstreams available" }, after(0, 1))
         assert s.starting
         assert t.next_health_ns == after(0, 6)
         list_at(mut s, mut t, LIST_ONE, 5)
         assert is_starting(s)
-        on_health(mut s, mut t, out("{\"status\":\"ok\"}\n200"), after(0, 7))
+        on_health(mut s, mut t, .Answer { status: 200, body: "{\"status\":\"ok\"}" }, after(0, 7))
         refresh(mut s, t, after(0, 7), T0 + 7)
         assert !s.starting
         assert is_ready(s)
@@ -175,7 +157,7 @@ test "start: a wrong key ends it with a notice" {
         let s = blank_session()
         let t = deployed_track()
         begin_start(mut s, mut t, 0)
-        on_health(mut s, mut t, out("\n401"), 1)
+        on_health(mut s, mut t, .Answer { status: 401, body: "" }, 1)
         assert !s.starting
         assert s.wake_error == Language.German.say(.NoticeBadKey)
     }
@@ -273,7 +255,13 @@ test "a failing list keeps the status and says so until it works again" {
 }
 
 priv fn streamed(content: str) -> str {
-    "data: {\"choices\":[{\"delta\":{\"content\":\"$content\"},\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":7},\"timings\":{\"predicted_per_second\":20.5}}\n\ndata: [DONE]\n\n\n200"
+    "data: {\"choices\":[{\"delta\":{\"content\":\"$content\"},\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":7},\"timings\":{\"predicted_per_second\":20.5}}\n\ndata: [DONE]\n\n"
+}
+
+/// What the backend makes of a finished chat request: the body arrives before the end.
+priv fn chat_ended(mut s: Session, mut t: Track, status: u64, body: str, now_ns: u64) {
+    if status == 200 { on_chat_data(mut s, mut t, std.bytes.of_str(body), now_ns) }
+    on_chat(mut s, mut t, .Answer { status, body: "" }, now_ns)
 }
 
 test "chat: a 503 is tried again while the model loads, until the start limit" {
@@ -282,20 +270,20 @@ test "chat: a 503 is tried again while the model loads, until the start limit" {
         let t = deployed_track()
         queue_chat(mut s, mut t, "Hallo", 0)
         begin_chat(mut s, mut t, after(0, 1))
-        on_chat(mut s, mut t, out("no upstreams available\n503"), after(0, 2))
+        chat_ended(mut s, mut t, 503, "no upstreams available", after(0, 2))
         assert s.sending && t.loading && t.retry_ns is .Some(_) && s.chat.len() == 1
         assert s.metrics.failures == 0
         begin_chat(mut s, mut t, after(0, 7))
         assert s.metrics.requests == 1
         on_chat_data(mut s, mut t, std.bytes.of_str("data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"hm\"}}]}\n\n"), after(0, 8))
         assert s.chat.len() == 2 && s.chat[1].reasoning == "hm" && s.chat[1].text == "" && !t.loading
-        on_chat(mut s, mut t, out(streamed("hoi")), after(0, 9))
+        chat_ended(mut s, mut t, 200, streamed("hoi"), after(0, 9))
         assert !s.sending && s.chat[1].text == "hoi" && s.chat[1].reasoning == "hm"
         assert s.metrics.failures == 0 && s.metrics.last_prompt_tokens == 5
 
         queue_chat(mut s, mut t, "weiter", after(0, 10))
         begin_chat(mut s, mut t, after(0, 10))
-        on_chat(mut s, mut t, out("loading\n503"), after(0, 10 + START_LIMIT_S))
+        chat_ended(mut s, mut t, 503, "loading", after(0, 10 + START_LIMIT_S))
         assert !s.sending && t.retry_ns.is_none() && s.wake_error.contains("503")
         assert s.metrics.requests == 2 && s.metrics.failures == 1
     }
@@ -340,7 +328,7 @@ test "chat: a reply proves readiness and fills the metrics, a 503 takes readines
         let t = deployed_track()
         list_at(mut s, mut t, LIST_ONE, 0)
         begin_chat(mut s, mut t, after(0, 1))
-        on_chat(mut s, mut t, out(streamed("hoi")), after(0, 3))
+        chat_ended(mut s, mut t, 200, streamed("hoi"), after(0, 3))
         refresh(mut s, t, after(0, 3), T0 + 3)
         assert is_ready(s)
         assert !s.sending
@@ -349,7 +337,7 @@ test "chat: a reply proves readiness and fills the metrics, a 503 takes readines
         assert s.metrics.last_reply_seconds == 2.0
         assert s.metrics.last_tokens_per_second == 20.5
         begin_chat(mut s, mut t, after(0, 4))
-        on_chat(mut s, mut t, out("no upstreams available\n503"), after(0, 5))
+        chat_ended(mut s, mut t, 503, "no upstreams available", after(0, 5))
         assert s.sending
         cancel_chat(mut s, mut t)
         refresh(mut s, t, after(0, 5), T0 + 5)
@@ -804,11 +792,11 @@ test "a waiting start shows the time and the last answer; its error outlives fai
         let t = deployed_track()
         begin_start(mut s, mut t, 0)
         on_apps(mut s, mut t, out(r#"[{"description":"qwen4-35b","state":"deployed"}]"#))
-        on_health(mut s, mut t, out("no upstreams available\n503"), after(0, 70))
+        on_health(mut s, mut t, .Answer { status: 503, body: "no upstreams available" }, after(0, 70))
         refresh(mut s, t, after(0, 70), T0)
         assert s.start_seconds == 70
         assert s.start_detail.contains("503")
-        on_health(mut s, mut t, out("modal-http: invalid function call\n404"), after(0, 75))
+        on_health(mut s, mut t, .Answer { status: 404, body: "modal-http: invalid function call" }, after(0, 75))
         on_list(mut s, mut t, .TimedOut, after(0, 76), T0)
         list_at(mut s, mut t, "[]", 80)
         assert s.start_seconds == 0
@@ -1101,14 +1089,14 @@ test "chat: a cancelled request still counts as pending at a Stop" {
 test "chat: after an answered message a Stop leaves the app alone, after a timeout it does not" {
     provide { std.sys.Env.Empty } {
         let left: Vec<bool> = []
-        for result in [out(streamed("hoi")), JobResult.TimedOut] {
+        for answered in [true, false] {
             let s = blank_session()
             let t = deployed_track()
             list_at(mut s, mut t, LIST_ONE, 0)
             queue_chat(mut s, mut t, "Hallo", after(0, 1))
             begin_chat(mut s, mut t, after(0, 1))
             t.woken_ns = .Some(after(0, 1))
-            on_chat(mut s, mut t, result, after(0, 3))
+            if answered { chat_ended(mut s, mut t, 200, streamed("hoi"), after(0, 3)) } else { on_chat(mut s, mut t, .TimedOut, after(0, 3)) }
             assert !s.sending
             begin_stop(mut s, mut t, after(0, 4))
             assert unfinished_stops(t) == ["ta-1"]
@@ -1124,7 +1112,7 @@ test "chat: a retry keeps the error of a failed deploy" {
         let t = Track { app_ids: ["ap-1"] }
         queue_chat(mut s, mut t, "Hallo", 0)
         begin_chat(mut s, mut t, 1)
-        on_chat(mut s, mut t, .Exited { code: 0, stdout: "x\n503" }, after(0, 2))
+        chat_ended(mut s, mut t, 503, "x", after(0, 2))
         begin_deploy(mut s, mut t, after(0, 3))
         on_deploy(mut s, mut t, .Exited { code: 1, stdout: "" }, "kaputt", after(0, 4))
         assert s.deploy_error.contains("kaputt")

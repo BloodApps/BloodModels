@@ -1,4 +1,4 @@
-// Fake answers and a fake `curl` only: nothing reaches the network.
+// Fake answers only: the tests play the network themselves, and nothing is connected.
 
 const HF_TEST_TOKEN: str = "hf_test"
 const HF_TEST_SHA: str = "15a106ab34b68be0f4198355b9292c4d92fa9a3b"
@@ -51,18 +51,18 @@ test "addresses are encoded" {
 }
 
 test "the token goes to huggingface.co only" {
-    let c = hf_curl_config("https://huggingface.co/api/models", HF_TEST_TOKEN)
-    assert c.contains("Authorization: Bearer $HF_TEST_TOKEN")
-    assert !c.contains("location")
-    assert !hf_curl_config("https://huggingface.co/api/models", "").contains("Authorization")
-    assert !hf_curl_config("https://example.com/", HF_TEST_TOKEN).contains("geheim")
-    assert !hf_curl_config("https://huggingface.co.example.com/", HF_TEST_TOKEN).contains("geheim")
+    let r = hf_request("https://huggingface.co/api/models", HF_TEST_TOKEN)
+    assert r.url == "https://huggingface.co/api/models" && r.token == HF_TEST_TOKEN && r.body == "" && r.max_s == HF_MAX_S
+    assert hf_request("https://huggingface.co/api/models", "").token == ""
+    for url in ["https://example.com/", "https://huggingface.co.example.com/", "https://huggingface.co@example.com/", "http://huggingface.co/api", "https://hf.co/api"] {
+        assert hf_request(url, HF_TEST_TOKEN).token == ""
+    }
     assert hf_is_token("") && hf_is_token(HF_TEST_TOKEN)
     assert !hf_is_token("a\nb") && !hf_is_token("a b")
 }
 
-priv fn reply_of(stdout: str) -> str {
-    match hf_reply(.Exited { code: 0, stdout: stdout.clone() }, false) {
+priv fn reply_of(status: u64, body: str, location: str = "") -> str {
+    match hf_reply(.Answer { status, body: body.clone(), location: location.clone() }, false) {
         .Body { text } => "body:$text"
         .Redirect { url } => "to:$url"
         .Failed { text } => "failed:$text"
@@ -70,15 +70,18 @@ priv fn reply_of(stdout: str) -> str {
 }
 
 test "answers: body, redirect within the Hub, and failures that quote nothing" {
-    assert reply_of("{\"a\":1}\n\n200") == "body:{\"a\":1}"
-    assert reply_of("moved\nhttps://huggingface.co/api/models/n/r\n307") == "to:https://huggingface.co/api/models/n/r"
-    assert reply_of("moved\nhttps://example.com/api/models/n/r\n307").starts_with("failed:")
-    assert reply_of("{\"error\":\"geheim\"}\n\n401").contains("HF_TOKEN")
-    assert reply_of("\n\n403").contains("403")
-    assert reply_of("\n\n404").contains("nicht gefunden")
-    assert !reply_of("{\"error\":\"geheim\"}\n\n500").contains("geheim")
-    assert hf_reply(.TimedOut, false) is .Failed
-    assert hf_reply(.NotFound, false) is .Failed
+    assert reply_of(200, "{\"a\":1}\n") == "body:{\"a\":1}\n"
+    assert reply_of(307, "moved", "https://huggingface.co/api/models/n/r") == "to:https://huggingface.co/api/models/n/r"
+    assert reply_of(307, "moved", "/api/models/n/r") == "to:https://huggingface.co/api/models/n/r"
+    for elsewhere in ["https://example.com/api/models/n/r", "//example.com/api/models/n/r", "http://huggingface.co/api/models/n/r", "https://huggingface.co/n/r", "https://huggingface.co.example.com/api/x", ""] {
+        assert reply_of(307, "moved", elsewhere).starts_with("failed:")
+    }
+    assert reply_of(401, "{\"error\":\"geheim\"}").contains("HF_TOKEN")
+    assert reply_of(403, "").contains("403")
+    assert reply_of(404, "").contains("nicht gefunden")
+    assert !reply_of(500, "{\"error\":\"geheim\"}").contains("geheim")
+    let failures: Vec<Http> = [.TimedOut, .Unreachable, .Untrusted, .TooLarge, .Refused]
+    for failed in failures { assert hf_reply(failed, false) is .Failed }
 }
 
 test "search results keep safe repo names" {
@@ -164,25 +167,32 @@ test "gated repos are marked, and an answer without a commit is refused" {
     assert refused == "refused"
 }
 
-priv fn wait_for(mut c: HfClient) -> HfEvent needs { std.sys.Process, std.sys.Env } {
-    for _ in 0..2000 {
+/// Polls until the event, answering what is asked meanwhile.
+priv fn wait_for(mut c: HfClient, queue: std.sync.Channel<NetJob>, answer: |NetRequest| -> (u64, str)) -> HfEvent needs { std.sys.Env } {
+    for _ in 0..20 {
+        fake_replies(queue, answer)
         if hf_poll(mut c) is .Some(event) { return move event }
-        let _ = try std.sys.Process.run_status(std.sys.argv_command(["sleep", "0.005"]))
     }
     .Failed { text: "keine Antwort" }
 }
 
-priv fn fake_curl(script: str) -> HfClient { hf_with(["sh", "-c", script.clone(), "fake-curl"]) }
-
-test "the token reaches curl on stdin only, also after a redirect" {
-    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test } {
+test "every request to the Hub carries the token, also after a redirect" {
+    provide { std.sys.Env.Test } {
         std.sys.Env.Test.set("HF_TOKEN", HF_TEST_TOKEN)
-        let script = "cfg=$$(cat); case \"$$*\" in *geheim*) exit 90;; esac; case \"$$(env)\" in *geheim*) exit 91;; esac; case \"$$cfg\" in *'Bearer hf_test'*) ;; *) exit 92;; esac; [ \"$$1 $$2 $$3\" = '--disable --config -' ] || exit 93; case \"$$cfg\" in *api/models/new/name*) printf '{\"sha\":\"$HF_TEST_SHA\",\"id\":\"new/name\",\"siblings\":[]}\\n\\n200';; *) printf 'moved\\nhttps://huggingface.co/api/models/new/name/revision/main\\n307';; esac"
         let old = hf_parse_ref("old/name")?
-        let c = fake_curl(script)
+        let queue = net_queue()
+        let c = hf_new(net_of(queue))
         hf_start_repo(mut c, old)
         assert hf_is_busy(c)
-        let event = wait_for(mut c)
+        let asked: std.sync.Channel<str> = std.sync.Channel.unbounded()
+        let event = wait_for(mut c, queue) { request =>
+            let _ = std.sync.Channel.send(asked, "${request.token} ${request.url}")
+            if request.url.contains("api/models/new/name") {
+                (200u64, "{\"sha\":\"$HF_TEST_SHA\",\"id\":\"new/name\",\"siblings\":[]}")
+            } else {
+                (307, "https://huggingface.co/api/models/new/name/revision/main")
+            }
+        }
         assert !hf_is_busy(c)
         assert hf_poll(mut c).is_none()
         hf_close(move c)
@@ -192,15 +202,37 @@ test "the token reaches curl on stdin only, also after a redirect" {
             .Hits { .. } => "hits"
         }
         assert got == "new/name"
+        assert (std.sync.Channel.try_recv(asked).ok() ?? "") == "$HF_TEST_TOKEN https://huggingface.co/api/models/old/name/revision/main?blobs=true"
+        assert (std.sync.Channel.try_recv(asked).ok() ?? "") == "$HF_TEST_TOKEN https://huggingface.co/api/models/new/name/revision/main"
+        assert std.sync.Channel.try_recv(asked) is .Err(_)
+        std.sync.Channel.release(move asked)
+        net_queue_release(move queue)
     }
 }
 
-test "a large search answer gets through the pipe" {
-    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test } {
-        let script = "cat >/dev/null; printf '['; i=0; while [ $$i -lt 4000 ]; do printf '{\"id\":\"owner/repository-%s\"},' $$i; i=$$((i+1)); done; printf '{\"id\":\"a/b\"}]\\n\\n200'"
-        let c = fake_curl(script)
+test "a redirect to another address is not followed" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HF_TOKEN", HF_TEST_TOKEN)
+        let queue = net_queue()
+        let c = hf_new(net_of(queue))
         hf_start_search(mut c, "qwen")
-        let event = wait_for(mut c)
+        let event = wait_for(mut c, queue) { _request => (302u64, "https://example.com/api/models") }
+        assert event is .Failed
+        assert fake_given_up(queue).0 == 0
+        hf_close(move c)
+        net_queue_release(move queue)
+    }
+}
+
+test "a long search answer is read whole" {
+    provide { std.sys.Env.Test } {
+        let body = "["
+        for i in 0..4000 { body.push("{\"id\":\"owner/repository-$i\"},") }
+        body.push("{\"id\":\"a/b\"}]")
+        let queue = net_queue()
+        let c = hf_new(net_of(queue))
+        hf_start_search(mut c, "qwen")
+        let event = wait_for(mut c, queue) { _request => (200u64, body.clone()) }
         hf_close(move c)
         let count = match event {
             .Hits { hits } => hits.len()
@@ -208,6 +240,7 @@ test "a large search answer gets through the pipe" {
             _ => 0
         }
         assert count == 4001
+        net_queue_release(move queue)
     }
 }
 
@@ -219,23 +252,28 @@ priv fn failure_of_event(event: HfEvent) -> str {
 }
 
 test "failures arrive as events; abort and a new request drop the old one" {
-    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test } {
-        let none = hf_with(["/nonexistent/programm"])
+    provide { std.sys.Env.Test } {
+        let queue = net_queue()
+        let none = hf_new(net_offline())
         hf_start_search(mut none, "x")
-        assert failure_of_event(wait_for(mut none)) == Language.German.say(.NoticeNoCurl)
+        assert failure_of_event(wait_for(mut none, queue) { _r => (500u64, "") }) == Language.German.say(.HfUnreachable)
         hf_start_search(mut none, "  ")
-        assert failure_of_event(wait_for(mut none)).contains("Suchbegriff")
+        assert failure_of_event(wait_for(mut none, queue) { _r => (500u64, "") }).contains("Suchbegriff")
         std.sys.Env.Test.set("HF_TOKEN", "a b")
         hf_start_search(mut none, "x")
-        assert failure_of_event(wait_for(mut none)) == "Das Token für Hugging Face enthält unerlaubte Zeichen."
+        assert failure_of_event(wait_for(mut none, queue) { _r => (500u64, "") }) == "Das Token für Hugging Face enthält unerlaubte Zeichen."
         hf_close(move none)
         std.sys.Env.Test.set("HF_TOKEN", "")
-        let slow = fake_curl("sleep 60")
+        let slow = hf_new(net_of(queue))
         hf_start_search(mut slow, "x")
         assert hf_poll(mut slow).is_none()
         hf_start_search(mut slow, "y")
         hf_abort(mut slow)
         assert !hf_is_busy(slow) && hf_poll(mut slow).is_none()
+        // Both requests were given up.
+        let (asked, dropped) = fake_given_up(queue)
+        assert asked == 2 && dropped == 2
         hf_close(move slow)
+        net_queue_release(move queue)
     }
 }

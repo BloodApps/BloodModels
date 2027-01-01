@@ -1,0 +1,366 @@
+// The app's requests to Hugging Face and to its model servers: HTTP from Blood's `http` package and
+// TLS 1.3 from `tls.awslc`, on tasks beside the window, which only ever looks at what has arrived.
+//
+// For the window: `main` makes the queue with `net_queue`, runs `net_run` beside the window and
+// hands out handles with `net_of`. A request is a `Call`: `net_start`, then `call_poll` on each tick
+// until it gives the result, or `call_drop`.
+//
+// Nothing follows a redirect or repeats a request here, and no word about a failed request is kept:
+// it could quote the address or the key.
+
+/// The only address that may be asked without TLS: this computer.
+const NET_LOCAL: str = "http://127.0.0.1:"
+
+/// How long a connection may take to stand.
+const NET_CONNECT_MS: u64 = 20_000
+
+/// How many requests can run at once: the health check, the chat, the Hub and the connection test,
+/// and room for dropped ones that still wait for their name lookup or connection to give up.
+pub const NET_LANES: u64 = 6
+
+/// TLS and name lookup for `http`, on top of the sockets and trusted certificates of `std.sys.Host`.
+pub bundle NetLayers = { http.DnsLookup, tls.awslc.Sys, tls.awslc.Live }
+
+/// One request.
+pub struct NetRequest {
+    /// An `https` address, or plain `http` on 127.0.0.1, see `net_may_ask`.
+    pub url: str
+    /// Sent as `Authorization: Bearer` to the host of `url` and nowhere else; empty for none.
+    pub token: str = ""
+    /// Sent as a JSON POST; empty for a GET.
+    pub body: str = ""
+    /// The limit for the whole exchange, in seconds.
+    pub max_s: u64
+    /// A longer answer is refused.
+    pub max_bytes: u64 = 32_000_000
+}
+
+/// Why there is no answer.
+@derive(Copy, Eq)
+pub enum NetFailure {
+    /// Not sent: the address is not one to ask, or the token cannot stand in a header.
+    Refused
+    /// Name lookup, connection, TLS handshake or a transfer that broke off.
+    Unreachable
+    /// The server's certificate was not accepted; nothing of the request was sent.
+    Untrusted
+    TimedOut
+    /// Longer than `NetRequest.max_bytes`.
+    TooLarge
+}
+
+/// What a running request reports, in this order: a head, its body in pieces, and the end; or a
+/// failure in place of any of these.
+pub enum NetEvent {
+    Head { status: u64, location: str }
+    Data { bytes: Vec<u8> }
+    End
+    Failed { why: NetFailure }
+}
+
+/// Whether a request may go to `url`: TLS, or this computer, where the tests' server is.
+pub fn net_may_ask(url: str) -> bool {
+    if url.starts_with("https://") { return true }
+    if !url.starts_with(NET_LOCAL) { return false }
+    // A port and then the path, so that nothing like "127.0.0.1:80@host" gets through.
+    let digits: u64 = 0
+    for i in NET_LOCAL.len()..url.len() {
+        let b = url.byte(i)
+        if b == '/' { break }
+        if b < '0' || b > '9' { return false }
+        digits = digits + 1
+    }
+    digits > 0
+}
+
+/// Does one request and reports to `out`; returns when it is over. Cancelling the task that runs
+/// this ends the request; a name lookup or TCP connect under way ends on its own.
+pub fn net_fetch(request: NetRequest, out: std.sync.Sink<NetEvent>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls, std.tasks.Tasks } {
+    if !net_may_ask(request.url) {
+        net_emit(out, .Failed { why: .Refused })
+        return
+    }
+    // TLS 1.3 only, with the certificate and the name of the host checked; there is no way to
+    // turn either off.
+    provide { http.tls.Live } {
+        match try net_exchange(request, out) {
+            .Ok(ended) => {
+                match ended {
+                    .Some(why) => net_emit(out, .Failed { why })
+                    .None => net_emit(out, .End)
+                }
+            }
+            // Only a token that cannot stand in a header fails like this.
+            .Err(_) => net_emit(out, .Failed { why: .Refused })
+        }
+    }
+}
+
+/// Sends the request and hands on the answer; returns what ended it early, if anything did.
+/// A redirect is an answer like any other here, and nothing is ever sent a second time.
+priv fn net_exchange(request: NetRequest, out: std.sync.Sink<NetEvent>) -> Option<NetFailure> needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { http.InvalidHeader } {
+    let message = if request.body.is_empty() {
+        http.ClientRequest.get(request.url)
+    } else {
+        http.ClientRequest.with_json_body(http.ClientRequest.post(request.url), request.body)
+    }
+    if !request.token.is_empty() { message = http.ClientRequest.with_bearer(move message, request.token)? }
+    // Only the connection and the whole exchange have a limit: a model may think for long.
+    let limits = http.ClientTimeout { connect_ms: NET_CONNECT_MS, headers_ms: 0, total_ms: request.max_s * 1000, idle_ms: 0 }
+    let config = http.StreamConfig {
+        allow_http: request.url.starts_with(NET_LOCAL),
+        // A name that leads into a private network is asked all the same, as `curl` did.
+        allow_private_ips: true,
+        max_body_bytes: .Some(request.max_bytes),
+    }
+    let ready = http.ClientRequest.with_timeout(move message, limits)
+    let ended: Option<NetFailure> = .None
+    // A scope of its own, for the token that cancelling this task reaches.
+    scope {
+        let cancel = std.tasks.scope_token()
+        match move (try http.HttpStream.open_with_cancel(ready, config, cancel)) {
+            .Err(e) => ended = .Some(net_why(e))
+            .Ok(stream) => {
+                net_emit(out, .Head { status: http.HttpStream.status(stream).to_u64(), location: http.HttpStream.header(stream, "location") ?? "" })
+                loop {
+                    match move (try http.HttpStream.next_chunk_with_cancel(mut stream, cancel)) {
+                        .Ok(.Some(bytes)) => net_emit(out, .Data { bytes })
+                        .Ok(.None) => break
+                        .Err(e) => {
+                            ended = .Some(net_why(e))
+                            break
+                        }
+                    }
+                }
+                http.HttpStream.close(move stream)
+            }
+        }
+    }
+    ended
+}
+
+/// Keeps the kind of a failure and nothing else of it: its text can name the address.
+priv fn net_why(e: http.ClientError) -> NetFailure {
+    match e {
+        .Request { kind, .. } => match kind {
+            .Insecure | .InvalidUrl { .. } | .InvalidHeader { .. } | .PrivateAddress { .. } => .Refused
+            .Tls { kind: tls_kind, .. } => match tls_kind {
+                .BadCert | .UnknownCa | .HostnameMismatch | .Expired => .Untrusted
+                _ => .Unreachable
+            }
+            .Timeout { .. } => .TimedOut
+            _ => .Unreachable
+        }
+        .Response { kind, .. } => if kind is .BodyTooLarge { .. } { .TooLarge } else { .Unreachable }
+    }
+}
+
+priv fn net_emit(out: std.sync.Sink<NetEvent>, move event: NetEvent) {
+    // Nobody listens once the call has been dropped.
+    let _ = std.sync.Sink.send(out, move event)
+}
+
+// ---- Lanes ----
+
+@derive(Copy, Eq)
+priv enum NetSignal { Stop, Done }
+
+/// A request on its way to a lane.
+pub linear struct NetJob {
+    priv request: NetRequest
+    /// Where the lane hears that the request is done, or no longer wanted.
+    priv signal: std.sync.Channel<NetSignal>
+    priv done: std.sync.Sink<NetSignal>
+    priv events: std.sync.Sink<NetEvent>
+}
+
+/// Where requests are handed in.
+pub linear struct Net {
+    priv queue: std.sync.Sink<NetJob>
+}
+
+/// The queue that `net_run` serves. End it with `std.sync.Channel.close`, and let go of it with
+/// `net_queue_release` once `net_run` has returned.
+pub fn net_queue() -> std.sync.Channel<NetJob> { std.sync.Channel.unbounded() }
+
+/// Lets go of the queue and of what is still in it.
+pub fn net_queue_release(move queue: std.sync.Channel<NetJob>) {
+    std.sync.Channel.close_drain(move queue) { move job => net_forget(move job) }
+}
+
+/// A handle for handing in requests.
+pub fn net_of(queue: std.sync.Channel<NetJob>) -> Net { Net { queue: std.sync.Channel.sink(queue) } }
+
+/// Another handle for the same queue.
+pub fn net_share(net: Net) -> Net { Net { queue: std.sync.Sink.share(net.queue) } }
+
+/// Lets go of a handle. Calls made with it run on.
+pub fn net_close(move net: Net) {
+    let Net { queue } = move net
+    std.sync.Sink.release(move queue)
+}
+
+priv fn net_forget(move job: NetJob) {
+    let NetJob { request: _, signal, done, events } = move job
+    std.sync.Channel.release(move signal)
+    std.sync.Sink.release(move done)
+    std.sync.Sink.release(move events)
+}
+
+/// Serves the queue with `NET_LANES` tasks until it is closed and empty.
+pub fn net_run(queue: std.sync.Channel<NetJob>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls, std.tasks.Tasks } {
+    scope {
+        let a = fork { net_lane(queue) }
+        let b = fork { net_lane(queue) }
+        let c = fork { net_lane(queue) }
+        let d = fork { net_lane(queue) }
+        let e = fork { net_lane(queue) }
+        let f = fork { net_lane(queue) }
+        std.tasks.Task.join_ok(move a)
+        std.tasks.Task.join_ok(move b)
+        std.tasks.Task.join_ok(move c)
+        std.tasks.Task.join_ok(move d)
+        std.tasks.Task.join_ok(move e)
+        std.tasks.Task.join_ok(move f)
+    }
+}
+
+priv fn net_lane(queue: std.sync.Channel<NetJob>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls, std.tasks.Tasks } {
+    // Time limits are about the network, so they count real time, whatever clock the app has.
+    provide { std.sys.Clock.Live } {
+        loop {
+            match std.sync.Channel.recv_timeout(queue, 3_600_000_000_000) {
+                .Ok(job) => net_work(move job)
+                .Err(.Timeout) => ()
+                .Err(.Closed) => break
+            }
+        }
+    }
+}
+
+/// One request, until it is done or nobody wants it any more.
+priv fn net_work(move job: NetJob) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls, std.tasks.Tasks } {
+    let NetJob { request, signal, done, events } = move job
+    // One that was dropped while it waited for a lane is never sent.
+    if !(std.sync.Channel.try_recv(signal) is .Ok(.Stop)) {
+        scope {
+            let work = fork {
+                net_fetch(request, events)
+                let _ = std.sync.Sink.send(done, NetSignal.Done)
+            }
+            let said = std.sync.Channel.recv(signal) catch { std.sync.ChannelClosed => NetSignal.Stop }
+            match said {
+                .Done => std.tasks.Task.join_ok(move work)
+                .Stop => std.tasks.Task.cancel(move work)
+            }
+        }
+    }
+    std.sync.Channel.release(move signal)
+    std.sync.Sink.release(move done)
+    std.sync.Sink.release(move events)
+}
+
+// ---- Calls ----
+
+/// One request under way, as its caller sees it.
+pub linear struct Call {
+    priv events: std.sync.Channel<NetEvent>
+    priv stop: std.sync.Sink<NetSignal>
+    priv status: u64
+    priv location: str
+    /// What has arrived of the body and not been taken yet.
+    priv body: std.bytes.Bytes
+}
+
+/// Hands `request` to a lane. Never waits.
+pub fn net_start(net: Net, move request: NetRequest) -> Call {
+    let events: std.sync.Channel<NetEvent> = std.sync.Channel.unbounded()
+    let signal: std.sync.Channel<NetSignal> = std.sync.Channel.unbounded()
+    let stop = std.sync.Channel.sink(signal)
+    let done = std.sync.Channel.sink(signal)
+    let sink = std.sync.Channel.sink(events)
+    let job = NetJob { request: move request, signal: move signal, done: move done, events: move sink }
+    match std.sync.Sink.send(net.queue, move job) {
+        .Ok(_) => ()
+        // The queue is closed: `call_poll` finds that nothing will come.
+        .Err(e) => {
+            match move e {
+                .Full { item } => net_forget(move item)
+                .Closed { item } => net_forget(move item)
+            }
+        }
+    }
+    Call { events: move events, stop: move stop, status: 0, location: "", body: std.bytes.Bytes.new() }
+}
+
+/// The result once the request is over; the slot is empty then. Never waits. `take` gets the status
+/// and the body that has arrived, and may consume it; what it leaves is in the result's `body`.
+pub fn call_poll(mut slot: Option<Call>, take: |u64, mut std.bytes.Bytes| -> ()) -> Option<Http> {
+    let .Some(call) = std.mem.replace(mut slot, .None) else { return .None }
+    let ended: Option<Http> = .None
+    loop {
+        match std.sync.Channel.try_recv(call.events) {
+            .Ok(.Head { status, location }) => {
+                call.status = status
+                call.location = location.clone()
+            }
+            .Ok(.Data { bytes }) => {
+                call.body.push_bytes(bytes.view_of())
+                take(call.status, mut call.body)
+            }
+            .Ok(.End) => {
+                ended = .Some(.Answer { status: call.status, body: std.text.from_utf8_lossy(call.body), location: call.location.clone() })
+                break
+            }
+            .Ok(.Failed { why }) => {
+                ended = .Some(net_failed(why))
+                break
+            }
+            .Err(.Empty) => break
+            .Err(.Closed) => {
+                ended = .Some(.Unreachable)
+                break
+            }
+        }
+    }
+    if ended.is_none() {
+        call_put(mut slot, move call)
+    } else {
+        call_release(move call)
+    }
+    ended
+}
+
+/// Puts `call` into the slot, dropping the one that was there.
+pub fn call_put(mut slot: Option<Call>, move call: Call) {
+    if move std.mem.replace(mut slot, .Some(move call)) is .Some(old) { call_release(move old) }
+}
+
+/// Gives the request up: it ends, or is never sent.
+pub fn call_drop(mut slot: Option<Call>) {
+    if move std.mem.replace(mut slot, .None) is .Some(call) { call_release(move call) }
+}
+
+/// `call_drop` for the owner of the slot that closes.
+pub fn call_close(move slot: Option<Call>) {
+    if move slot is .Some(call) { call_release(move call) }
+}
+
+priv fn call_release(move call: Call) {
+    let Call { events, stop, status: _, location: _, body: _ } = move call
+    // A finished request does not listen any more.
+    let _ = std.sync.Sink.send(stop, NetSignal.Stop)
+    std.sync.Sink.release(move stop)
+    std.sync.Channel.release(move events)
+}
+
+/// The result that stands for a failure.
+pub fn net_failed(why: NetFailure) -> Http {
+    match why {
+        .Refused => .Refused
+        .Unreachable => .Unreachable
+        .Untrusted => .Untrusted
+        .TimedOut => .TimedOut
+        .TooLarge => .TooLarge
+    }
+}

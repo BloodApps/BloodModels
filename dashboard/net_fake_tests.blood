@@ -1,0 +1,151 @@
+// A server on 127.0.0.1 that stands for a model server in the tests of the window's requests.
+// Nothing here reaches the network.
+
+/// How many requests the server can have open at once.
+const FAKE_LANES: u64 = 3
+
+/// The request that ends one of the server's tasks.
+const FAKE_QUIT: str = "QUIT\r\n\r\n"
+
+/// What a test of the window needs for `served`, next to its clock and randomness.
+priv bundle FakeNet = { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Dns.Live, NetLayers, std.sys.TlsRoots.Test, std.tasks.PoolTasks }
+
+/// A handle that reaches nothing: every request is answered with `Unreachable`.
+fn net_offline() -> Net {
+    let queue = net_queue()
+    let net = net_of(queue)
+    std.sync.Channel.close(queue)
+    net_queue_release(move queue)
+    net
+}
+
+/// A server on 127.0.0.1, the queue of the requests that go to it, and its address. A test forks
+/// `fake_serve`, hands `net_of(queue)` to what it tests, and ends with `fake_end` and `fake_close`.
+priv fn fake_server() -> (std.os.Fd, std.sync.Channel<NetJob>, str) from {} needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = net_listener()?
+    let url = "http://127.0.0.1:${net_port(listener)}"
+    (move listener, net_queue(), url)
+}
+
+/// Does the requests of the queue and answers them until `fake_end`. `answer` gets each request as
+/// it was sent and the connection, which is closed when it returns.
+priv fn fake_serve(listener: std.os.Fd, queue: std.sync.Channel<NetJob>, answer: |str, std.os.Fd| -> ()) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls, std.tasks.Tasks } {
+    scope {
+        let lanes = fork { net_run(queue) }
+        let a = fork { fake_lane(listener, answer) }
+        let b = fork { fake_lane(listener, answer) }
+        let c = fork { fake_lane(listener, answer) }
+        std.tasks.Task.join_ok(move a)
+        std.tasks.Task.join_ok(move b)
+        std.tasks.Task.join_ok(move c)
+        std.tasks.Task.join_ok(move lanes)
+    }
+}
+
+/// Ends `fake_serve`, once every call has ended or been dropped.
+priv fn fake_end(listener: std.os.Fd, queue: std.sync.Channel<NetJob>) needs { std.sys.Net } {
+    let port = net_port(listener)
+    for _ in 0..FAKE_LANES { fake_quit(port) }
+    std.sync.Channel.close(queue)
+}
+
+priv fn fake_close(move listener: std.os.Fd, move queue: std.sync.Channel<NetJob>) needs { std.sys.Net } {
+    std.sys.Net.close_quiet(move listener)
+    net_queue_release(move queue)
+}
+
+priv fn fake_lane(listener: std.os.Fd, answer: |str, std.os.Fd| -> ()) needs { std.sys.Net } {
+    loop {
+        let .Ok(fd) = move (try std.sys.Net.accept(listener)) else { break }
+        let request = net_read(fd)
+        let quit = request == FAKE_QUIT
+        if !quit && !request.is_empty() { answer(request, fd) }
+        std.sys.Net.close_quiet(move fd)
+        if quit { break }
+    }
+}
+
+priv fn fake_quit(port: u16) needs { std.sys.Net } {
+    let dialled = try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)
+    match move dialled {
+        .Ok(fd) => {
+            fake_send(fd, FAKE_QUIT)
+            std.sys.Net.close_quiet(move fd)
+        }
+        .Err(_) => assert false
+    }
+}
+
+priv fn fake_send(fd: std.os.Fd, text: str) needs { std.sys.Net } {
+    let _ = try std.sys.Net.send(fd, std.bytes.of_str(text))
+}
+
+/// A whole answer with `status`, such as "200 OK".
+priv fn fake_answer(fd: std.os.Fd, status: str, body: str) needs { std.sys.Net } {
+    fake_send(fd, net_reply(status, "", body))
+}
+
+/// The head of an answer whose body ends when the connection does.
+priv fn fake_stream(fd: std.os.Fd) needs { std.sys.Net } {
+    fake_send(fd, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")
+}
+
+/// Waits until the other side closes the connection.
+priv fn fake_wait_for_close(fd: std.os.Fd) needs { std.sys.Net } {
+    let rest = std.bytes.Bytes.new()
+    while ((try std.sys.Net.recv(fd, mut rest)).ok() ?? 0u64) > 0 {}
+}
+
+/// How many values are waiting in `channel`, which it empties.
+priv fn fake_count<T>(channel: std.sync.Channel<T>) -> u64 {
+    let n: u64 = 0
+    while std.sync.Channel.try_recv(channel) is .Ok(_) { n += 1 }
+    n
+}
+
+/// Plays the network for addresses that a test cannot serve itself: answers every request that
+/// waits in `queue` with the status and text that `answer` gives for it, and connects nowhere. The
+/// text is the body; for a redirect it is where that points.
+priv fn fake_replies(queue: std.sync.Channel<NetJob>, answer: |NetRequest| -> (u64, str)) {
+    loop {
+        let .Ok(job) = move std.sync.Channel.try_recv(queue) else { break }
+        let NetJob { request, signal, done, events } = move job
+        let (status, body) = answer(request)
+        let location = if status >= 300 && status < 400 { body.clone() } else { "" }
+        let _ = std.sync.Sink.send(events, NetEvent.Head { status, location })
+        let _ = std.sync.Sink.send(events, NetEvent.Data { bytes: std.bytes.of_str(body) })
+        let _ = std.sync.Sink.send(events, NetEvent.End)
+        std.sync.Channel.release(move signal)
+        std.sync.Sink.release(move done)
+        std.sync.Sink.release(move events)
+    }
+}
+
+/// `check_until` with `fake_replies` on each round.
+priv fn check_until_answered(mut s: Session, mut jobs: Jobs, queue: std.sync.Channel<NetJob>, rounds: u64, answer: |NetRequest| -> (u64, str), done: Session -> bool) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random } {
+    for _ in 0..rounds {
+        fake_replies(queue, answer)
+        step(mut s, mut jobs, .Tick)
+        if done(s) { return true }
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        wait_really()
+    }
+    false
+}
+
+/// Takes the requests that wait in `queue` unanswered and returns for how many there were and how
+/// many of them were given up before that.
+priv fn fake_given_up(queue: std.sync.Channel<NetJob>) -> (u64, u64) {
+    let all: u64 = 0
+    let dropped: u64 = 0
+    loop {
+        let .Ok(job) = move std.sync.Channel.try_recv(queue) else { break }
+        let NetJob { request: _, signal, done, events } = move job
+        all += 1
+        if std.sync.Channel.try_recv(signal) is .Ok(.Stop) { dropped += 1 }
+        std.sync.Channel.release(move signal)
+        std.sync.Sink.release(move done)
+        std.sync.Sink.release(move events)
+    }
+    (all, dropped)
+}

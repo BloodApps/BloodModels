@@ -27,12 +27,6 @@ case "$1 $2" in
 esac
 "#
 
-/// Notes the address and answers from `$D/answer`.
-const FAKE_CURL: str = r#"
-grep '^url' >>"$D/urls"
-cat "$D/answer"
-"#
-
 const TWO_APPS: str = r#"[{"app_id":"ap-1","description":"qwen4-35b","state":"deployed"},{"app_id":"ap-2","description":"app-zwei","state":"deployed"}]"#
 
 priv fn put_in(dir: str, name: str, text: str) needs { std.sys.Fs } {
@@ -41,8 +35,13 @@ priv fn put_in(dir: str, name: str, text: str) needs { std.sys.Fs } {
 
 priv fn got(dir: str, name: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text("$dir/$name") ?? "" }
 
-/// Jobs with the two models of `MODELS_JSON`, both deployed and their files there.
+/// Jobs with the two models of `MODELS_JSON`, both deployed and their files there. Their requests
+/// reach nothing.
 priv fn model_jobs(dir: str) -> Jobs needs { std.sys.Fs, std.sys.Env, std.sys.Env.TestControl } {
+    model_jobs_with(dir, net_offline())
+}
+
+priv fn model_jobs_with(dir: str, move net: Net) -> Jobs needs { std.sys.Fs, std.sys.Env, std.sys.Env.TestControl } {
     std.sys.Env.Test.set("PATH", "/usr/bin:/bin")
     std.sys.Env.Test.set("VLLM_API_KEY", KEY)
     std.sys.Env.Test.set("XDG_CONFIG_HOME", "$dir/config")
@@ -50,14 +49,26 @@ priv fn model_jobs(dir: str) -> Jobs needs { std.sys.Fs, std.sys.Env, std.sys.En
     put_in(dir, "apps", TWO_APPS)
     put_in(dir, "containers", "[]")
     put_in(dir, "volume", r#"[{"filename":"a.gguf","type":"file","size":5},{"filename":"sub/b.gguf","type":"file","size":6}]"#)
-    put_in(dir, "answer", "{\"status\":\"ok\"}\n200")
     put_in(dir, "run", "exit 0")
     put_in(dir, "info-qwen4-35b", r#"{"server_url":"https://test--qwen4-35b-server.us-east.modal.direct"}"#)
-    let p = fakes("", "")
+    let p = fakes("")
     p.modal = ["sh", "-c", "D='$dir'\n$FAKE_MODAL", "fake-modal"]
-    p.curl = ["sh", "-c", "D='$dir'\n$FAKE_CURL", "fake-curl"]
     p.base_url = ""
-    jobs_with(p)
+    jobs_with(move p, move net)
+}
+
+/// A server that is up; the address it was asked at goes to `$dir/urls`.
+priv fn note_address(dir: str, request: NetRequest) -> (u64, str) needs { std.sys.Fs } {
+    let _ = try std.sys.write_text("$dir/urls", "${got(dir, "urls")}${request.url}\n")
+    (200, "{\"status\":\"ok\"}")
+}
+
+/// The Hub, as far as these tests ask it. The token must be the typed one, and not in the address.
+priv fn hub(request: NetRequest) -> (u64, str) {
+    let fine = request.url.starts_with("https://huggingface.co/api/") && request.token == HUB_TOKEN && !request.url.contains(HUB_TOKEN)
+    if !fine { return (500, "") }
+    if request.url.contains("search=") { return (200, "[{\"id\":\"o/b\"}]") }
+    (200, "{\"sha\":\"$HF_TEST_SHA\",\"id\":\"o/b\",\"siblings\":[{\"rfilename\":\"b-Q4_K_M.gguf\",\"size\":77}]}")
 }
 
 priv fn row_of(s: Session, app: str) -> ModelRow {
@@ -185,47 +196,69 @@ test "starting another model makes it active and only asks the address Modal nam
         defer std.r#test.TempDir.close_quiet(move dir)
         let d = dir.path()
         let s = session_new()
-        let jobs = model_jobs(d)
+        let queue = net_queue()
+        let jobs = model_jobs_with(d, net_of(queue))
         tell(mut s, mut jobs, .Start { id: "zwei" })
         assert s.model.id == "zwei" && s.starting && s.model.url == ""
         // Modal does not know it: the start ends, and nothing was sent anywhere.
-        assert check_until(mut s, mut jobs, 1000) { s => !s.starting }
+        assert check_until_answered(mut s, mut jobs, queue, 1000, { request => note_address(d, request) }) { s => !s.starting }
         assert s.wake_error == Language.German.say(.NoticeNoUrl) && got(d, "urls") == ""
         put_in(d, "info", r#"{"server_url":"https://test--app-zwei-server.modal.direct"}"#)
         tell(mut s, mut jobs, .Start { id: "zwei" })
-        assert check_until(mut s, mut jobs, 1000) { s => !s.starting }
+        assert check_until_answered(mut s, mut jobs, queue, 1000, { request => note_address(d, request) }) { s => !s.starting }
         assert s.wake_error == "" && s.model.url == "https://test--app-zwei-server.modal.direct"
         assert got(d, "urls").contains("https://test--app-zwei-server.modal.direct/health")
         assert !got(d, "urls").contains("qwen4")
         assert got(d, "calls").contains("server info app-zwei/Server --json")
         shutdown(move jobs)
+        net_queue_release(move queue)
     }
 }
 
 test "an answer of the old server does not count for the new model" {
-    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Random.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Random.Live, FakeNet } {
         let dir = std.r#test.TempDir.with_prefix("dash")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let d = dir.path()
-        let s = session_new()
-        let jobs = model_jobs(d)
-        jobs.programs.curl = ["sh", "-c", "cat >/dev/null; echo x >>'$d/asked'; sleep 0.2; printf '{\"choices\":[{\"message\":{\"content\":\"alt\"}}]}\\n200'"]
-        step(mut s, mut jobs, .Send { text: "Hallo" })
-        for _ in 0..1000 {
-            step(mut s, mut jobs, .Tick)
-            wait_really()
-            if got(d, "asked") != "" { break }
+        let (listener, queue, url) = fake_server()?
+        let asked: std.sync.Channel<u8> = std.sync.Channel.unbounded()
+        scope {
+            let serving = fork {
+                fake_serve(listener, queue) { _request, fd =>
+                    let _ = std.sync.Channel.send(asked, 1u8)
+                    // The old server answers only after the model has changed.
+                    fake_wait_for_close(fd)
+                    fake_answer(fd, "200 OK", "{\"choices\":[{\"message\":{\"content\":\"alt\"}}]}")
+                }
+            }
+            let s = session_new()
+            let jobs = model_jobs_with(d, net_of(queue))
+            jobs.programs.base_url = url.clone()
+            step(mut s, mut jobs, .Send { text: "Hallo" })
+            let reached = false
+            for _ in 0..1000 {
+                step(mut s, mut jobs, .Tick)
+                wait_really()
+                if std.sync.Channel.try_recv(asked) is .Ok(_) {
+                    reached = true
+                    break
+                }
+            }
+            assert reached && s.sending
+            tell(mut s, mut jobs, .SetActive { id: "zwei" })
+            assert !s.sending
+            for _ in 0..80 {
+                step(mut s, mut jobs, .Tick)
+                wait_really()
+            }
+            assert s.chat.len() == 2 && s.chat[1].text == Language.German.say(.ChatSwitched)
+            assert !(s.status is .Ready) && s.key.server is .Unknown
+            shutdown(move jobs)
+            fake_end(listener, queue)
+            std.tasks.Task.join_ok(move serving)
         }
-        assert got(d, "asked") != "" && s.sending
-        tell(mut s, mut jobs, .SetActive { id: "zwei" })
-        assert !s.sending
-        for _ in 0..80 {
-            step(mut s, mut jobs, .Tick)
-            wait_really()
-        }
-        assert s.chat.len() == 2 && s.chat[1].text == Language.German.say(.ChatSwitched)
-        assert !(s.status is .Ready) && s.key.server is .Unknown
-        shutdown(move jobs)
+        std.sync.Channel.release(move asked)
+        fake_close(move listener, move queue)
     }
 }
 
@@ -380,20 +413,21 @@ test "words are searched, a pasted address opens the repo with its sizes" {
         defer std.r#test.TempDir.close_quiet(move dir)
         let d = dir.path()
         let s = session_new()
-        let p = fakes("exit 1", "cfg=$$(cat); case \"$$*$$(env)\" in *vertraulich*) exit 90;; esac; case \"$$cfg\" in *vertraulich*) ;; *) exit 91;; esac; case \"$$cfg\" in *search=*) printf '[{\"id\":\"o/b\"}]\\n\\n200';; *) printf '{\"sha\":\"$HF_TEST_SHA\",\"id\":\"o/b\",\"siblings\":[{\"rfilename\":\"b-Q4_K_M.gguf\",\"size\":77}]}\\n\\n200';; esac")
+        let p = fakes("exit 1")
         write_project(d)
-        let jobs = jobs_with(p)
+        let queue = net_queue()
+        let jobs = jobs_with(move p, net_of(queue))
         tell(mut s, mut jobs, .SetToken { text: HUB_TOKEN })
         tell(mut s, mut jobs, .Search { text: "qwen klein" })
         assert s.models.searching
-        assert check_until(mut s, mut jobs, 1000) { s => !s.models.searching }
+        assert check_until_answered(mut s, mut jobs, queue, 1000, { request => hub(request) }) { s => !s.models.searching }
         assert s.models.search_error == "" && s.models.hits.len() == 1 && s.models.hits[0].repo == "o/b"
         tell(mut s, mut jobs, .OpenRepo { repo: "o/b" })
-        assert check_until(mut s, mut jobs, 1000) { s => s.models.repo.is_some() }
+        assert check_until_answered(mut s, mut jobs, queue, 1000, { request => hub(request) }) { s => s.models.repo.is_some() }
         assert s.models.hits.len() == 1
         tell(mut s, mut jobs, .Search { text: "https://huggingface.co/o/b/blob/main/b-Q4_K_M.gguf" })
         assert s.models.repo.is_none() && s.models.repo_path == "b-Q4_K_M.gguf"
-        assert check_until(mut s, mut jobs, 1000) { s => s.models.repo.is_some() }
+        assert check_until_answered(mut s, mut jobs, queue, 1000, { request => hub(request) }) { s => s.models.repo.is_some() }
         if s.models.repo is .Some(repo) {
             let entry = propose_entry(s.models, repo.repo, repo.revision, repo.files[0].files, repo.files[0].size)
             tell(mut s, mut jobs, .Add { entry: model_copy(entry) })
@@ -408,6 +442,7 @@ test "words are searched, a pasted address opens the repo with its sizes" {
         tell(mut s, mut jobs, .SetToken { text: "" })
         assert s.models.token is .Missing
         shutdown(move jobs)
+        net_queue_release(move queue)
     }
 }
 

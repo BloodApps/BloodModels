@@ -19,10 +19,14 @@ priv fn key_jobs_ring(dir: str) -> Vec<str> {
 
 /// `secret` is what the fake `modal secret create` does; everything it and the keyring see is logged.
 priv fn key_jobs(dir: str, secret: str) -> Jobs needs { std.sys.Env, std.sys.Env.TestControl } {
+    key_jobs_with(dir, secret, net_offline())
+}
+
+priv fn key_jobs_with(dir: str, secret: str, move net: Net) -> Jobs needs { std.sys.Env, std.sys.Env.TestControl } {
     let log = "echo \"$$*\" >>'$dir/log'; env >>'$dir/log'"
-    let p = fakes("if [ \"$$1\" = secret ]; then\n$log\n$secret\nexit\nfi\n[ \"$$2\" = list ] && echo '[]'", "exit 99")
+    let p = fakes("if [ \"$$1\" = secret ]; then\n$log\n$secret\nexit\nfi\n[ \"$$2\" = list ] && echo '[]'")
     p.secret_tool = key_jobs_ring(dir)
-    jobs_with(move p)
+    jobs_with(move p, move net)
 }
 
 const TAKES_IT: str = "stat -c %a \"$$5\" >>\"$$XDG_RUNTIME_DIR/../mode\"; cat \"$$5\" >\"$$XDG_RUNTIME_DIR/../server\"; echo Created"
@@ -440,15 +444,16 @@ test "only a chat answer says that the key matches" {
         let s = session_new()
         let t = Track {}
         begin_chat(mut s, mut t, 0)
-        on_chat(mut s, mut t, .Exited { code: 0, stdout: "{}\n401" }, 1)
+        on_chat(mut s, mut t, .Answer { status: 401, body: "" }, 1)
         assert s.key.server is .Differs
         assert s.wake_error == Language.German.say(.NoticeBadKey)
         begin_start(mut s, mut t, 2)
-        on_health(mut s, mut t, .Exited { code: 0, stdout: "{}\n200" }, 3)
+        on_health(mut s, mut t, .Answer { status: 200, body: "{}" }, 3)
         assert s.key.server is .Differs
-        on_chat(mut s, mut t, .Exited { code: 0, stdout: "data: {\"choices\":[{\"delta\":{\"content\":\"ja\"},\"finish_reason\":\"stop\"}]}\n\n\n200" }, 4)
+        on_chat_data(mut s, mut t, std.bytes.of_str("data: {\"choices\":[{\"delta\":{\"content\":\"ja\"},\"finish_reason\":\"stop\"}]}\n\n"), 4)
+        on_chat(mut s, mut t, .Answer { status: 200, body: "" }, 4)
         assert s.key.server is .Matches
-        on_health(mut s, mut t, .Exited { code: 0, stdout: "\n401" }, 5)
+        on_health(mut s, mut t, .Answer { status: 401, body: "" }, 5)
         assert s.key.server is .Differs
     }
     assert context_size(" 65536 ", 7) == 65536
@@ -624,47 +629,62 @@ test "an answer to a request with the old key says nothing about the new one" {
     provide { std.sys.Env.Empty } {
         let s = session_new()
         let t = Track {}
-        for status in ["200", "401"] {
+        for status in [200u64, 401] {
             s.key.server = .Unknown
             begin_chat(mut s, mut t, 0)
             t.key_count += 1
-            on_chat(mut s, mut t, .Exited { code: 0, stdout: "data: {\"choices\":[{\"delta\":{\"content\":\"ja\"},\"finish_reason\":\"stop\"}]}\n\n\n$status" }, 1)
+            if status == 200 { on_chat_data(mut s, mut t, std.bytes.of_str("data: {\"choices\":[{\"delta\":{\"content\":\"ja\"},\"finish_reason\":\"stop\"}]}\n\n"), 1) }
+            on_chat(mut s, mut t, .Answer { status, body: "" }, 1)
             assert s.key.server is .Unknown
         }
         assert s.wake_error == Language.German.say(.OldKeyAnswer)
         begin_start(mut s, mut t, 2)
-        on_health(mut s, mut t, .Exited { code: 0, stdout: "\n401" }, 3)
+        on_health(mut s, mut t, .Answer { status: 401, body: "" }, 3)
         assert s.key.server is .Unknown && s.starting
     }
 }
 
 test "a key change during a request is noticed" {
-    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Random.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test, std.sys.Random.Live, FakeNet } {
         let dir = std.r#test.TempDir.with_prefix("dash")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let d = dir.path()
         key_world(d)
         put("$d/ring/active", OLD)
         put("$d/ring/pending", NEW)
-        let s = session_new()
-        let jobs = key_jobs(d, "exit 1")
-        jobs.programs.curl = ["sh", "-c", "cat >/dev/null; while [ ! -e '$d/go' ]; do sleep 0.01; done; printf '\\n401'"]
-        assert check_until(mut s, mut jobs, 1000, is_idle)
-        step(mut s, mut jobs, .Send { text: "Hallo" })
-        assert check_until(mut s, mut jobs, 1000) { s => s.metrics.requests == 1 }
-        assert settled(mut s, mut jobs, .KeepLocally)
-        assert s.key.masked == masked_key(NEW) && s.sending
-        put("$d/go", "x")
-        assert check_until(mut s, mut jobs, 1000) { s => !s.sending }
-        assert s.key.server is .Unknown && !s.key.redeploy
-        // Removing the key ends a start.
-        let _ = try std.sys.Fs.remove("$d/go")
-        step(mut s, mut jobs, .Start)
-        assert s.starting
-        assert settled(mut s, mut jobs, .Forget)
-        step(mut s, mut jobs, .Tick)
-        shutdown(move jobs)
-        assert !s.starting && s.wake_error == Language.German.say(.NoticeNoKey)
+        let (listener, queue, url) = fake_server()?
+        // The server refuses the request once the key has changed.
+        let go: std.sync.Channel<u8> = std.sync.Channel.unbounded()
+        scope {
+            let serving = fork {
+                fake_serve(listener, queue) { _request, fd =>
+                    let _ = std.sync.Channel.recv_timeout(go, 20_000_000_000)
+                    fake_answer(fd, "401 Unauthorized", "")
+                }
+            }
+            let s = session_new()
+            let jobs = key_jobs_with(d, "exit 1", net_of(queue))
+            jobs.programs.base_url = url.clone()
+            assert check_until(mut s, mut jobs, 1000, is_idle)
+            step(mut s, mut jobs, .Send { text: "Hallo" })
+            assert check_until(mut s, mut jobs, 1000) { s => s.metrics.requests == 1 }
+            assert settled(mut s, mut jobs, .KeepLocally)
+            assert s.key.masked == masked_key(NEW) && s.sending
+            let _ = std.sync.Channel.send(go, 1u8)
+            assert check_until(mut s, mut jobs, 1000) { s => !s.sending }
+            assert s.key.server is .Unknown && !s.key.redeploy
+            // Removing the key ends a start.
+            step(mut s, mut jobs, .Start)
+            assert s.starting
+            assert settled(mut s, mut jobs, .Forget)
+            step(mut s, mut jobs, .Tick)
+            shutdown(move jobs)
+            assert !s.starting && s.wake_error == Language.German.say(.NoticeNoKey)
+            fake_end(listener, queue)
+            std.tasks.Task.join_ok(move serving)
+        }
+        std.sync.Channel.release(move go)
+        fake_close(move listener, move queue)
     }
 }
 

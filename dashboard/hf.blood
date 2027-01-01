@@ -1,6 +1,6 @@
-// Asks the Hugging Face Hub with `curl` without ever waiting: start, then poll on each tick.
-// One request runs at a time; a new one replaces it. The token is the one typed in the window, which
-// only lives in the client, else HF_TOKEN. It goes to curl's stdin only.
+// Asks the Hugging Face Hub without ever waiting: start, then poll on each tick. One request runs at
+// a time; a new one replaces it. The token is the one typed in the window, which only lives in the
+// client, else HF_TOKEN.
 
 const HF_REDIRECTS: u64 = 3
 
@@ -17,12 +17,10 @@ priv enum HfAsk {
     Repo { repo: str }
 }
 
+/// One user of the Hub: at most one request at a time. End it with `hf_close`.
 pub linear struct HfClient {
-    /// Program and leading arguments.
-    priv curl: Vec<str>
-    priv child: Option<std.sys.IoChild>
-    /// What the running curl has printed so far.
-    priv out: std.bytes.Bytes
+    priv net: Net
+    priv call: Option<Call>
     priv ask: HfAsk
     priv redirects: u64
     /// Why the request could not be started; handed over by the next poll.
@@ -31,11 +29,9 @@ pub linear struct HfClient {
     priv token: str
 }
 
-pub fn hf_new() -> HfClient { hf_with(["curl"]) }
-
-/// Tests put a fake program here.
-pub fn hf_with(move curl: Vec<str>) -> HfClient {
-    HfClient { curl, child: .None, out: std.bytes.Bytes.new(), ask: .Nothing, redirects: 0, refused: "", token: "" }
+/// A client that asks through `net`.
+pub fn hf_new(move net: Net) -> HfClient {
+    HfClient { net, call: .None, ask: .Nothing, redirects: 0, refused: "", token: "" }
 }
 
 /// Uses this token from now on, or HF_TOKEN again when it is empty.
@@ -45,7 +41,7 @@ pub fn hf_set_token(mut c: HfClient, token: str) { c.token = token.trim() }
 pub fn hf_is_busy(c: HfClient) -> bool { !(c.ask is .Nothing) }
 
 /// Searches for GGUF models. Use `hf_parse_ref` first: an address is opened, not searched.
-pub fn hf_start_search(mut c: HfClient, query: str, l: Language = .German) needs { std.sys.Process, std.sys.Env } {
+pub fn hf_start_search(mut c: HfClient, query: str, l: Language = .German) needs { std.sys.Env } {
     hf_abort(mut c)
     c.ask = .Search
     if query.trim().is_empty() || query.len() > 200 {
@@ -56,7 +52,7 @@ pub fn hf_start_search(mut c: HfClient, query: str, l: Language = .German) needs
 }
 
 /// Lists the model files of a repo at `r.revision` (the default branch when empty).
-pub fn hf_start_repo(mut c: HfClient, r: HfRef, l: Language = .German) needs { std.sys.Process, std.sys.Env } {
+pub fn hf_start_repo(mut c: HfClient, r: HfRef, l: Language = .German) needs { std.sys.Env } {
     hf_abort(mut c)
     c.ask = .Repo { repo: r.repo.clone() }
     if !model_is_safe_repo(r.repo) {
@@ -67,10 +63,11 @@ pub fn hf_start_repo(mut c: HfClient, r: HfRef, l: Language = .German) needs { s
 }
 
 /// `.None` while nothing is finished; never waits.
-pub fn hf_poll(mut c: HfClient, l: Language = .German) -> Option<HfEvent> needs { std.sys.Process, std.sys.Env } {
+pub fn hf_poll(mut c: HfClient, l: Language = .German) -> Option<HfEvent> needs { std.sys.Env } {
     if c.ask is .Nothing { return .None }
     if !c.refused.is_empty() { return .Some(hf_finish(mut c, .Failed { text: c.refused.clone() })) }
-    let .Some(result) = hf_collect(mut c.child, mut c.out) else { return .None }
+    // The body stays until the end.
+    let .Some(result) = call_poll(mut c.call) { _status, mut _body => } else { return .None }
     match hf_reply(result, !hf_token(c).is_empty(), l) {
         .Failed { text } => .Some(hf_finish(mut c, .Failed { text: text.clone() }))
         .Redirect { url } => {
@@ -87,21 +84,21 @@ pub fn hf_poll(mut c: HfClient, l: Language = .German) -> Option<HfEvent> needs 
 }
 
 /// Drops the running request, if any. No event follows.
-pub fn hf_abort(mut c: HfClient) needs { std.sys.Process } {
-    if move std.mem.replace(mut c.child, .None) is .Some(child) { child.abort() }
-    c.out = std.bytes.Bytes.new()
+pub fn hf_abort(mut c: HfClient) {
+    call_drop(mut c.call)
     c.ask = .Nothing
     c.redirects = 0
     c.refused = ""
 }
 
 /// Ends the client; call once when the window closes.
-pub fn hf_close(move c: HfClient) needs { std.sys.Process } {
-    let HfClient { curl: _, child, out: _, ask: _, redirects: _, refused: _, token: _ } = move c
-    if move child is .Some(running) { running.abort() }
+pub fn hf_close(move c: HfClient) {
+    let HfClient { net, call, ask: _, redirects: _, refused: _, token: _ } = move c
+    call_close(move call)
+    net_close(move net)
 }
 
-priv fn hf_finish(mut c: HfClient, move event: HfEvent) -> HfEvent needs { std.sys.Process } {
+priv fn hf_finish(mut c: HfClient, move event: HfEvent) -> HfEvent {
     hf_abort(mut c)
     event
 }
@@ -123,76 +120,11 @@ pub fn hf_token(c: HfClient) -> str needs { std.sys.Env } {
     (std.sys.Env.var("HF_TOKEN") ?? "").trim()
 }
 
-priv fn hf_launch(mut c: HfClient, url: str, l: Language = .German) needs { std.sys.Process, std.sys.Env } {
+priv fn hf_launch(mut c: HfClient, url: str, l: Language = .German) needs { std.sys.Env } {
     let token = hf_token(c)
     if !hf_is_token(token) {
         c.refused = l.say(.HfTokenInvalid)
         return
     }
-    c.out = std.bytes.Bytes.new()
-    let argv = c.curl.clone()
-    for a in ["--disable", "--config", "-"] { argv.push(a.clone()) }
-    let cmd = std.sys.argv_command(argv)
-    cmd.env = .Some(child_env())
-    // curl ends by itself after HF_MAX_S; this is only the safety net.
-    std.sys.timeout(mut cmd, (HF_MAX_S + 15) * SECOND_NS)
-    try {
-        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { own_group: false, stderr: .Null, ..std.sys.SpawnOptions.piped() })?
-        try {
-            child.write_all(std.bytes.of_str(hf_curl_config(url, token)))?
-        } catch {
-            std.sys.IoError { .. } => {
-                child.abort()
-                c.refused = l.say(.HfNotStarted)
-                return
-            }
-        }
-        child.close_stdin()
-        if move std.mem.replace(mut c.child, .Some(move child)) is .Some(old) { old.abort() }
-    } catch {
-        std.sys.IoError { kind, .. } => c.refused = if kind is .NotFound { l.say(.NoticeNoCurl) } else { l.say(.HfNotStarted) }
-    }
-}
-
-/// The result once curl has exited; the slot is empty then. What has arrived is read on every
-/// poll: a child with a long answer would otherwise block on its full pipe and never exit.
-priv fn hf_collect(mut slot: Option<std.sys.IoChild>, mut out: std.bytes.Bytes) -> Option<JobResult> needs { std.sys.Process } {
-    let .Some(child) = std.mem.replace(mut slot, .None) else { return .None }
-    let exited = try { child.wait_within(0)?.is_some() } catch {
-        std.sys.IoError { kind, .. } => {
-            child.abort()
-            return .Some(hf_failure(kind))
-        }
-    }
-    hf_drain(mut child, mut out)
-    if !exited {
-        if move std.mem.replace(mut slot, .Some(move child)) is .Some(old) { old.abort() }
-        return .None
-    }
-    try {
-        let done = std.sys.IoChild.close(move child)?
-        if done.status is .Code { code } {
-            let stdout = "${std.text.from_utf8_lossy(out)}${done.stdout}"
-            .Some(JobResult.Exited { code, stdout })
-        } else {
-            .Some(JobResult.Broken)
-        }
-    } catch { std.sys.IoError { kind, .. } => .Some(hf_failure(kind)) }
-}
-
-/// Takes what is in the pipe now. "Nothing yet" comes as an error and ends the round, as does
-/// the end of the output; curl's own limit bounds the total.
-priv fn hf_drain(mut child: std.sys.IoChild, mut out: std.bytes.Bytes) {
-    for _ in 0..1000 {
-        let n = (try child.read_stdout_within(mut out, 0)).ok() ?? 0
-        if n == 0 { break }
-    }
-}
-
-priv fn hf_failure(kind: std.sys.IoKind) -> JobResult {
-    match kind {
-        .TimedOut => .TimedOut
-        .NotFound => .NotFound
-        _ => .Broken
-    }
+    call_put(mut c.call, net_start(c.net, hf_request(url, token)))
 }

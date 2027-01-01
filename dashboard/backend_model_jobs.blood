@@ -37,7 +37,7 @@ pub struct Shelf {
 // ---- The list ----
 
 /// Reads models.json. A file that is broken or gone leaves the list as it was.
-pub fn read_models(mut s: Session, mut jobs: Jobs, now_ns: u64) needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+pub fn read_models(mut s: Session, mut jobs: Jobs, now_ns: u64) needs { std.sys.Fs, std.sys.Env } {
     if jobs.shelf.next_read_ns == 0 {
         for p in model_presets(s.lang) { note_size(mut jobs.shelf.sizes, p.entry.repo, p.entry.revision, p.entry.files[0], p.bytes) }
     }
@@ -58,7 +58,7 @@ pub fn read_models(mut s: Session, mut jobs: Jobs, now_ns: u64) needs { std.sys.
     take_list(mut s, mut jobs, move list, now_ns)
 }
 
-priv fn take_list(mut s: Session, mut jobs: Jobs, move list: ModelList, now_ns: u64) needs { std.sys.Process, std.sys.Env } {
+priv fn take_list(mut s: Session, mut jobs: Jobs, move list: ModelList, now_ns: u64) needs { std.sys.Env } {
     let context = std.sys.Env.var("LLM_CONTEXT") ?? ""
     if apply_list(mut s, mut jobs.track, mut jobs.others, move list, jobs.shelf.records, context, now_ns) {
         // Whatever the old server still says is not about the new one.
@@ -81,7 +81,7 @@ priv fn list_path(mut s: Session) -> Option<str> needs { std.sys.Fs, std.sys.Env
 }
 
 /// Shows the result of a change of models.json at once. Returns whether it was saved.
-priv fn show_change(mut s: Session, mut jobs: Jobs, move result: Result<ModelList, ModelError>, now_ns: u64) -> bool needs { std.sys.Process, std.sys.Env } {
+priv fn show_change(mut s: Session, mut jobs: Jobs, move result: Result<ModelList, ModelError>, now_ns: u64) -> bool needs { std.sys.Env } {
     match move result {
         .Ok(list) => {
             take_list(mut s, mut jobs, move list, now_ns)
@@ -159,7 +159,7 @@ priv fn app_refusal(mut s: Session, mut jobs: Jobs, app: str) -> str {
 }
 
 /// The app goes on being watched, also after a restart, unless it is known not to be deployed.
-priv fn note_left_app(mut s: Session, mut jobs: Jobs, app: str, may_run: bool, now_ns: u64) needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+priv fn note_left_app(mut s: Session, mut jobs: Jobs, app: str, may_run: bool, now_ns: u64) needs { std.sys.Fs, std.sys.Env } {
     if may_run && record_of(jobs.shelf.records, app).is_none() {
         change_record(mut jobs.shelf, app, .Some(DeployRecord { app: app.clone() }))
         let list = s.models.list.clone()
@@ -183,7 +183,7 @@ priv fn has_other_entry(path: str, id: str, was: Option<ModelEntry>, l: Language
     std.json.encode(now) != std.json.encode(old)
 }
 
-priv fn edit_model(mut s: Session, mut jobs: Jobs, id: str, entry: ModelEntry, was: Option<ModelEntry>, now_ns: u64) needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+priv fn edit_model(mut s: Session, mut jobs: Jobs, id: str, entry: ModelEntry, was: Option<ModelEntry>, now_ns: u64) needs { std.sys.Fs, std.sys.Env } {
     let .Some(old) = listed_entry(mut s, id) else { return }
     let renamed = old.app != entry.app
     if renamed { s.models.error = app_refusal(mut s, mut jobs, old.app) }
@@ -200,7 +200,7 @@ priv fn edit_model(mut s: Session, mut jobs: Jobs, id: str, entry: ModelEntry, w
     if show_change(mut s, mut jobs, try model_edit(path, id, entry, s.lang), now_ns) && renamed { note_left_app(mut s, mut jobs, old.app, may_run, now_ns) }
 }
 
-priv fn remove_model(mut s: Session, mut jobs: Jobs, id: str, now_ns: u64) needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+priv fn remove_model(mut s: Session, mut jobs: Jobs, id: str, now_ns: u64) needs { std.sys.Fs, std.sys.Env } {
     let .Some(old) = listed_entry(mut s, id) else { return }
     s.models.error = app_refusal(mut s, mut jobs, old.app)
     if jobs.shelf.download.running && jobs.shelf.download.id == id { s.models.error = s.lang.say(.ModelDownloading) }
@@ -225,7 +225,7 @@ priv fn deploy_model(mut s: Session, mut jobs: Jobs, id: str, now_ns: u64) needs
     start_deploy(mut s, mut jobs, entry.app, id, entry.context, now_ns)
 }
 
-priv fn start_model(mut s: Session, mut jobs: Jobs, id: str, now_ns: u64) needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+priv fn start_model(mut s: Session, mut jobs: Jobs, id: str, now_ns: u64) needs { std.sys.Fs, std.sys.Env } {
     let .Some(entry) = listed_entry(mut s, id) else { return }
     if s.models.list.active != id {
         let .Some(path) = list_path(mut s) else { return }
@@ -336,7 +336,7 @@ priv fn note_files(mut jobs: Jobs, r: JobResult) {
 
 priv fn begin_search(mut s: Session) { s.models.search_error = "" }
 
-priv fn search_hub(mut s: Session, mut jobs: Jobs, text: str) needs { std.sys.Process, std.sys.Env } {
+priv fn search_hub(mut s: Session, mut jobs: Jobs, text: str) needs { std.sys.Env } {
     begin_search(mut s)
     s.models.repo = .None
     s.models.repo_path = ""
@@ -359,7 +359,7 @@ priv fn search_hub(mut s: Session, mut jobs: Jobs, text: str) needs { std.sys.Pr
     }
 }
 
-priv fn collect_hub(mut s: Session, mut jobs: Jobs) needs { std.sys.Process, std.sys.Env } {
+priv fn collect_hub(mut s: Session, mut jobs: Jobs) needs { std.sys.Env } {
     let .Some(event) = hf_poll(mut jobs.hub, s.lang) else { return }
     match move event {
         .Hits { hits } => s.models.hits = move hits

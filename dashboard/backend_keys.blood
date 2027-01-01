@@ -368,7 +368,7 @@ priv fn set_confirmed(mut ks: KeyStore) needs { std.sys.Fs, std.sys.Env } {
 priv fn write_secret_file(path: str, key: str) -> bool needs { std.sys.Fs } {
     try {
         let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
-        let text = "{\"VLLM_API_KEY\":\"${curl_quote(key)}\"}"
+        let text = "{\"VLLM_API_KEY\":${std.json.encode(key.clone())}}"
         let written = (try std.sys.Fs.write_all(fd, std.bytes.of_str(text))).is_ok()
         std.sys.Fs.close(move fd)?
         written
@@ -657,10 +657,10 @@ priv fn begin_write(s: Session, mut jobs: Jobs, wall_s: i64) needs { std.sys.Pro
         return
     }
     let argv = modal_argv(jobs.programs, ["secret", "create", SECRET_NAME, "--from-json", path, "--force"])
-    let failed = launch(mut jobs.key_write, argv, "", jobs.keys.write_max_s, true)
+    let failed = launch(mut jobs.key_write, argv, "", jobs.keys.write_max_s)
     if failed is .Some(.NotFound) && home_modal(jobs.programs) is .Some(program) {
         argv[0] = program.clone()
-        failed = launch(mut jobs.key_write, argv, "", jobs.keys.write_max_s, true)
+        failed = launch(mut jobs.key_write, argv, "", jobs.keys.write_max_s)
     }
     if failed is .Some(r) { end_write(s, mut jobs.keys, r, false, wall_s) }
 }
@@ -752,7 +752,7 @@ pub fn launch_keys(mut jobs: Jobs, now_ns: u64, l: Language = .German) needs { s
         }
     }
     for a in ["service", SERVICE, "slot", place_name(place)] { argv.push(a.clone()) }
-    if launch(mut jobs.key_child, argv, input, KEYRING_MAX_S, true) is .Some(failed) { on_key_op(mut jobs.keys, failed, l) }
+    if launch(mut jobs.key_child, argv, input, KEYRING_MAX_S) is .Some(failed) { on_key_op(mut jobs.keys, failed, l) }
 }
 
 priv fn on_key_op(mut ks: KeyStore, r: JobResult, l: Language = .German) needs { std.sys.Fs, std.sys.Env } {

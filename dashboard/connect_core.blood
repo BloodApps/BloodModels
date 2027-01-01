@@ -176,22 +176,23 @@ pub fn script_test_args(t: ConnectTool, id: str) -> Vec<str> {
     }
 }
 
-/// One chat request. The key goes to curl through pipes only: `printf` is part of the shell, so
-/// nothing of this shows in a list of processes.
-priv fn openai_test() -> str {
-    let body = r#"'{\"model\":\"'"$OPENAI_MODEL"'\",\"messages\":[{\"role\":\"user\",\"content\":\"PROMPT\"}]}'"#.replace("PROMPT", CONNECT_PROMPT)
-    let lines: Vec<str> = [
-        r#"key=$(printf '%s' "$OPENAI_API_KEY" | sed 's/[\\"]/\\&/g')"#,
-        "body=$body",
-        r#"{"#,
-        r#"printf 'url = "%s/chat/completions"\n' "$OPENAI_BASE_URL""#,
-        r#"printf 'header = "Authorization: Bearer %s"\n' "$key""#,
-        r#"printf 'header = "Content-Type: application/json"\n'"#,
-        r#"printf 'data-binary = "%s"\n' "$body""#,
-        r#"printf 'silent\nshow-error\nfail-with-body\nconnect-timeout = 20\nmax-time = 590\n'"#,
-        r#"} | curl --disable --config -"#,
-    ]
-    std.text.join(lines, "\n")
+/// Hands the three settings of the script back through a pipe; the app itself then sends one chat
+/// request with them. `printf` is part of the shell, so nothing of this shows in a list of
+/// processes.
+priv fn openai_test() -> str { r#"printf '%s\n' "$OPENAI_BASE_URL" "$OPENAI_MODEL" "$OPENAI_API_KEY""# }
+
+/// The key that the OpenAI script has found, read from what its test printed; `.None` unless the
+/// address and the model are those of `m`, as the key must not go anywhere else.
+pub fn openai_test_key(printed: str, m: ConnectModel) -> Option<str> {
+    let head = "${m.url}/v1\n${m.id}\n"
+    if m.url.is_empty() || !printed.starts_with(head) { return .None }
+    let key = printed[head.len()..].trim().clone()
+    if key.is_empty() { .None } else { .Some(key) }
+}
+
+/// The chat request of that test.
+pub fn openai_test_body(model: str) -> str {
+    "{\"model\":${std.json.encode(model.clone())},\"messages\":[{\"role\":\"user\",\"content\":${std.json.encode(CONNECT_PROMPT.clone())}}]}"
 }
 
 // ---- OpenCode Desktop ----
