@@ -1,4 +1,4 @@
-# Contributing to BloodCloud
+# Contributing to BloodModels
 
 The [guidelines for every BloodApps app](https://github.com/BloodApps/BloodApps.github.io/blob/main/GUIDELINES.md)
 hold here.

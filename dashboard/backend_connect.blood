@@ -834,7 +834,7 @@ priv fn change_of(s: FileSeen, kind: ChangeKind) -> ConnectChange needs { std.sy
 }
 
 priv fn free_backup(path: str) -> str needs { std.sys.Fs, std.sys.Clock } {
-    let base = "$path.bloodcloud-backup-${std.time.wall_ns() / 1_000_000_000}"
+    let base = "$path.bloodmodels-backup-${std.time.wall_ns() / 1_000_000_000}"
     let name = base.clone()
     let n: u64 = 2
     while (try std.sys.Fs.lstat(name)).is_ok() {
@@ -901,7 +901,7 @@ priv fn carry_out(change: ConnectChange, l: Language = .German) -> str needs { s
         return if (try std.sys.Fs.remove(change.target)).is_ok() { "" } else { l.say(.FileNotDeleted) }
     }
     let folder = std.path.parent(change.target) ?? "/"
-    let staged = "$folder/.bloodcloud-${std.sys.Fs.read_link("/proc/self") ?? "0"}-${std.time.wall_ns()}"
+    let staged = "$folder/.bloodmodels-${std.sys.Fs.read_link("/proc/self") ?? "0"}-${std.time.wall_ns()}"
     if !write_new(staged, change.after, change.mode) { return l.say(.FileNotWritten) }
     if (try std.sys.Fs.rename(staged, change.target)).is_err() {
         let _ = (try std.sys.Fs.remove(staged)).ok()
@@ -986,7 +986,7 @@ priv fn launch_test(mut c: Connect, mut jobs: ConnectJobs, facts: ConnectFacts, 
         finish(mut c, mut jobs, .Failed, facts.lang.say(.NoHome))
         return
     }
-    let dir = "${std.sys.temp_dir()}/bloodcloud-test-${std.sys.Fs.read_link("/proc/self") ?? "0"}-$now_ns"
+    let dir = "${std.sys.temp_dir()}/bloodmodels-test-${std.sys.Fs.read_link("/proc/self") ?? "0"}-$now_ns"
     if (try std.sys.Fs.create_dir_mode(dir, 0o700)).is_err() {
         finish(mut c, mut jobs, .Failed, facts.lang.say(.TestFolderFailed).replace("{a}", "${dir}"))
         return

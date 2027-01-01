@@ -6,6 +6,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- The app is now called BloodModels: window, command `bloodmodels`, menu entry, icon and config folder. An existing installation keeps its models and API key; run `./install.sh` again.
 - The app is called BloodCloud everywhere: window, command `bloodcloud`, menu entry, icon and config folder. An existing installation keeps its models and API key; run `./install.sh` again.
 
 ### Added

@@ -1,7 +1,7 @@
 # Security
 
 Please do not open a public issue or pull request for a security problem. Use
-[Report a vulnerability](https://github.com/BloodApps/BloodCloud/security/advisories/new) instead.
+[Report a vulnerability](https://github.com/BloodApps/BloodModels/security/advisories/new) instead.
 
 Include the version or commit, your system, what an attacker can do and the steps that show it.
 

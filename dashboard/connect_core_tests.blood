@@ -29,7 +29,7 @@ const REAL: str = r#"{
 
 test "connect: the entry goes in, everything else stays byte for byte, and out again" {
     let on = config_with(REAL, some_model())?
-    let at = on.find(",\n    \"modal-dashboard\": {\n      \"name\": \"BloodCloud\"")?
+    let at = on.find(",\n    \"modal-dashboard\": {\n      \"name\": \"BloodModels\"")?
     assert on[..at] == REAL[..at]
     let tail = "\n  },\n  \"share\": \"disabled\"\n}\n"
     assert on.ends_with(tail)
@@ -76,7 +76,7 @@ test "connect: comments, trailing commas, tabs, CRLF and one-liners survive a ro
 
 test "connect: tabs and CRLF are used for the new lines too" {
     let on = config_with("{\n\t\"a\": 1\n}", some_model())?
-    assert on.contains("\n\t\t\t\"name\": \"BloodCloud\"")
+    assert on.contains("\n\t\t\t\"name\": \"BloodModels\"")
     assert !on.contains("  ")
     let win = config_with("{\r\n  \"a\": 1\r\n}\r\n", some_model())?
     assert !win.replace("\r\n", "").contains("\n")
@@ -145,18 +145,18 @@ test "connect: what was written under the earlier name is still ours" {
     let look = config_look(entry)
     assert look.ours && look.changed
     let on = config_with(entry, some_model())?
-    assert on.contains("\"name\": \"BloodCloud\"") || on.contains("\"name\":\"BloodCloud\"")
+    assert on.contains("\"name\": \"BloodModels\"") || on.contains("\"name\":\"BloodModels\"")
     assert !on.contains("Modal (dashboard)")
     assert config_without(entry)? == "{\"a\": 1}"
     let script = "#!/bin/sh\n# Erstellt von der App Modal (modal-dashboard, #6). «Trennen» löscht diese Datei.\nexec true\n"
     assert is_our_script(script)
 }
 
-test "connect: what is written now carries the name BloodCloud" {
+test "connect: what is written now carries the name BloodModels" {
     let text = script_text(.ClaudeCode, some_model(), "/k")
-    assert text.lines()[1].contains("BloodCloud") && !text.lines()[1].contains("Modal")
-    assert text.contains("CLAUDE_CONFIG_DIR=\"$$HOME/.config/bloodcloud/claude\"")
-    assert config_look(config_with("", some_model())?).entry.contains("BloodCloud")
+    assert text.lines()[1].contains("BloodModels") && !text.lines()[1].contains("Modal")
+    assert text.contains("CLAUDE_CONFIG_DIR=\"$$HOME/.config/bloodmodels/claude\"")
+    assert config_look(config_with("", some_model())?).entry.contains("BloodModels")
 }
 
 test "connect: only safe addresses and ids get into a script" {

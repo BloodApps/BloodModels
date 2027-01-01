@@ -99,7 +99,7 @@ fn brand(mut v: ui.View<Msg>) {
                 }
             }
         }
-        heading("title", "BloodCloud", 18.0, mut v)
+        heading("title", "BloodModels", 18.0, mut v)
     }
 }
 
