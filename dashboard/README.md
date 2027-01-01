@@ -153,7 +153,7 @@ Geprüft wird der Schlüssel allein von Modal; der Server selbst hat keinen und 
 Der Schlüssel ist ein **Proxy-Token** deines Modal-Workspace. Modal weist jede Anfrage ohne ihn ab, bevor ein Container startet. So erzeugst du ihn:
 
 ```sh
-modal workspace proxy-tokens create --name bloodcloud
+modal workspace proxy-tokens create --name bloodmodels
 ```
 
 Gib beide Teile mit einem Punkt verbunden ein: `wk-….ws-…`. Das Geheimnis zeigt Modal nur beim Erzeugen. Danach einmal für die Umgebung freigeben, sonst antwortet Modal mit 401: `modal workspace proxy-tokens allow wk-… main`. Sperren kannst du ihn nur bei Modal (`modal workspace proxy-tokens delete`).
