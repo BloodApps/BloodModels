@@ -150,9 +150,19 @@ Der Server und das Dashboard brauchen denselben Schlüssel. Auf dem Server kommt
 2. den Schlüsselbund des Systems
 3. die Datei `~/.config/bloodcloud/key` (oder unter `$XDG_CONFIG_HOME`), die nur du lesen kannst. Sie entsteht nur, wenn der Schlüsselbund nicht erreichbar oder gesperrt ist, und wandert von selbst in den Schlüsselbund, sobald er es nicht mehr ist. Lag dort ein anderer Schlüssel, kommt dieser zu den vorherigen. Vor jeder Änderung prüft das Dashboard mit einem Probeeintrag, ob der Schlüsselbund wirklich offen ist; er fragt dann vielleicht nach dem Passwort.
 
-Eingerichtet wird er unter «Einstellungen»: «Neuen Schlüssel erzeugen» oder einen eigenen eintippen und «Übernehmen» (die Eingabe ist beim Tippen lesbar). «Anzeigen» zeigt ihn höchstens eine Minute lang, «Kopieren» legt ihn in die Zwischenablage. «Neu einlesen» fragt den Schlüsselbund nochmals, etwa nach dem Entsperren. «Schlüssel hier entfernen» löscht die gespeicherten Schlüssel auf diesem Rechner, nicht den bei Modal. Ist der Schlüsselbund dabei nicht erreichbar, meldet das Fenster, dass dort noch ein Schlüssel liegen kann. Fehlt der Schlüssel oder lehnt ihn der Server ab, führt auf jeder anderen Seite ein Knopf dorthin. Was einen Schlüssel ersetzt oder die gespeicherten löscht, muss ein zweites Mal bestätigt werden.
+Der Schlüssel ist ein **Proxy-Token** deines Modal-Workspace. Modal weist jede Anfrage ohne ihn ab, bevor ein Container startet. So erzeugst du ihn:
 
-Ein neuer Schlüssel, erzeugt oder eingegeben, ist zuerst nur vorgemerkt; der bisherige bleibt in Gebrauch. Danach gibt es zwei Wege:
+```sh
+modal workspace proxy-tokens create --name bloodcloud
+```
+
+Gib beide Teile mit einem Punkt verbunden ein: `wk-….ws-…`. Das Geheimnis zeigt Modal nur beim Erzeugen. Hat dein Workspace Rollenrechte (RBAC), muss der Token für die Umgebung freigegeben sein. Sperren kannst du ihn nur bei Modal (`modal workspace proxy-tokens delete`).
+
+**Wer schon bereitgestellt hat:** Alte Bereitstellungen bleiben offen, bis du jedes Modell neu bereitstellst oder seine App stoppst (`modal app stop <app>`). Gib zuerst den Token ein, schreibe ihn nach Modal und stelle dann neu bereit.
+
+Eingerichtet wird er unter «Einstellungen»: eintippen und «Übernehmen» (die Eingabe ist beim Tippen lesbar). «Anzeigen» zeigt ihn höchstens eine Minute lang, «Kopieren» legt ihn in die Zwischenablage. «Neu einlesen» fragt den Schlüsselbund nochmals, etwa nach dem Entsperren. «Schlüssel hier entfernen» löscht die gespeicherten Schlüssel auf diesem Rechner, nicht den bei Modal. Ist der Schlüsselbund dabei nicht erreichbar, meldet das Fenster, dass dort noch ein Schlüssel liegen kann. Fehlt der Schlüssel oder lehnt ihn der Server ab, führt auf jeder anderen Seite ein Knopf dorthin. Was einen Schlüssel ersetzt oder die gespeicherten löscht, muss ein zweites Mal bestätigt werden.
+
+Ein neuer Schlüssel ist zuerst nur vorgemerkt; der bisherige bleibt in Gebrauch. Danach gibt es zwei Wege:
 
 - **Nach Modal schreiben** ersetzt den Schlüssel im Secret `vllm-key`. **Andere Programme mit dem alten Schlüssel funktionieren dann nicht mehr.** Erst wenn Modal den neuen übernommen hat, ersetzt er auch hier den alten.
 - **Nur lokal übernehmen** ist für einen Schlüssel, den der Server schon hat.
@@ -165,7 +175,7 @@ Gut zu wissen:
 - Endet das Schreiben ohne Bestätigung (Abbruch, Zeitüberschreitung oder ein Fehler, nach dem der Schlüssel schon bei Modal sein kann), ist unklar, ob Modal den neuen Schlüssel hat. Beide bleiben dann gespeichert, auch über einen Neustart, und es wird kein weiterer vorgemerkt. Nochmals schreiben schafft Klarheit.
 - Mehrere Dashboard-Fenster können sich die Schlüssel teilen. Ändern kann sie immer nur eines aufs Mal; hat ein anderes sie inzwischen geändert, liest das Fenster sie neu ein und führt nichts aus.
 - Für das Schreiben liegt der Schlüssel kurz in einer Datei in `$XDG_RUNTIME_DIR`, die nur du lesen kannst. Sie wird danach gelöscht. Reste nach `kill -9` löscht der nächste Start.
-- Ob der Schlüssel stimmt, zeigt erst eine Chat-Antwort. `/health` antwortet auch ohne Schlüssel.
+- Ob der Schlüssel stimmt, zeigt erst eine Chat-Antwort.
 - Ist `VLLM_API_KEY` gesetzt, wird ein gespeicherter Schlüssel hier erst benutzt, wenn die Variable entfernt und das Dashboard neu gestartet ist.
 
 ## Verbindungen

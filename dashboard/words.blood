@@ -498,7 +498,7 @@ pub enum Text {
     OwnKey,
     Apply,
     TypingVisible,
-    GenerateKey,
+    ProxyTokenHint,
     Reload,
     ForgetKey,
     ApiKey,
@@ -672,7 +672,7 @@ pub const TEXTS: u64 = Text.OpenSettings.index() + 1
 /// The text in English and in German.
 pub fn Text.both(t: Text) -> (str, str) {
     match t {
-        .NoticeNoKey => ("The API key is missing. Under “Settings” you can generate or enter one.", "Der API-Schlüssel fehlt. Unter «Einstellungen» lässt er sich erzeugen oder eingeben."),
+        .NoticeNoKey => ("The API key is missing. Enter a Modal proxy token under “Settings”.", "Der API-Schlüssel fehlt. Unter «Einstellungen» einen Modal-Proxy-Token eingeben."),
         .NoticeBadKey => ("The server refuses the API key (HTTP 401): the key here and the one on the server differ. “Settings” has the remedy.", "Der Server lehnt den API-Schlüssel ab (HTTP 401): Der Schlüssel hier und der auf dem Server sind verschieden. Abhilfe steht unter «Einstellungen»."),
         .NoticeNoCurl => ("The program curl was not found.", "Das Programm curl wurde nicht gefunden."),
         .NoticeNoModal => ("The program modal was not found. The status of the server is unknown.", "Das Programm modal wurde nicht gefunden. Der Status des Servers ist unbekannt."),
@@ -1151,7 +1151,7 @@ pub fn Text.both(t: Text) -> (str, str) {
         .OwnKey => ("Enter your own key", "Eigenen Schlüssel eingeben"),
         .Apply => ("Apply", "Übernehmen"),
         .TypingVisible => ("The input is readable while typing.", "Die Eingabe ist beim Tippen lesbar."),
-        .GenerateKey => ("Generate a new key", "Neuen Schlüssel erzeugen"),
+        .ProxyTokenHint => ("The key is a proxy token of your Modal workspace: create one with “modal workspace proxy-tokens create” and enter it as wk-….ws-…, joined with a period.", "Der Schlüssel ist ein Proxy-Token deines Modal-Workspace: mit «modal workspace proxy-tokens create» erzeugen und als wk-….ws-… eingeben, mit einem Punkt verbunden."),
         .Reload => ("Reload", "Neu einlesen"),
         .ForgetKey => ("Remove key here", "Schlüssel hier entfernen"),
         .ApiKey => ("API key", "API-Schlüssel"),

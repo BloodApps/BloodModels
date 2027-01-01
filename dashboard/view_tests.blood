@@ -746,7 +746,7 @@ fn press(mut a: App, id: ui.Id) -> bool {
 
 test "each key button sends its command" {
     let a = keyed(false)
-    assert press(mut a, card_id("more").child("generate")) && a.session.notice == "generate"
+    assert !tall(a, card_id("more").child("generate"))
     assert press(mut a, card_id("more").child("reload")) && a.session.notice == "reload"
     let b = keyed(true)
     assert press(mut b, card_id("actions").child("keep")) && b.session.notice == "keep"
@@ -820,7 +820,7 @@ test "a confirmation is dropped with the page or when the key changed meanwhile"
 // Every message that changes the key.
 fn changing(i: u64) -> Msg {
     match i {
-        0 => .KeyGenerate
+        0 => .KeyEnter
         1 => .KeyEnter
         2 => .KeyWrite
         3 => .KeyForget
@@ -848,7 +848,7 @@ test "while the key is busy its buttons are gone and do nothing" {
 test "an unconfirmed key is not replaced by a new one" {
     let a = keyed(true)
     a.session.key.unconfirmed = true
-    assert !tall(a, card_id("entry")) && !tall(a, card_id("more").child("generate"))
+    assert !tall(a, card_id("entry"))
 }
 
 test "the clear key is on the page only while shown, and hidden with the page" {
@@ -903,7 +903,7 @@ test "without a key there is nothing to show, write or remove" {
     a.session.key.source = .Missing
     a.session.key.masked = ""
     assert !tall(a, card_id("active")) && !tall(a, card_id("actions")) && !tall(a, card_id("more").child("forget"))
-    assert tall(a, card_id("more").child("generate")) && tall(a, card_id("entry"))
+    assert tall(a, card_id("entry"))
 }
 
 test "a running container can always be stopped, also without a deployment or during a deploy" {
@@ -956,7 +956,7 @@ test "an unreadable pending key is not replaced, but can be given up" {
     let a = keyed(false)
     a.session.key.source = .Missing
     a.session.key.unreadable = true
-    assert !tall(a, card_id("entry")) && !tall(a, card_id("more").child("generate"))
+    assert !tall(a, card_id("entry"))
     assert tall(a, card_id("more").child("reload")) && tall(a, card_id("more").child("forget"))
 }
 

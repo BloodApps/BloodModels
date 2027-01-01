@@ -138,7 +138,9 @@ def log_cuda_cache(when, path):
     scaledown_window=settings["scaledown"],
     startup_timeout=900,
     target_concurrency=4,
-    unauthenticated=True,   # Schutz übernimmt der API-Key
+    # Modal's proxy asks every request for a proxy token before it starts a container (the default
+    # for servers). Never turn that off: anyone who knows the address could start the GPU.
+    # The API key of llama-server is that same token, because clients send one Authorization header.
 )
 class Server:
     @modal.enter()
