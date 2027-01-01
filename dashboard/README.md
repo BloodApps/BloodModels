@@ -22,6 +22,7 @@ Das Fenster ist mindestens 900 × 600 gross.
 ## Voraussetzungen
 
 - Blood 0.0.30 und Clang 16 oder neuer
+- curl, nur zum Bauen: Blood lädt damit AWS-LC herunter. Zum Laufen braucht die App es nicht.
 - wgpu-native: `paru -S wgpu-native`
 - Modal-CLI, angemeldet
 - ein API-Schlüssel (siehe «API-Schlüssel»)
@@ -175,7 +176,7 @@ Gut zu wissen:
 Je eine Karte für OpenCode, Claude Code und OpenAI-kompatible Programme. Sie zeigt den Zustand (nicht installiert, nicht verbunden, verbunden mit einem Modell, veraltet, fremde Datei im Weg), den eigenen Befehl und, falls eine Aktion nicht geht, den Grund. Agent-Werkzeuge halten den Server wach und kosten Geld, solange sie arbeiten.
 
 - **«Verbinden»** zeigt zuerst eine Vorschau: jede Datei, ob sie neu angelegt, geändert oder gelöscht wird, den Text, der dazukommt und wegfällt, den Ort der Sicherung und Warnungen. Geschrieben wird erst mit «Jetzt ändern»; «Abbrechen» ändert nichts. Hat sich seit der Vorschau eine Datei oder das Modell geändert, wird nichts geschrieben und eine neue Vorschau gezeigt. Nach einem Modellwechsel steht die Karte auf «Veraltet»: nochmals verbinden.
-- **«Testen»** schickt über den installierten Befehl eine echte Anfrage («Antworte nur mit OK»). **Sie weckt den Server und kostet Geld.** Ist der Server nicht bereit, wird er zuerst gestartet. Der Test läuft in einem leeren Ordner, höchstens 10 Minuten, und lässt sich abbrechen; ein gestarteter Server läuft dann weiter. Angezeigt wird das Ende der Antwort oder des Fehlers. «Testen» geht erst, wenn die Verbindung zum aktiven Modell passt und ein Schlüssel gespeichert oder `VLLM_API_KEY` gesetzt ist.
+- **«Testen»** startet den installierten Befehl und schickt eine echte Anfrage («Antworte nur mit OK»): bei OpenCode und Claude Code das Programm selbst, beim Befehl für OpenAI-kompatible Programme die App, mit den Werten, die der Befehl setzt. **Sie weckt den Server und kostet Geld.** Ist der Server nicht bereit, wird er zuerst gestartet. Der Test läuft in einem leeren Ordner, höchstens 10 Minuten, und lässt sich abbrechen; ein gestarteter Server läuft dann weiter. Angezeigt wird das Ende der Antwort oder des Fehlers. «Testen» geht erst, wenn die Verbindung zum aktiven Modell passt und ein Schlüssel gespeichert oder `VLLM_API_KEY` gesetzt ist.
 - **«Trennen»** entfernt nach derselben Vorschau nur, was das Dashboard angelegt hat: seine Skripte, bei OpenCode seinen Eintrag und die Änderung am Menüeintrag von OpenCode Desktop. Spätere eigene Änderungen an der Konfiguration bleiben. Eine Datei, in der sonst nichts steht, wird gelöscht.
 
 Geschrieben werden nur diese Dateien:
@@ -195,6 +196,17 @@ Vor jeder Änderung an der OpenCode-Konfiguration und am Menüeintrag entsteht d
 Nach «Verbinden» und «Trennen» OpenCode Desktop vollständig beenden und neu starten. Das Skript startet die App immer. Ohne Schlüssel erscheint eine Meldung. Läuft der Hintergrunddienst `opencode-cli serve --service` noch ohne den aktuellen Schlüssel, beendet das Skript ihn nur, wenn kein anderer Prozess von dir «opencode» im Namen oder in der Befehlszeile trägt (der Einhänge-Prozess des AppImage zählt nicht); andernfalls bittet es dich, OpenCode vollständig zu beenden (auch in Terminals). Das kann auch an einem unbeteiligten Programm liegen, etwa einem Editor mit einer Datei, deren Name «opencode» enthält.
 
 Claude Code installierst du mit `paru -S claude-code`. Anthropic unterstützt keine anderen Modelle als Claude.
+
+## Netzwerk
+
+Die App fragt Hugging Face und die Modellserver selbst, mit TLS aus Blood (AWS-LC, ins Programm gebaut).
+
+- Nur TLS 1.3. Zertifikat und Rechnername werden gegen die Zertifikate des Systems geprüft; abschalten lässt sich das nicht.
+- Ohne TLS geht nichts hinaus, ausser an 127.0.0.1.
+- Kein Proxy: `HTTPS_PROXY` und die Einstellungen des Systems werden nicht gelesen.
+- Weiterleitungen folgt die App nur innerhalb der Schnittstelle von huggingface.co. Das Token für Hugging Face geht nur an huggingface.co, der API-Schlüssel nur an den Modellserver.
+- Eine Nachricht wird nicht von selbst ein zweites Mal gesendet, ausser der Server meldet, dass er noch lädt (HTTP 503).
+- Die Auflösung eines Namens und der Aufbau einer Verbindung lassen sich nicht unterbrechen. Wird das Fenster gerade dann geschlossen, kann das Beenden bis zum Ende dieses Schritts dauern (die Verbindung höchstens 20 Sekunden).
 
 ## Gut zu wissen
 

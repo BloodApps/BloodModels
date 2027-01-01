@@ -25,7 +25,8 @@
     ],
     "requirements": [
       "Linux. Other systems are not supported yet",
-      "Blood 0.0.30, Clang 19 or newer, wgpu-native and curl",
+      "Blood 0.0.30, Clang 19 or newer and wgpu-native, and curl for the build",
+      "A direct internet connection: a proxy is not used",
       "A Modal account and the Modal command line tool, signed in",
       "Running a model costs money on your Modal account",
       "There is no release yet: you build the app from source"
@@ -57,7 +58,8 @@
     ],
     "requirements": [
       "Linux. Andere Systeme gehen noch nicht",
-      "Blood 0.0.30, Clang 19 oder neuer, wgpu-native und curl",
+      "Blood 0.0.30, Clang 19 oder neuer und wgpu-native, zum Bauen auch curl",
+      "Eine direkte Internetverbindung: Ein Proxy wird nicht verwendet",
       "Ein Modal-Konto und das angemeldete Modal-Kommandozeilenprogramm",
       "Ein laufendes Modell kostet Geld auf deinem Modal-Konto",
       "Es gibt noch kein Release: du baust die App selbst aus dem Quelltext"
