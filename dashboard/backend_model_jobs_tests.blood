@@ -203,7 +203,7 @@ test "starting another model makes it active and only asks the address Modal nam
         // Modal does not know it: the start ends, and nothing was sent anywhere.
         assert check_until_answered(mut s, mut jobs, queue, 1000, { request => note_address(d, request) }) { s => !s.starting }
         assert s.wake_error == Language.German.say(.NoticeNoUrl) && got(d, "urls") == ""
-        put_in(d, "info", r#"{"server_url":"https://test--app-zwei-server.modal.direct"}"#)
+        put_in(d, "info", r#"{"server_url":"https://test--app-two-server.modal.direct"}"#)
         tell(mut s, mut jobs, .Start { id: "two" })
         assert check_until_answered(mut s, mut jobs, queue, 1000, { request => note_address(d, request) }) { s => !s.starting }
         assert s.wake_error == "" && s.model.url == "https://test--app-two-server.modal.direct"
@@ -379,7 +379,7 @@ test "the list is changed only where nothing gets out of sight" {
         let d = dir.path()
         let s = session_new()
         let jobs = model_jobs(d)
-        put_in(d, "containers", "[${container_row("ta-2", "ap-2", "app-zwei")}]")
+        put_in(d, "containers", "[${container_row("ta-2", "ap-2", "app-two")}]")
         // Before the first container list nobody knows what runs.
         tell(mut s, mut jobs, .Remove { id: "two" })
         assert s.models.error.contains("noch nicht bekannt")
@@ -453,7 +453,7 @@ test "the list holds the containers of every app, and an ended one leaves it" {
         let d = dir.path()
         let s = session_new()
         let jobs = model_jobs(d)
-        put_in(d, "containers", "[${container_row("ta-2", "ap-2", "app-zwei")},${container_row("ta-1", "ap-1", "qwen4-35b")},${container_row("ta-3", "ap-1", "qwen4-35b")}]")
+        put_in(d, "containers", "[${container_row("ta-2", "ap-2", "app-two")},${container_row("ta-1", "ap-1", "qwen4-35b")},${container_row("ta-3", "ap-1", "qwen4-35b")}]")
         assert check_until(mut s, mut jobs, 1000) { s => s.containers.len() == 3 }
         // The active model's first.
         assert s.containers[0].id == "ta-1" && s.containers[1].id == "ta-3" && s.containers[2].id == "ta-2"
@@ -461,7 +461,7 @@ test "the list holds the containers of every app, and an ended one leaves it" {
         // The fake Modal names no rates.
         assert s.containers[2].usd_per_hour.is_none() && s.containers[2].cost_usd.is_none()
         assert !s.containers_stale
-        put_in(d, "containers", "[${container_row("ta-2", "ap-2", "app-zwei")}]")
+        put_in(d, "containers", "[${container_row("ta-2", "ap-2", "app-two")}]")
         assert check_until(mut s, mut jobs, 1000) { s => s.containers.len() == 1 }
         assert s.containers[0].id == "ta-2" && s.metrics.containers == 0
         shutdown(move jobs)
@@ -484,7 +484,7 @@ test "the list says when it is old or incomplete, and a stop ends both container
         assert s.containers.len() == 2
         put_in(d, "containers", two)
         assert check_until(mut s, mut jobs, 1000) { s => !s.containers_stale }
-        put_in(d, "containers", "[${container_row("ta-9", "ap-neu", "app-zwei")}]")
+        put_in(d, "containers", "[${container_row("ta-9", "ap-new", "app-two")}]")
         assert check_until(mut s, mut jobs, 1000) { s => s.containers_unsure == 1 }
         put_in(d, "containers", two)
         assert check_until(mut s, mut jobs, 1000) { s => s.containers_unsure == 0 && s.containers.len() == 2 }
@@ -511,7 +511,7 @@ priv fn stop_failure(s: Session, id: str) -> str { if one_of(s, id) is .Some(c) 
 
 /// Two containers of the active app and one of the other one.
 priv fn three_containers() -> str {
-    "[${container_row("ta-1", "ap-1", "qwen4-35b")},${container_row("ta-3", "ap-1", "qwen4-35b")},${container_row("ta-2", "ap-2", "app-zwei")}]"
+    "[${container_row("ta-1", "ap-1", "qwen4-35b")},${container_row("ta-3", "ap-1", "qwen4-35b")},${container_row("ta-2", "ap-2", "app-two")}]"
 }
 
 /// Lets `seconds` pass with a Tick each.
@@ -677,7 +677,7 @@ test "after an accepted command nothing is claimed that no list has shown" {
             put_in(d, "containers", "[${container_row("ta-1", "ap-1", "qwen4-35b")}]")
             assert check_until(mut s, mut jobs, 1000) { s => s.containers.len() == 1 }
             step(mut s, mut jobs, .StopContainer { id: "ta-1" })
-            put_in(d, "containers", if breakage == "kaputt" { "kaputt" } else { "[${container_row("ta-9", "ap-neu", "qwen4-35b")}]" })
+            put_in(d, "containers", if breakage == "kaputt" { "kaputt" } else { "[${container_row("ta-9", "ap-new", "qwen4-35b")}]" })
             pass(mut s, mut jobs, SINGLE_STOP_PATIENCE_S + 5)
             assert stop_state(s, "ta-1") is .Idle && stop_failure(s, "ta-1") == Language.German.say(.SingleStopUnknown)
             assert got(d, "stops") == "ta-1\n" && got(d, "app-stops") == ""

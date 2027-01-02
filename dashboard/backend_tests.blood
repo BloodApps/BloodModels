@@ -524,7 +524,7 @@ test "a stop command that Modal accepts without effect is sent again" {
 const SERVE_PY: str = "CONFIG = \"models.json\"\nos.environ.get(\"MODEL_ID\")\napp = modal.App(settings[\"app\"])\n"
 const MODELS_JSON: str = r#"{"active":"qwen4-35b","models":[
 {"id":"qwen4-35b","name":"Eins","app":"qwen4-35b","repo":"o/a","revision":"15a106ab34b68be0f4198355b9292c4d92fa9a3b","files":["a.gguf"],"gpu":"L40S","context":131072,"scaledown":120},
-{"id":"zwei","name":"Zwei","app":"app-zwei","repo":"o/b","revision":"15a106ab34b68be0f4198355b9292c4d92fa9a3b","files":["sub/b.gguf"],"gpu":"L4","context":32768,"scaledown":60}]}"#
+{"id":"two","name":"Two","app":"app-two","repo":"o/b","revision":"15a106ab34b68be0f4198355b9292c4d92fa9a3b","files":["sub/b.gguf"],"gpu":"L4","context":32768,"scaledown":60}]}"#
 
 /// A folder with a serve.py and two models, for DASHBOARD_PROJECT_DIR.
 priv fn write_project(dir: str) needs { std.sys.Fs, std.sys.Env.TestControl } {

@@ -962,7 +962,7 @@ test "an unreadable pending key is not replaced, but can be given up" {
 
 test "the end of a long error shows without scrolling" {
     assert problem_parts("a\nb") == ("a\nb", "")
-    assert problem_parts("Kopf\n1\n2\n3\n4\n5\n6") == ("Kopf\n4\n5\n6", "1\n2\n3")
+    assert problem_parts("Head\n1\n2\n3\n4\n5\n6") == ("Head\n4\n5\n6", "1\n2\n3")
     // Even lines of full length, cut at 300 characters by the backend.
     let a = blank()
     a.session.deploy_error = "Das Bereitstellen ist fehlgeschlagen:"
@@ -1162,10 +1162,10 @@ priv fn reply_line(w: ui.Scene<Msg>, i: u64, block: u64, line: u64) -> str {
 
 test "a reply is shown formatted, the user's lines and errors as written" {
     let a = blank()
-    let written = "# Kopf **x** `y`"
+    let written = "# Head **x** `y`"
     a.session.chat = [
         Line { role: .User, text: written.clone() },
-        Line { role: .Assistant, text: "# Kopf\n\none **boltes** `wort`\n\n```\nls\n```\n" },
+        Line { role: .Assistant, text: "# Head\n\none **bold** `word`\n\n```\nls\n```\n" },
         Line { role: .Failure, text: written.clone() },
     ]
     let w = ui.Scene.open<Msg>(2048, 900.0, 600.0)
@@ -1174,7 +1174,7 @@ test "a reply is shown formatted, the user's lines and errors as written" {
     let mine = w.a11y.speak(log().index(0).child("bubble").child("line"))
     assert mine == "$written, text"
     assert w.a11y.speak(log().index(2).child("error")) == "$written, text"
-    assert reply_line(w, 1, 0, 0) == "Kopf"
+    assert reply_line(w, 1, 0, 0) == "Head"
     assert reply_line(w, 1, 1, 0) == "one bold word"
     let code = log().index(1).child("bubble").child("line").index(2).child("code").child("lines").index(0).child("t0")
     assert w.a11y.speak(code) == "ls, text"
@@ -1323,7 +1323,7 @@ priv fn stays(mut a: App, mut w: ui.Scene<Msg>, i: u64) {
 
 test "opening at the bottom unfolds below the toggle, closing leaves no blank view" {
     let a = long_chat(20)
-    a.session.chat.push(thinker("Antwort", long_thought()))
+    a.session.chat.push(thinker("Answer", long_thought()))
     let w = ui.Scene.open<Msg>(8192, 900.0, 600.0)
     frame(mut a, mut w)
     assert a.chat_top is .None
@@ -1338,7 +1338,7 @@ test "opening at the bottom unfolds below the toggle, closing leaves no blank vi
 
 test "opening and closing while scrolled up keeps the toggle where it is" {
     let a = long_chat(4)
-    a.session.chat.push(thinker("Antwort", long_thought()))
+    a.session.chat.push(thinker("Answer", long_thought()))
     for i in 0..30 { a.session.chat.push(Line { role: .User, text: "danach $i" }) }
     let w = ui.Scene.open<Msg>(8192, 900.0, 600.0)
     frame(mut a, mut w)
@@ -1351,7 +1351,7 @@ test "opening and closing while scrolled up keeps the toggle where it is" {
 
 test "opening in a short conversation keeps the toggle in sight" {
     let a = blank()
-    a.session.chat = [thinker("Antwort", long_thought())]
+    a.session.chat = [thinker("Answer", long_thought())]
     let w = ui.Scene.open<Msg>(8192, 900.0, 600.0)
     frame(mut a, mut w)
     toggle_in(mut a, mut w, bubble(0).child("toggle"))
@@ -1400,7 +1400,7 @@ priv fn one_frame(a: App, mut w: ui.Scene<Msg>) {
 
 test "the first frame after opening a thought in a short chat is already in place" {
     let a = blank()
-    a.session.chat = [thinker("Antwort", "since")]
+    a.session.chat = [thinker("Answer", "since")]
     let w = ui.Scene.open<Msg>(8192, 900.0, 600.0)
     frame(mut a, mut w)
     let id = bubble(0).child("toggle")
@@ -1414,7 +1414,7 @@ test "the first frame after opening a thought in a short chat is already in plac
 
 test "the first frame after closing a thought leaves nothing blank" {
     let a = long_chat(20)
-    a.session.chat.push(thinker("Antwort", long_thought()))
+    a.session.chat.push(thinker("Answer", long_thought()))
     let w = ui.Scene.open<Msg>(8192, 900.0, 600.0)
     frame(mut a, mut w)
     let id = bubble(20).child("toggle")

@@ -217,7 +217,7 @@ test "containers that no list explains are shown on every page, and stopped once
         let jobs = model_jobs(d)
         assert check_until(mut s, mut jobs, 1000) { s => s.status is .Off }
         put_in(d, "apps", "not JSON")
-        put_in(d, "containers", "[${container_row("ta-2", "ap-neu", "app-zwei")},${container_row("ta-1", "ap-lauf", "qwen4-35b")}]")
+        put_in(d, "containers", "[${container_row("ta-2", "ap-new", "app-two")},${container_row("ta-1", "ap-run", "qwen4-35b")}]")
         assert check_until(mut s, mut jobs, 1000) { s => row_of(s, "app-two").unsure == 1 && s.unsure == 1 }
         assert s.status is .Unknown && row_of(s, "app-two").status is .Unknown
         assert s.notice == Language.German.say(.NoticeUnsure) && dashboard.running_others(s).len() == 1
@@ -231,7 +231,7 @@ test "containers that no list explains are shown on every page, and stopped once
         assert s.stopping && row_of(s, "app-two").stopping && got(d, "stops") == ""
         assert s.stop_detail.contains("modal container stop ta-1")
         // Modal names the id of the deployed app: only its containers are the server.
-        put_in(d, "info-app-two", r#"{"app_id":"ap-neu","server_url":"https://test--app-zwei-server.modal.direct"}"#)
+        put_in(d, "info-app-two", r#"{"app_id":"ap-new","server_url":"https://test--app-two-server.modal.direct"}"#)
         put_in(d, "lazy", "")
         assert check_until(mut s, mut jobs, 1000) { s => row_of(s, "app-two").containers == 1 && row_of(s, "app-two").unsure == 0 }
         for _ in 0..1000 {
@@ -241,7 +241,7 @@ test "containers that no list explains are shown on every page, and stopped once
         }
         assert got(d, "stops").starts_with("ta-2\n")
         // The other one turns out to be a download.
-        put_in(d, "apps", TWO_APPS.replace("ap-2", "ap-neu").replace("]", ",{\"app_id\":\"ap-lauf\",\"description\":\"qwen4-35b\",\"state\":\"ephemeral\"}]"))
+        put_in(d, "apps", TWO_APPS.replace("ap-2", "ap-new").replace("]", ",{\"app_id\":\"ap-run\",\"description\":\"qwen4-35b\",\"state\":\"ephemeral\"}]"))
         assert check_until(mut s, mut jobs, 1000) { s => !s.stopping }
         assert s.unsure == 0 && s.status is .Off
         shutdown(move jobs)
@@ -292,7 +292,7 @@ test "a removed app that is still deployed stays in sight after a restart" {
         let more = model_jobs_again(d)
         assert check_until(mut again, mut more, 1000) { s => s.status is .Off }
         assert again.models.rows.len() == 1
-        put_in(d, "containers", "[${container_row("ta-2", "ap-2", "app-zwei")},${container_row("ta-x", "ap-x", "fremde-app")}]")
+        put_in(d, "containers", "[${container_row("ta-2", "ap-2", "app-two")},${container_row("ta-x", "ap-x", "foreign-app")}]")
         assert check_until(mut again, mut more, 1000) { s => s.models.rows.len() == 2 }
         assert dashboard.running_others(again).len() == 1 && !row_of(again, "app-two").listed
         tell(mut again, mut more, .Stop { app: "app-two" })
@@ -313,7 +313,7 @@ test "after a stop the card says why the model cannot be removed yet" {
         let d = dir.path()
         let s = session_new()
         let jobs = model_jobs(d)
-        put_in(d, "containers", "[${container_row("ta-2", "ap-2", "app-zwei")}]")
+        put_in(d, "containers", "[${container_row("ta-2", "ap-2", "app-two")}]")
         assert check_until(mut s, mut jobs, 1000) { s => row_of(s, "app-two").containers == 1 }
         tell(mut s, mut jobs, .Stop { app: "app-two" })
         assert !row_of(s, "app-two").guarding
@@ -361,10 +361,10 @@ test "nothing is written over a list that has gone or changed under the form" {
         let was = model_copy(entry)
         // Another window has changed the entry since the form was opened.
         let text = got(d, "models.json")
-        put_in(d, "models.json", text.replace("\"name\":\"Zwei\"", "\"name\":\"Anderswo\""))
+        put_in(d, "models.json", text.replace("\"name\":\"Two\"", "\"name\":\"Elsewhere\""))
         entry.gpu = "T4"
         tell(mut s, mut jobs, .Edit { id: "two", entry: model_copy(entry), was: .Some(model_copy(was)) })
-        assert s.models.error.contains("inzwischen") && got(d, "models.json").contains("Anderswo")
+        assert s.models.error.contains("inzwischen") && got(d, "models.json").contains("Elsewhere")
         put_in(d, "models.json", text)
         let _ = try std.sys.Fs.remove("$d/models.json")
         let third = model_copy(was)
@@ -403,7 +403,7 @@ test "another app stopped from its row is ended as a whole too" {
         let s = session_new()
         let jobs = model_jobs(d)
         put_in(d, "respawn", "x")
-        put_in(d, "containers", "[${container_row("ta-2", "ap-2", "app-zwei")}]")
+        put_in(d, "containers", "[${container_row("ta-2", "ap-2", "app-two")}]")
         assert check_until(mut s, mut jobs, 1000) { s => row_of(s, "app-two").containers == 1 }
         tell(mut s, mut jobs, .Stop { app: "app-two" })
         assert check_until(mut s, mut jobs, 1000) { s => !row_of(s, "app-two").stopping }
@@ -425,7 +425,7 @@ test "a closing window also leaves the app stop of a model that is not active" {
         let jobs = model_jobs(d)
         put_in(d, "respawn", "x")
         put_in(d, "broken", "x")
-        put_in(d, "containers", "[${container_row("ta-2", "ap-2", "app-zwei")}]")
+        put_in(d, "containers", "[${container_row("ta-2", "ap-2", "app-two")}]")
         assert check_until(mut s, mut jobs, 1000) { s => row_of(s, "app-two").containers == 1 }
         tell(mut s, mut jobs, .Stop { app: "app-two" })
         assert check_until(mut s, mut jobs, 1000) { s => !row_of(s, "app-two").stop_error.is_empty() }
