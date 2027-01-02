@@ -12,7 +12,6 @@ Modal is Python.
 
 What it cannot do yet:
 
-- The detailed manual in [dashboard/README.md](dashboard/README.md) and the scripts it writes are German only.
 - There is no release; you build it yourself.
 
 ## Install
