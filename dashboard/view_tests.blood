@@ -332,14 +332,14 @@ test "draft is cleared on send and kept when nothing was sent" {
     a.draft = "   "
     update(mut a, .Send, accept)
     assert a.draft == "   " && a.session.chat.is_empty()
-    a.draft = "Grüezi"
+    a.draft = "Zürich"
     update(mut a, .Send, refuse)
-    assert a.draft == "Grüezi"
+    assert a.draft == "Zürich"
     update(mut a, .Send, accept)
     assert a.draft == "" && a.session.chat.len() == 1
-    a.draft = "noch eine"
+    a.draft = "one more"
     update(mut a, .Send, accept)
-    assert a.draft == "noch eine" && a.session.chat.len() == 1
+    assert a.draft == "one more" && a.session.chat.len() == 1
 }
 
 test "click, typing and Enter drive the window" {
@@ -352,8 +352,8 @@ test "click, typing and Enter drive the window" {
     let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
     w.input_with(mut a, .Focus { id: talk("input").child("draft") }, draw, on)
     let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
-    w.input_with(mut a, .Commit { text: "Grüsse" }, draw, on)
-    assert a.draft == "Grüsse"
+    w.input_with(mut a, .Commit { text: "Zürich" }, draw, on)
+    assert a.draft == "Zürich"
     let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
     w.input_with(mut a, .Key { key: ui.KeyIn.Enter }, draw, on)
     assert a.draft == "" && a.session.chat.len() == 1
@@ -378,7 +378,7 @@ test "waiting hint and newest line at the bottom, and Neuer Chat" {
     assert !shown(a, log().child("waiting"))
     assert !shown(a, main_id("head").child("new"))
     a.session.sending = true
-    a.session.chat.push(Line { role: .User, text: "alt" })
+    a.session.chat.push(Line { role: .User, text: "old" })
     a.session.chat.push(Line { role: .Assistant, text: "neu" })
     assert shown(a, log().child("waiting"))
     assert !shown(a, main_id("head").child("new"))
@@ -398,13 +398,13 @@ test "waiting hint and newest line at the bottom, and Neuer Chat" {
 test "the user's bubbles stand on the right, the model's on the left, also in a small window" {
     let a = blank()
     let long = ""
-    for _ in 0..40 { long.push("ein langer Satz ") }
+    for _ in 0..40 { long.push("a long sentence ") }
     a.session.chat = [
         Line { role: .User, text: "kurz" },
         Line { role: .Assistant, text: long.clone(), reasoning: "hm" },
         Line { role: .User, text: move long },
         Line { role: .Failure, text: "kaputt" },
-        Line { role: .Notice, text: "abgebrochen" },
+        Line { role: .Notice, text: "cancelled" },
     ]
     for size in [(900.0f32, 600.0f32), (1300.0, 780.0)] {
         let w = ui.Scene.open<Msg>(2048, size.0, size.1)
@@ -472,7 +472,7 @@ priv fn wheel(mut a: App, mut w: ui.Scene<Msg>, dy: f32) {
 priv fn long_chat(n: u64) -> App {
     let a = blank()
     for i in 0..n {
-        a.session.chat.push(Line { role: if i % 2 == 0 { .User } else { .Assistant }, text: "Zeile $i ein paar Worte dazu, damit es bei schmalem Fenster umbricht und bei breitem nicht, also noch etwas mehr Text als sonst" })
+        a.session.chat.push(Line { role: if i % 2 == 0 { .User } else { .Assistant }, text: "Line $i with a few more words, so that it wraps in a narrow window and not in a wide one, also noch etwas mehr Text als sonst" })
     }
     a
 }
@@ -493,7 +493,7 @@ test "a wider window keeps the conversation in sight of a user who had scrolled 
 test "a long message taken back while scrolled up leaves the conversation in sight" {
     let a = long_chat(3)
     let text = ""
-    for i in 0..600 { text.push("Wort $i ") }
+    for i in 0..600 { text.push("Word $i ") }
     a.session.sending = true
     a.session.chat.push(Line { role: .User, text })
     let w = ui.Scene.open<Msg>(4096, 900.0, 600.0)
@@ -545,7 +545,7 @@ test "the window's loop learns the sizes of the frame it drew" {
 
 test "the conversation follows a growing answer, unless the user scrolled up" {
     let a = blank()
-    for i in 0..30 { a.session.chat.push(Line { role: .User, text: "Zeile $i" }) }
+    for i in 0..30 { a.session.chat.push(Line { role: .User, text: "Line $i" }) }
     let w = ui.Scene.open<Msg>(2048, 900.0, 600.0)
     let sh = ui.FakeShell {}
     let view = talk("history").child("view")
@@ -556,7 +556,7 @@ test "the conversation follows a growing answer, unless the user scrolled up" {
     let end = seen.y + seen.h
     assert below(w, 29, end).abs() < 1.0
     assert inside(w, talk("input").child("send"), 900.0, 600.0)
-    a.session.chat.push(Line { role: .Assistant, text: "eins\nzwei\ndrei\nvier" })
+    a.session.chat.push(Line { role: .Assistant, text: "one\ntwo\nthree\nfour" })
     w.invalidate()
     let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
     assert below(w, 30, end).abs() < 1.0
@@ -571,7 +571,7 @@ test "the conversation follows a growing answer, unless the user scrolled up" {
     let still = rect(w, log().index(20)).y
     assert (below(w, 30, end) - 200.0).abs() < 1.0
     // More text arrives: what is on screen stays.
-    a.session.chat.push(Line { role: .Assistant, text: "noch\nmehr" })
+    a.session.chat.push(Line { role: .Assistant, text: "still\nmore" })
     frame(mut a, mut w)
     assert (rect(w, log().index(20)).y - still).abs() < 1.0
     w.input_with(mut a, .Wheel { x, y, dy: 100000.0 }, draw, on)
@@ -594,7 +594,7 @@ test "at the minimum size nothing is pushed out, even with long errors and repli
         let height: f32 = if case < 5 { 600.0 } else if case < 10 { 700.0 } else { 760.0 }
         let a = blank()
         let long = ""
-        for _ in 0..200 { long.push("ein langer Satz mit Umlauten äöü ") }
+        for _ in 0..200 { long.push("a long line with accents äöü ") }
         a.session.chat.push(Line { role: .Assistant, text: long.clone() })
         a.session.deploy_error = move long
         a.session.notice = "Ein Hinweis."
@@ -703,14 +703,14 @@ test "a revealed key appears in no setting or note, and is hidden with its page"
 
 test "a message refused later comes back in front of newer typing" {
     let a = blank()
-    a.session.returned_draft = "Hallo"
+    a.session.returned_draft = "Hello"
     update(mut a, .Tick, refuse)
-    assert a.draft == "Hallo"
+    assert a.draft == "Hello"
     assert a.session.returned_draft == ""
-    a.session.returned_draft = "eins"
-    a.draft = "zwei"
+    a.session.returned_draft = "one"
+    a.draft = "two"
     update(mut a, .Tick, refuse)
-    assert a.draft == "eins zwei"
+    assert a.draft == "one two"
 }
 
 
@@ -962,7 +962,7 @@ test "an unreadable pending key is not replaced, but can be given up" {
 
 test "the end of a long error shows without scrolling" {
     assert problem_parts("a\nb") == ("a\nb", "")
-    assert problem_parts("Kopf\n1\n2\n3\n4\n5\n6") == ("Kopf\n4\n5\n6", "1\n2\n3")
+    assert problem_parts("Head\n1\n2\n3\n4\n5\n6") == ("Head\n4\n5\n6", "1\n2\n3")
     // Even lines of full length, cut at 300 characters by the backend.
     let a = blank()
     a.session.deploy_error = "Das Bereitstellen ist fehlgeschlagen:"
@@ -1035,23 +1035,23 @@ test "a model that runs without being active can be stopped from every page" {
     let a = blank()
     let s = session_with(30.0, .None)
     s.metrics.containers = 1
-    let t = new_track("app-zwei")
-    let row = model_row(unlisted_entry("app-zwei"), true, false, s, t, Download {}, (.Unknown, 0), 0)
-    let id = main_id("other-app-zwei")
+    let t = new_track("app-two")
+    let row = model_row(unlisted_entry("app-two"), true, false, s, t, Download {}, (.Unknown, 0), 0)
+    let id = main_id("other-app-two")
     for page in pages() {
         a.page = page
         a.session.models.rows = []
         assert !shown(a, id)
         a.session.models.rows = [row.clone()]
         a.session.notice = ""
-        assert press(mut a, id.child("stop")) && a.session.notice == "stop app-zwei"
+        assert press(mut a, id.child("stop")) && a.session.notice == "stop app-two"
     }
     row.stopping = true
     a.session.models.rows = [row.clone()]
     assert !shown(a, id.child("stop")) && !shown(a, id.child("stop-waiting"))
     row.stop_seconds = STOP_PATIENCE_S
     a.session.models.rows = [row.clone()]
-    assert press(mut a, id.child("stop-waiting")) && a.session.notice == "stop waiting app-zwei"
+    assert press(mut a, id.child("stop-waiting")) && a.session.notice == "stop waiting app-two"
     row.stopping = false
     row.containers = 0
     for unsure in [true, false] {
@@ -1061,7 +1061,7 @@ test "a model that runs without being active can be stopped from every page" {
         for page in pages() {
             a.page = page
             a.session.notice = ""
-            assert press(mut a, id.child("stop")) && a.session.notice == "stop app-zwei"
+            assert press(mut a, id.child("stop")) && a.session.notice == "stop app-two"
         }
         assert other_text(row).contains(if unsure { "Zuordnung unklar" } else { "wurde geweckt" })
     }
@@ -1073,10 +1073,10 @@ test "a model that runs without being active can be stopped from every page" {
 
 test "the texts follow the active model" {
     let a = blank()
-    a.session.model = ActiveModel { id: "zwei", name: "Modell Zwei", app: "app-zwei", url: "https://test.modal.direct", gpu: "L4", context: 32768 }
-    assert tool_note(.OpenCode, a.session.model.id).contains("modal-dashboard/zwei")
+    a.session.model = ActiveModel { id: "two", name: "Model Two", app: "app-two", url: "https://test.modal.direct", gpu: "L4", context: 32768 }
+    assert tool_note(.OpenCode, a.session.model.id).contains("modal-dashboard/two")
     a.session.status = .NotDeployed
-    assert problem_text(a.session).contains("app-zwei")
+    assert problem_text(a.session).contains("app-two")
 }
 
 test "while a model loads, the window says that it takes a while, since when and at what rate" {
@@ -1100,8 +1100,8 @@ test "while a model loads, the window says that it takes a while, since when and
 test "long thoughts are cut into blocks that a text node shows in full" {
     assert thought_blocks("a\nb\n\nc") == ["a\nb\n\nc"]
     let text = ""
-    for i in 0..300 { text.push("Zeile $i\n") }
-    for _ in 0..3000 { text.push("ü wort ") }
+    for i in 0..300 { text.push("Line $i\n") }
+    for _ in 0..3000 { text.push("ü word ") }
     for _ in 0..3000 { text.push("ä") }
     let blocks = thought_blocks(text.trim())
     assert blocks.len() > 3
@@ -1143,7 +1143,7 @@ test "while a reply is under way there is «Abbrechen», the thoughts apart from
 test "a very long thought is drawn" {
     let a = window_app(blank_session(), "", "")
     let long = ""
-    for _ in 0..30000 { long.push("wort eins ") }
+    for _ in 0..30000 { long.push("word one ") }
     a.session.chat = [Line { role: .Assistant, text: "ja", reasoning: long }]
     a.open_thoughts.insert(0)
     for _ in 0..5 { assert shown(a, log().index(0).child("bubble").child("line")) }
@@ -1162,10 +1162,10 @@ priv fn reply_line(w: ui.Scene<Msg>, i: u64, block: u64, line: u64) -> str {
 
 test "a reply is shown formatted, the user's lines and errors as written" {
     let a = blank()
-    let written = "# Kopf **x** `y`"
+    let written = "# Head **x** `y`"
     a.session.chat = [
         Line { role: .User, text: written.clone() },
-        Line { role: .Assistant, text: "# Kopf\n\nein **fettes** `wort`\n\n```\nls\n```\n" },
+        Line { role: .Assistant, text: "# Head\n\none **bold** `word`\n\n```\nls\n```\n" },
         Line { role: .Failure, text: written.clone() },
     ]
     let w = ui.Scene.open<Msg>(2048, 900.0, 600.0)
@@ -1174,8 +1174,8 @@ test "a reply is shown formatted, the user's lines and errors as written" {
     let mine = w.a11y.speak(log().index(0).child("bubble").child("line"))
     assert mine == "$written, text"
     assert w.a11y.speak(log().index(2).child("error")) == "$written, text"
-    assert reply_line(w, 1, 0, 0) == "Kopf"
-    assert reply_line(w, 1, 1, 0) == "ein fettes wort"
+    assert reply_line(w, 1, 0, 0) == "Head"
+    assert reply_line(w, 1, 1, 0) == "one bold word"
     let code = log().index(1).child("bubble").child("line").index(2).child("code").child("lines").index(0).child("t0")
     assert w.a11y.speak(code) == "ls, text"
 }
@@ -1183,21 +1183,21 @@ test "a reply is shown formatted, the user's lines and errors as written" {
 test "a reply still arriving hides the half marker and grows the bubble" {
     let a = blank()
     a.session.sending = true
-    a.session.chat = [Line { role: .Assistant, text: "ein **fet" }]
+    a.session.chat = [Line { role: .Assistant, text: "one **bol" }]
     let w = ui.Scene.open<Msg>(2048, 900.0, 600.0)
     frame(mut a, mut w)
-    assert reply_line(w, 0, 0, 0) == "ein fet"
+    assert reply_line(w, 0, 0, 0) == "one bol"
     let before = rect(w, log().index(0)).h
-    a.session.chat = [Line { role: .Assistant, text: "ein **fettes** Wort\n\n- eins\n- zwei\n\n```\ncode" }]
+    a.session.chat = [Line { role: .Assistant, text: "one **bold** word\n\n- one\n- two\n\n```\ncode" }]
     frame(mut a, mut w)
-    assert reply_line(w, 0, 0, 0) == "ein fettes Wort"
+    assert reply_line(w, 0, 0, 0) == "one bold word"
     assert rect(w, log().index(0)).h > before
 }
 
 test "a long reply keeps every line and stays inside the conversation" {
     let a = blank()
     let long = ""
-    for i in 0..300 { long.push("$i. Ein Punkt mit **fettem** Text und `code`, lang genug zum Umbrechen in diesem Fenster hier.\n") }
+    for i in 0..300 { long.push("$i. A point with **bold** text and `code`, long enough to wrap in this window right here.\n") }
     a.session.chat.push(Line { role: .Assistant, text: long })
     let w = ui.Scene.open<Msg>(8192, 900.0, 600.0)
     frame(mut a, mut w)
@@ -1211,13 +1211,13 @@ test "a long reply keeps every line and stays inside the conversation" {
 test "a streamed umlaut at the start of a line is drawn" {
     let a = blank()
     a.session.sending = true
-    a.session.chat = [Line { role: .Assistant, text: "Hallo\nÜ" }]
+    a.session.chat = [Line { role: .Assistant, text: "Hello\nÜ" }]
     assert shown(a, log().index(0).child("bubble"))
 }
 
 test "a list number in the thousands stays on its line" {
     let a = blank()
-    a.session.chat = [Line { role: .Assistant, text: "2024. Jahr\n2025. noch eins" }]
+    a.session.chat = [Line { role: .Assistant, text: "2024. year\n2025. one more" }]
     let w = ui.Scene.open<Msg>(2048, 900.0, 600.0)
     let sh = ui.FakeShell {}
     let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
@@ -1240,7 +1240,7 @@ priv fn thinker(text: str, reasoning: str) -> Line {
 
 test "the reasoning is hidden until asked for, for each message by itself" {
     let a = blank()
-    a.session.chat = [thinker("eins", "weil eins"), thinker("zwei", "weil zwei"), thinker("drei", "")]
+    a.session.chat = [thinker("one", "since one"), thinker("two", "since two"), thinker("three", "")]
     let w = ui.Scene.open<Msg>(4096, 900.0, 600.0)
     frame(mut a, mut w)
     for i in 0..2u64 { assert w.rect_of(bubble(i).child("toggle")).is_some() && w.rect_of(bubble(i).child("thought")).is_none() }
@@ -1249,7 +1249,7 @@ test "the reasoning is hidden until asked for, for each message by itself" {
     toggle_in(mut a, mut w, bubble(1).child("toggle"))
     assert w.rect_of(bubble(1).child("thought")).is_some() && w.rect_of(bubble(0).child("thought")).is_none()
     assert w.a11y.speak(bubble(1).child("toggle")).starts_with("Gedankengang ausblenden")
-    assert w.a11y.speak(bubble(1).child("thought").index(0).child("text")) == "weil zwei, text"
+    assert w.a11y.speak(bubble(1).child("thought").index(0).child("text")) == "since two, text"
     toggle_in(mut a, mut w, bubble(1).child("toggle"))
     assert w.rect_of(bubble(1).child("thought")).is_none()
 }
@@ -1273,7 +1273,7 @@ test "opened while the model thinks, the reasoning stays open as it grows and af
 
 test "a reply without an answer says so and keeps the toggle" {
     let a = blank()
-    a.session.chat = [thinker("", "nur gedacht"), Line { role: .Notice, text: "abgebrochen" }]
+    a.session.chat = [thinker("", "only thought"), Line { role: .Notice, text: "cancelled" }]
     assert shown(a, bubble(0).child("no-answer")) && shown(a, bubble(0).child("toggle")) && !shown(a, bubble(0).child("thought"))
     a.open_thoughts.insert(0)
     assert shown(a, bubble(0).child("no-answer")) && shown(a, bubble(0).child("thought"))
@@ -1281,7 +1281,7 @@ test "a reply without an answer says so and keeps the toggle" {
 
 test "what is open stays with its message" {
     let a = long_chat(0)
-    a.session.chat = [thinker("alt", "weil")]
+    a.session.chat = [thinker("old", "since")]
     update(mut a, .ToggleThought { index: 0 }, accept)
     a.draft = "neu"
     update(mut a, .Send, accept)
@@ -1291,16 +1291,16 @@ test "what is open stays with its message" {
     a.session.chat.push(Line { role: .Failure, text: "gewechselt" })
     assert shown(a, bubble(0).child("thought")) && !shown(a, bubble(2).child("thought"))
     // A message taken back into the input leaves, the others stay as they were.
-    a.session.chat = [thinker("alt", "weil"), Line { role: .User, text: "zurück" }]
+    a.session.chat = [thinker("old", "since"), Line { role: .User, text: "back" }]
     if (try a.session.chat.pop()).ok() is .None { assert false }
-    a.session.chat.push(thinker("anders", "auch"))
+    a.session.chat.push(thinker("other", "also"))
     assert shown(a, bubble(0).child("thought")) && !shown(a, bubble(1).child("thought"))
     // While a request is under way “New chat” does nothing.
     update(mut a, .NewChat, accept)
     assert a.open_thoughts.contains(0)
     a.session.sending = false
     update(mut a, .NewChat, accept)
-    a.session.chat = [thinker("neu", "neu gedacht")]
+    a.session.chat = [thinker("neu", "newly thought")]
     assert !shown(a, bubble(0).child("thought"))
 }
 
@@ -1323,7 +1323,7 @@ priv fn stays(mut a: App, mut w: ui.Scene<Msg>, i: u64) {
 
 test "opening at the bottom unfolds below the toggle, closing leaves no blank view" {
     let a = long_chat(20)
-    a.session.chat.push(thinker("Antwort", long_thought()))
+    a.session.chat.push(thinker("Answer", long_thought()))
     let w = ui.Scene.open<Msg>(8192, 900.0, 600.0)
     frame(mut a, mut w)
     assert a.chat_top is .None
@@ -1338,7 +1338,7 @@ test "opening at the bottom unfolds below the toggle, closing leaves no blank vi
 
 test "opening and closing while scrolled up keeps the toggle where it is" {
     let a = long_chat(4)
-    a.session.chat.push(thinker("Antwort", long_thought()))
+    a.session.chat.push(thinker("Answer", long_thought()))
     for i in 0..30 { a.session.chat.push(Line { role: .User, text: "danach $i" }) }
     let w = ui.Scene.open<Msg>(8192, 900.0, 600.0)
     frame(mut a, mut w)
@@ -1351,7 +1351,7 @@ test "opening and closing while scrolled up keeps the toggle where it is" {
 
 test "opening in a short conversation keeps the toggle in sight" {
     let a = blank()
-    a.session.chat = [thinker("Antwort", long_thought())]
+    a.session.chat = [thinker("Answer", long_thought())]
     let w = ui.Scene.open<Msg>(8192, 900.0, 600.0)
     frame(mut a, mut w)
     toggle_in(mut a, mut w, bubble(0).child("toggle"))
@@ -1400,7 +1400,7 @@ priv fn one_frame(a: App, mut w: ui.Scene<Msg>) {
 
 test "the first frame after opening a thought in a short chat is already in place" {
     let a = blank()
-    a.session.chat = [thinker("Antwort", "weil")]
+    a.session.chat = [thinker("Answer", "since")]
     let w = ui.Scene.open<Msg>(8192, 900.0, 600.0)
     frame(mut a, mut w)
     let id = bubble(0).child("toggle")
@@ -1414,7 +1414,7 @@ test "the first frame after opening a thought in a short chat is already in plac
 
 test "the first frame after closing a thought leaves nothing blank" {
     let a = long_chat(20)
-    a.session.chat.push(thinker("Antwort", long_thought()))
+    a.session.chat.push(thinker("Answer", long_thought()))
     let w = ui.Scene.open<Msg>(8192, 900.0, 600.0)
     frame(mut a, mut w)
     let id = bubble(20).child("toggle")
@@ -1557,7 +1557,7 @@ test "at the minimum size the buttons stay in the window, also with errors and l
     for case in 0u64..4 {
         let a = blank()
         let long = ""
-        for _ in 0..200 { long.push("ein langer Satz mit Umlauten äöü ") }
+        for _ in 0..200 { long.push("a long line with accents äöü ") }
         if case >= 1 { a.session.deploy_error = long.clone() }
         a.session.notice = "Ein Hinweis."
         for i in 0..6u64 {
@@ -1566,7 +1566,7 @@ test "at the minimum size the buttons stay in the window, also with errors and l
             c.new_since_stop = true
             c.state = .Checking
             c.gpu_sure = false
-            if case == 2 && i == 0 { c.stop_error = "Error: nicht erlaubt" }
+            if case == 2 && i == 0 { c.stop_error = "Error: not allowed" }
             a.session.containers.push(move c)
         }
         a.session.containers_stale = true

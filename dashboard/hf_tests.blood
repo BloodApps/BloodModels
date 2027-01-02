@@ -76,10 +76,10 @@ test "answers: body, redirect within the Hub, and failures that quote nothing" {
     for elsewhere in ["https://example.com/api/models/n/r", "//example.com/api/models/n/r", "http://huggingface.co/api/models/n/r", "https://huggingface.co/n/r", "https://huggingface.co.example.com/api/x", ""] {
         assert reply_of(307, "moved", elsewhere).starts_with("failed:")
     }
-    assert reply_of(401, "{\"error\":\"geheim\"}").contains("HF_TOKEN")
+    assert reply_of(401, "{\"error\":\"secret\"}").contains("HF_TOKEN")
     assert reply_of(403, "").contains("403")
     assert reply_of(404, "").contains("nicht gefunden")
-    assert !reply_of(500, "{\"error\":\"geheim\"}").contains("geheim")
+    assert !reply_of(500, "{\"error\":\"secret\"}").contains("secret")
     let failures: Vec<Http> = [.TimedOut, .Unreachable, .Untrusted, .TooLarge, .Refused]
     for failed in failures { assert hf_reply(failed, false) is .Failed }
 }

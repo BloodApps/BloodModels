@@ -3,7 +3,7 @@
 priv fn entry(id: str) -> ModelEntry {
     ModelEntry {
         id: id.clone(),
-        name: "Modell $id",
+        name: "Model $id",
         app: "app-$id",
         repo: "owner/repo",
         revision: "15a106ab34b68be0f4198355b9292c4d92fa9a3b",
@@ -96,7 +96,7 @@ test "split names are recognised" {
     let p = model_part_of("a/m-00002-of-00003.gguf")
     assert p.is_some()
     if p is .Some(part) { assert part.stem == "a/m" && part.part == 2 && part.total == 3 }
-    for other in ["m.gguf", "m-00004-of-00003.gguf", "m-00000-of-00003.gguf", "ümlaut-ümlaut-ümlaut.gguf", "-00001-of-00002.gguf"] {
+    for other in ["m.gguf", "m-00004-of-00003.gguf", "m-00000-of-00003.gguf", "ümäöé-ümäöé-ümäöé.gguf", "-00001-of-00002.gguf"] {
         assert model_part_of(other).is_none()
     }
 }

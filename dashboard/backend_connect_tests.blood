@@ -3,7 +3,7 @@
 // request of the OpenAI test goes to a server of the test on 127.0.0.1.
 // `pgrep` is a fake too, so the desktop script can only ever signal processes that a test started.
 
-const CONNECT_KEY: str = "sk-geheim-\"quote\\0123"
+const CONNECT_KEY: str = "sk-secret-\"quote\\0123"
 
 /// Folders for one test: `home`, `bin` (all of PATH besides ~/.local/bin), `tmp`.
 priv fn connect_world(dir: str) needs { std.sys.Fs, std.sys.Env.TestControl } {
@@ -24,7 +24,7 @@ priv fn connect_program(dir: str, name: str, script: str) needs { std.sys.Fs } {
 /// Fakes that write down what they get, and answer.
 priv fn connect_fakes(dir: str) needs { std.sys.Fs } {
     let log = "{ for a; do echo \"arg:$$a\"; done; env; ls -A; } >'$dir/log'"
-    connect_program(dir, "opencode", "$log\necho 'zu viel' >&2\necho OK")
+    connect_program(dir, "opencode", "$log\necho 'too much' >&2\necho OK")
     connect_program(dir, "claude", "$log\necho OK")
 }
 
@@ -137,7 +137,7 @@ test "connect: a preview writes nothing, confirm writes with a backup, disconnec
         assert connect_files("$dir/home/.config").len() == 3
         assert connect_files("$dir/home/.local").is_empty()
         assert link_of(c, .OpenCode) == .NotConnected
-        for file in connect_files(dir) { assert !connect_read(file).contains("sk-geheim") }
+        for file in connect_files(dir) { assert !connect_read(file).contains("sk-secret") }
         connect_shutdown(move jobs)
     }
 }
@@ -369,7 +369,7 @@ test "connect: the scripts run, with the key only in the environment or a pipe" 
             facts.model.url = url.clone()
             for tool in [ConnectTool.OpenCode, ConnectTool.ClaudeCode, ConnectTool.OpenAi] {
                 connect_now(mut c, mut jobs, facts, tool)
-                assert !connect_read("$dir/home/.local/bin/${script_name(tool)}").contains("sk-geheim")
+                assert !connect_read("$dir/home/.local/bin/${script_name(tool)}").contains("sk-secret")
                 let _ = try std.sys.Fs.remove("$dir/log")
                 assert !connect_step(mut c, mut jobs, facts, .Test { tool })
                 assert is_testing(c)
@@ -378,7 +378,7 @@ test "connect: the scripts run, with the key only in the environment or a pipe" 
                 assert c.trial.phase == .Passed && c.trial.tool == tool
                 let log = connect_read("$dir/log")
                 for line in log.lines() {
-                    if line.starts_with("arg:") { assert !line.contains("sk-geheim") }
+                    if line.starts_with("arg:") { assert !line.contains("sk-secret") }
                 }
                 match tool {
                     .OpenCode => {
@@ -400,7 +400,7 @@ test "connect: the scripts run, with the key only in the environment or a pipe" 
                         assert request.starts_with("POST /v1/chat/completions HTTP/1.1\r\n")
                         assert request.contains("\r\nAuthorization: Bearer $CONNECT_KEY\r\n")
                         assert request.ends_with("\r\n\r\n{\"model\":\"qwen4-35b\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with only OK\"}]}")
-                        assert !request.replace("Bearer $CONNECT_KEY", "").contains("sk-geheim")
+                        assert !request.replace("Bearer $CONNECT_KEY", "").contains("sk-secret")
                     }
                 }
                 // It ran in an empty folder of its own, which is gone.
@@ -430,10 +430,10 @@ test "connect: the key comes from the variable, the keyring or the file, in this
         let _ = connect_step(mut c, mut jobs, facts, .Test { tool: .OpenCode })
         connect_wait(mut c, mut jobs, facts)
         assert c.trial.phase == .Failed && c.trial.text.contains("Code 1") && c.trial.text.contains("No API key found")
-        connect_put("$dir/home/.config/bloodmodels/key", "aus-der-datei\n")
-        std.sys.Env.Test.set("VLLM_API_KEY", "aus-der-variable")
+        connect_put("$dir/home/.config/bloodmodels/key", "from-the-file\n")
+        std.sys.Env.Test.set("VLLM_API_KEY", "from-the-variable")
         // The test finds what the script will find later: not the variable of this window.
-        for step in [("aus-der-datei", KeySource.File), ("aus-dem-bund", KeySource.Keyring), ("aus-der-variable", KeySource.Environment)] {
+        for step in [("from-the-file", KeySource.File), ("from-the-keyring", KeySource.Keyring), ("from-the-variable", KeySource.Environment)] {
             if step.1 is .Keyring { connect_put("$dir/ring", step.0) }
             facts.key = step.1
             let _ = connect_step(mut c, mut jobs, facts, .Test { tool: .OpenCode })
@@ -472,17 +472,17 @@ test "connect: a failed test shows its code and last lines, but never the key" {
             facts.model.url = url.clone()
             connect_now(mut c, mut jobs, facts, .OpenCode)
             connect_now(mut c, mut jobs, facts, .OpenAi)
-            for act in [("echo weg; echo 'kein Netz' >&2; exit 7", "Code 7.\nkein Netz\nweg"), ("exit 0", "keine Antwort"), ("kill -9 $$$$", "unerwartet"), ("echo \"$$VLLM_API_KEY\"; exit 1", Language.German.say(.KeyOutputHidden))] {
+            for act in [("echo gone; echo 'no network' >&2; exit 7", "Code 7.\nno network\ngone"), ("exit 0", "keine Antwort"), ("kill -9 $$$$", "unerwartet"), ("echo \"$$VLLM_API_KEY\"; exit 1", Language.German.say(.KeyOutputHidden))] {
                 connect_put("$dir/act", act.0)
                 let _ = connect_step(mut c, mut jobs, facts, .Test { tool: .OpenCode })
                 connect_wait(mut c, mut jobs, facts)
                 assert c.trial.phase == .Failed
-                assert c.trial.text.contains(act.1) && !c.trial.text.contains("geheim")
+                assert c.trial.text.contains(act.1) && !c.trial.text.contains("secret")
             }
             let _ = connect_step(mut c, mut jobs, facts, .Test { tool: .OpenAi })
             connect_wait(mut c, mut jobs, facts)
             assert c.trial.phase == .Failed
-            assert c.trial.text.contains("401") && c.trial.text.contains("nein") && !c.trial.text.contains("geheim")
+            assert c.trial.text.contains("401") && c.trial.text.contains("nein") && !c.trial.text.contains("secret")
             connect_put("$dir/quote", "x")
             let _ = connect_step(mut c, mut jobs, facts, .Test { tool: .OpenAi })
             connect_wait(mut c, mut jobs, facts)
@@ -776,7 +776,7 @@ test "desktop: connect wraps the menu entry after a backup, disconnect restores 
         assert connect_read(first) == MENU_ENTRY.replace("Name=OpenCode", "Name=Meins")
         assert connect_read(second) == "[Desktop Entry]\nExec=opencode-desktop %U\n"
         assert !connect_has(wrapper)
-        for file in connect_files(dir) { assert !connect_read(file).contains("sk-geheim") }
+        for file in connect_files(dir) { assert !connect_read(file).contains("sk-secret") }
         connect_shutdown(move jobs)
     }
 }
@@ -922,19 +922,19 @@ test "desktop: the script gives the app the key, and starts it without one too" 
         assert said.contains("No API key found") && was_notified(dir, "No API key found")
         assert !connect_has("$dir/pgrep-log")
 
-        connect_put("$dir/home/.config/bloodmodels/key", "aus-der-datei\n")
-        for step in [("", "aus-der-datei"), ("aus-dem-bund", "aus-dem-bund")] {
+        connect_put("$dir/home/.config/bloodmodels/key", "from-the-file\n")
+        for step in [("", "from-the-file"), ("from-the-keyring", "from-the-keyring")] {
             if !step.0.is_empty() { connect_put("$dir/ring", step.0) }
             assert menu_start(dir, wrapper, []).is_empty()
             assert connect_read("$dir/app-log").contains("\nVLLM_API_KEY=${step.1}\n")
         }
         assert (try std.sys.Fs.remove("$dir/notified")).is_ok()
-        assert menu_start(dir, wrapper, ["VLLM_API_KEY=aus-der-variable"]).is_empty()
-        assert connect_read("$dir/app-log").contains("\nVLLM_API_KEY=aus-der-variable\n")
+        assert menu_start(dir, wrapper, ["VLLM_API_KEY=from-the-variable"]).is_empty()
+        assert connect_read("$dir/app-log").contains("\nVLLM_API_KEY=from-the-variable\n")
         // An exported `key` or `lines` of the user gets nothing of ours.
         assert menu_start(dir, wrapper, ["key=meins", "lines=meins"]).is_empty()
         let after = connect_read("$dir/app-log")
-        assert after.contains("\nVLLM_API_KEY=aus-dem-bund\n") && !after.contains("\nkey=aus-dem-bund")
+        assert after.contains("\nVLLM_API_KEY=from-the-keyring\n") && !after.contains("\nkey=from-the-keyring")
         assert !connect_has("$dir/notified")
     }
 }
@@ -962,7 +962,7 @@ test "desktop: only a background service without the key is ended, and only if n
         end_sleeper(dir, "pid")
 
         // Another key, and none at all.
-        for old in ["VLLM_API_KEY=alt", "OTHER=1"] {
+        for old in ["VLLM_API_KEY=old", "OTHER=1"] {
             start_named(dir, "pid", SERVICE_LINE, [old.clone()], false)
             connect_put("$dir/service", connect_read("$dir/pid"))
             assert menu_start(dir, wrapper, []).is_empty()
@@ -973,7 +973,7 @@ test "desktop: only a background service without the key is ended, and only if n
         // The app or OpenCode in a terminal is open: nothing is ended.
         start_sleeper(dir, "other", [], false)
         for open in ["app", "names", "lines"] {
-            start_named(dir, "pid", SERVICE_LINE, ["VLLM_API_KEY=alt"], false)
+            start_named(dir, "pid", SERVICE_LINE, ["VLLM_API_KEY=old"], false)
             connect_put("$dir/service", connect_read("$dir/pid"))
             connect_put("$dir/$open", connect_read("$dir/other"))
             assert menu_start(dir, wrapper, []).contains("OpenCode completely")
@@ -987,14 +987,14 @@ test "desktop: only a background service without the key is ended, and only if n
 
         // What the helper of a closed AppImage leaves behind is not the app.
         start_sleeper(dir, "mount", [], true)
-        start_named(dir, "pid", SERVICE_LINE, ["VLLM_API_KEY=alt"], false)
+        start_named(dir, "pid", SERVICE_LINE, ["VLLM_API_KEY=old"], false)
         connect_put("$dir/service", connect_read("$dir/pid"))
         connect_put("$dir/app", connect_read("$dir/mount"))
         assert menu_start(dir, wrapper, []).is_empty()
         assert helper_ended("$dir/pid") && helper_runs("$dir/mount")
         end_sleeper(dir, "mount")
 
-        for log in ["argv-log", "pgrep-log", "notified"] { assert !connect_read("$dir/$log").contains("sk-geheim") }
+        for log in ["argv-log", "pgrep-log", "notified"] { assert !connect_read("$dir/$log").contains("sk-secret") }
 
         // The patterns find the service and the app, never the script itself.
         let patterns: Vec<str> = []
@@ -1021,7 +1021,7 @@ test "desktop: whatever else looks like OpenCode keeps the service, the script's
         let dir = tmp.path().clone()
         let wrapper = desktop_world(dir)
         connect_put("$dir/ring", CONNECT_KEY)
-        let old = "VLLM_API_KEY=alt"
+        let old = "VLLM_API_KEY=old"
 
         // Found by name or command line only: another path, a launcher, a terminal, `env -u`.
         start_sleeper(dir, "other", [], false)
@@ -1071,7 +1071,7 @@ test "desktop: a process that no longer is the service is not ended" {
         let dir = tmp.path().clone()
         let wrapper = desktop_world(dir)
         connect_put("$dir/ring", CONNECT_KEY)
-        start_sleeper(dir, "pid", ["VLLM_API_KEY=alt"], false)
+        start_sleeper(dir, "pid", ["VLLM_API_KEY=old"], false)
         connect_put("$dir/service", connect_read("$dir/pid"))
         assert menu_start(dir, wrapper, []).contains("could not be stopped")
         assert helper_runs("$dir/pid") && connect_has("$dir/app-log")
@@ -1094,9 +1094,9 @@ test "desktop: a keyring or a notifier that hangs does not stop the app" {
         let said = menu_start(dir, wrapper, [])
         assert said.contains("No API key found") && connect_has("$dir/app-log") && !connect_has("$dir/notify-done")
         assert connect_read("$dir/timeout-log") == "-k 5 60 secret-tool lookup service modal-dashboard slot active\n"
-        connect_put("$dir/home/.config/bloodmodels/key", "aus-der-datei\n")
+        connect_put("$dir/home/.config/bloodmodels/key", "from-the-file\n")
         assert menu_start(dir, wrapper, []).is_empty()
-        assert connect_read("$dir/app-log").contains("\nVLLM_API_KEY=aus-der-datei\n")
+        assert connect_read("$dir/app-log").contains("\nVLLM_API_KEY=from-the-file\n")
     }
 }
 

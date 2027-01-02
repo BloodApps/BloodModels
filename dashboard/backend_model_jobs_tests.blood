@@ -1,13 +1,13 @@
 // The commands about several models against fake programs, see backend_tests.blood. Every fake
 // reads its answers from files in a folder of the test, so that they can change under way.
 
-const HUB_TOKEN: str = "hf_streng_vertraulich"
+const HUB_TOKEN: str = "hf_streng_private"
 
 /// Answers from `$D/apps`, `$D/containers`, `$D/info` and `$D/volume`; notes every call and what
 /// secrets its environment had. A stop takes effect when `$D/lazy` is missing.
 const FAKE_MODAL: str = r#"
 echo "$*" >>"$D/calls"
-env | grep -q -e vertraulich -e geheim && echo "$1 $2 $3" >>"$D/leaks"
+env | grep -q -e private -e secret && echo "$1 $2 $3" >>"$D/leaks"
 case "$1 $2" in
 'app list') cat "$D/apps";;
 'container list') cat "$D/containers";;
@@ -17,7 +17,7 @@ case "$1 $2" in
   if [ -e "$D/one" ]; then sed -i "s/{[^{}]*\"container_id\":\"$3\"[^{}]*}//; s/,,/,/; s/\[,/[/; s/,]/]/" "$D/containers"
   elif [ -e "$D/respawn" ]; then sed -i "s/\"container_id\":\"[^\"]*/\"container_id\":\"ta-r$(wc -l <"$D/stops")/" "$D/containers"
   elif [ ! -e "$D/lazy" ]; then echo '[]' >"$D/containers"; fi;;
-'app stop') echo "$*" >>"$D/app-stops"; [ -e "$D/broken" ] && exit 1; echo '[]' >"$D/containers"; sed -i 's/"app-zwei","state":"deployed"/"app-zwei","state":"stopped"/' "$D/apps";;
+'app stop') echo "$*" >>"$D/app-stops"; [ -e "$D/broken" ] && exit 1; echo '[]' >"$D/containers"; sed -i 's/"app-two","state":"deployed"/"app-two","state":"stopped"/' "$D/apps";;
 'server info') cat "$D/info-${3%/*}" 2>/dev/null || cat "$D/info" 2>/dev/null || exit 1;;
 'volume ls') cat "$D/volume" 2>/dev/null || exit 1;;
 'volume get') cat "$D/mark" 2>/dev/null || exit 1;;
@@ -27,7 +27,7 @@ case "$1 $2" in
 esac
 "#
 
-const TWO_APPS: str = r#"[{"app_id":"ap-1","description":"qwen4-35b","state":"deployed"},{"app_id":"ap-2","description":"app-zwei","state":"deployed"}]"#
+const TWO_APPS: str = r#"[{"app_id":"ap-1","description":"qwen4-35b","state":"deployed"},{"app_id":"ap-2","description":"app-two","state":"deployed"}]"#
 
 priv fn put_in(dir: str, name: str, text: str) needs { std.sys.Fs } {
     let _ = try std.sys.write_text("$dir/$name", text)
@@ -92,10 +92,10 @@ test "a running model stays visible and can be stopped after another became acti
         let jobs = model_jobs(d)
         put_in(d, "containers", "[${container_row("ta-1", "ap-1", "qwen4-35b")}]")
         assert check_until(mut s, mut jobs, 1000) { s => s.metrics.containers == 1 }
-        tell(mut s, mut jobs, .SetActive { id: "zwei" })
+        tell(mut s, mut jobs, .SetActive { id: "two" })
         assert s.models.error == "" && s.models.changes == 1
-        assert s.model.app == "app-zwei" && s.metrics.containers == 0
-        assert row_of(s, "app-zwei").active && !row_of(s, "qwen4-35b").active
+        assert s.model.app == "app-two" && s.metrics.containers == 0
+        assert row_of(s, "app-two").active && !row_of(s, "qwen4-35b").active
         assert row_of(s, "qwen4-35b").containers == 1
         // "Stoppen" of the active model does not touch the other one.
         assert check_until(mut s, mut jobs, 1000) { s => s.status is .Off }
@@ -108,7 +108,7 @@ test "a running model stays visible and can be stopped after another became acti
         assert got(d, "stops") == "ta-1\n"
         assert row_of(s, "qwen4-35b").containers == 0 && row_of(s, "qwen4-35b").status is .Off
         shutdown(move jobs)
-        assert got(d, "models.json").contains("\"active\": \"zwei\"") || got(d, "models.json").contains("\"active\":\"zwei\"")
+        assert got(d, "models.json").contains("\"active\": \"two\"") || got(d, "models.json").contains("\"active\":\"two\"")
     }
 }
 
@@ -123,7 +123,7 @@ test "a stop goes on when the active model changes, and when the window closes" 
         put_in(d, "containers", "[${container_row("ta-1", "ap-1", "qwen4-35b")}]")
         assert check_until(mut s, mut jobs, 1000) { s => s.metrics.containers == 1 }
         step(mut s, mut jobs, .Stop)
-        tell(mut s, mut jobs, .SetActive { id: "zwei" })
+        tell(mut s, mut jobs, .SetActive { id: "two" })
         assert !s.stopping && row_of(s, "qwen4-35b").stopping
         // Modal takes the command, but the container stays: it is sent again.
         for _ in 0..1000 {
@@ -180,12 +180,12 @@ test "containers of an unknown app id make the list unreadable, not empty" {
         let d = dir.path()
         let s = session_new()
         let jobs = model_jobs(d)
-        put_in(d, "apps", "kein JSON")
+        put_in(d, "apps", "not JSON")
         put_in(d, "containers", "[${container_row("ta-1", "ap-1", "qwen4-35b")}]")
         assert check_until(mut s, mut jobs, 1000) { s => s.notice == Language.German.say(.NoticeUnsure) }
         assert s.status is .Unknown && s.unsure == 1
         // The other app is not concerned.
-        assert row_of(s, "app-zwei").status is .Off
+        assert row_of(s, "app-two").status is .Off
         shutdown(move jobs)
     }
 }
@@ -198,18 +198,18 @@ test "starting another model makes it active and only asks the address Modal nam
         let s = session_new()
         let queue = net_queue()
         let jobs = model_jobs_with(d, net_of(queue))
-        tell(mut s, mut jobs, .Start { id: "zwei" })
-        assert s.model.id == "zwei" && s.starting && s.model.url == ""
+        tell(mut s, mut jobs, .Start { id: "two" })
+        assert s.model.id == "two" && s.starting && s.model.url == ""
         // Modal does not know it: the start ends, and nothing was sent anywhere.
         assert check_until_answered(mut s, mut jobs, queue, 1000, { request => note_address(d, request) }) { s => !s.starting }
         assert s.wake_error == Language.German.say(.NoticeNoUrl) && got(d, "urls") == ""
-        put_in(d, "info", r#"{"server_url":"https://test--app-zwei-server.modal.direct"}"#)
-        tell(mut s, mut jobs, .Start { id: "zwei" })
+        put_in(d, "info", r#"{"server_url":"https://test--app-two-server.modal.direct"}"#)
+        tell(mut s, mut jobs, .Start { id: "two" })
         assert check_until_answered(mut s, mut jobs, queue, 1000, { request => note_address(d, request) }) { s => !s.starting }
-        assert s.wake_error == "" && s.model.url == "https://test--app-zwei-server.modal.direct"
-        assert got(d, "urls").contains("https://test--app-zwei-server.modal.direct/health")
+        assert s.wake_error == "" && s.model.url == "https://test--app-two-server.modal.direct"
+        assert got(d, "urls").contains("https://test--app-two-server.modal.direct/health")
         assert !got(d, "urls").contains("qwen4")
-        assert got(d, "calls").contains("server info app-zwei/Server --json")
+        assert got(d, "calls").contains("server info app-two/Server --json")
         shutdown(move jobs)
         net_queue_release(move queue)
     }
@@ -234,7 +234,7 @@ test "an answer of the old server does not count for the new model" {
             let s = session_new()
             let jobs = model_jobs_with(d, net_of(queue))
             jobs.programs.base_url = url.clone()
-            step(mut s, mut jobs, .Send { text: "Hallo" })
+            step(mut s, mut jobs, .Send { text: "Hello" })
             let reached = false
             for _ in 0..1000 {
                 step(mut s, mut jobs, .Tick)
@@ -245,7 +245,7 @@ test "an answer of the old server does not count for the new model" {
                 }
             }
             assert reached && s.sending
-            tell(mut s, mut jobs, .SetActive { id: "zwei" })
+            tell(mut s, mut jobs, .SetActive { id: "two" })
             assert !s.sending
             for _ in 0..80 {
                 step(mut s, mut jobs, .Tick)
@@ -273,7 +273,7 @@ test "a model without its files is not woken" {
         assert check_until(mut s, mut jobs, 1000) { s => row_of(s, "qwen4-35b").files is .Missing && s.status is .Off }
         step(mut s, mut jobs, .Start)
         assert !s.starting && s.wake_error.contains("herunterladen")
-        step(mut s, mut jobs, .Send { text: "Hallo" })
+        step(mut s, mut jobs, .Send { text: "Hello" })
         assert !s.sending && s.chat.is_empty()
         put_in(d, "volume", r#"[{"filename":"a.gguf","type":"file","size":5}]"#)
         tell(mut s, mut jobs, .CheckFiles)
@@ -292,37 +292,37 @@ test "only the download gets the token, and no secret shows" {
         let d = dir.path()
         let s = session_new()
         let jobs = model_jobs(d)
-        std.sys.Env.Test.set("HF_TOKEN", "hf_umgebung_vertraulich")
-        std.sys.Env.Test.set("MODEL_HF_TOKEN", "hf_fremd_vertraulich")
-        tell(mut s, mut jobs, .Download { id: "zwei" })
-        assert check_until(mut s, mut jobs, 1000) { s => !row_of(s, "app-zwei").downloading }
-        assert got(d, "download") == "MODEL_HF_TOKEN=hf_umgebung_vertraulich\nMODEL_ID=zwei\n"
+        std.sys.Env.Test.set("HF_TOKEN", "hf_environment_private")
+        std.sys.Env.Test.set("MODEL_HF_TOKEN", "hf_fremd_private")
+        tell(mut s, mut jobs, .Download { id: "two" })
+        assert check_until(mut s, mut jobs, 1000) { s => !row_of(s, "app-two").downloading }
+        assert got(d, "download") == "MODEL_HF_TOKEN=hf_environment_private\nMODEL_ID=two\n"
         assert s.models.token is .Environment
         // A typed token goes first. More output than fits into a pipe, and then a failure.
         tell(mut s, mut jobs, .SetToken { text: " $HUB_TOKEN " })
         assert s.models.token is .Typed
         put_in(d, "run", "head -c 300000 /dev/zero | tr '\\0' 'x'; echo; echo \"Token $$MODEL_HF_TOKEN abgelehnt\" >&2; exit 1")
-        tell(mut s, mut jobs, .Download { id: "zwei" })
-        assert row_of(s, "app-zwei").downloading && !row_of(s, "qwen4-35b").downloading
+        tell(mut s, mut jobs, .Download { id: "two" })
+        assert row_of(s, "app-two").downloading && !row_of(s, "qwen4-35b").downloading
         tell(mut s, mut jobs, .Download { id: "qwen4-35b" })
         assert s.models.error != ""
-        tell(mut s, mut jobs, .Remove { id: "zwei" })
+        tell(mut s, mut jobs, .Remove { id: "two" })
         assert s.models.error != "" && s.models.list.models.len() == 2
         // Another token does not make the one in use less secret.
         tell(mut s, mut jobs, .SetToken { text: "" })
-        assert check_until(mut s, mut jobs, 1000) { s => !row_of(s, "app-zwei").downloading }
-        let failed = row_of(s, "app-zwei").download_error
-        assert failed.starts_with("Der Download ist fehlgeschlagen") && !failed.contains("vertraulich")
-        assert got(d, "download") == "MODEL_HF_TOKEN=$HUB_TOKEN\nMODEL_ID=zwei\n"
-        tell(mut s, mut jobs, .Deploy { id: "zwei" })
-        assert row_of(s, "app-zwei").deploying && !s.deploying
-        assert check_until(mut s, mut jobs, 1000) { s => !row_of(s, "app-zwei").deploying }
-        assert row_of(s, "app-zwei").deploy_error == "" && s.model.id == "qwen4-35b"
-        assert got(d, "deployed").starts_with("MODEL_ID=zwei\n")
+        assert check_until(mut s, mut jobs, 1000) { s => !row_of(s, "app-two").downloading }
+        let failed = row_of(s, "app-two").download_error
+        assert failed.starts_with("Der Download ist fehlgeschlagen") && !failed.contains("private")
+        assert got(d, "download") == "MODEL_HF_TOKEN=$HUB_TOKEN\nMODEL_ID=two\n"
+        tell(mut s, mut jobs, .Deploy { id: "two" })
+        assert row_of(s, "app-two").deploying && !s.deploying
+        assert check_until(mut s, mut jobs, 1000) { s => !row_of(s, "app-two").deploying }
+        assert row_of(s, "app-two").deploy_error == "" && s.model.id == "qwen4-35b"
+        assert got(d, "deployed").starts_with("MODEL_ID=two\n")
         shutdown(move jobs)
         for line in got(d, "leaks").lines() { assert line == "run -q serve.py::download" }
-        assert got(d, "calls").contains("run -q serve.py::download") && !got(d, "calls").contains("vertraulich")
-        assert !got(d, "models.json").contains("vertraulich")
+        assert got(d, "calls").contains("run -q serve.py::download") && !got(d, "calls").contains("private")
+        assert !got(d, "models.json").contains("private")
     }
 }
 
@@ -335,21 +335,21 @@ test "a cancelled download is asked to end first" {
             let s = session_new()
             let jobs = model_jobs(d)
             put_in(d, "run", if listens { "trap 'echo x >\"$$D/ended\"; exit 130' INT; echo los; while :; do sleep 0.01; done" } else { "trap '' INT; echo los; while :; do sleep 0.01; done" })
-            tell(mut s, mut jobs, .Download { id: "zwei" })
-            assert check_until(mut s, mut jobs, 1000) { s => row_of(s, "app-zwei").download_line == "los" }
+            tell(mut s, mut jobs, .Download { id: "two" })
+            assert check_until(mut s, mut jobs, 1000) { s => row_of(s, "app-two").download_line == "los" }
             tell(mut s, mut jobs, .CancelDownload)
-            assert row_of(s, "app-zwei").download_cancelling
+            assert row_of(s, "app-two").download_cancelling
             if listens {
                 for _ in 0..1000 {
                     step(mut s, mut jobs, .Tick)
                     wait_really()
-                    if !row_of(s, "app-zwei").downloading { break }
+                    if !row_of(s, "app-two").downloading { break }
                 }
                 assert got(d, "ended") == "x\n"
             } else {
-                assert check_until(mut s, mut jobs, 100) { s => !row_of(s, "app-zwei").downloading }
+                assert check_until(mut s, mut jobs, 100) { s => !row_of(s, "app-two").downloading }
             }
-            assert row_of(s, "app-zwei").download_error == "Der Download wurde abgebrochen."
+            assert row_of(s, "app-two").download_error == "Der Download wurde abgebrochen."
             shutdown(move jobs)
         }
     }
@@ -379,27 +379,27 @@ test "the list is changed only where nothing gets out of sight" {
         let d = dir.path()
         let s = session_new()
         let jobs = model_jobs(d)
-        put_in(d, "containers", "[${container_row("ta-2", "ap-2", "app-zwei")}]")
+        put_in(d, "containers", "[${container_row("ta-2", "ap-2", "app-two")}]")
         // Before the first container list nobody knows what runs.
-        tell(mut s, mut jobs, .Remove { id: "zwei" })
+        tell(mut s, mut jobs, .Remove { id: "two" })
         assert s.models.error.contains("noch nicht bekannt")
-        assert check_until(mut s, mut jobs, 1000) { s => row_of(s, "app-zwei").containers == 1 }
-        tell(mut s, mut jobs, .Remove { id: "zwei" })
-        assert s.models.error.contains("app-zwei")
-        let entry = model_copy(row_of(s, "app-zwei").entry)
+        assert check_until(mut s, mut jobs, 1000) { s => row_of(s, "app-two").containers == 1 }
+        tell(mut s, mut jobs, .Remove { id: "two" })
+        assert s.models.error.contains("app-two")
+        let entry = model_copy(row_of(s, "app-two").entry)
         entry.app = "app-neu"
-        tell(mut s, mut jobs, .Edit { id: "zwei", entry: model_copy(entry) })
+        tell(mut s, mut jobs, .Edit { id: "two", entry: model_copy(entry) })
         assert s.models.error != "" && s.models.changes == 0
-        entry.app = "app-zwei"
+        entry.app = "app-two"
         entry.name = "Neuer Name"
-        tell(mut s, mut jobs, .Edit { id: "zwei", entry: model_copy(entry) })
-        assert s.models.error == "" && s.models.changes == 1 && row_of(s, "app-zwei").entry.name == "Neuer Name"
+        tell(mut s, mut jobs, .Edit { id: "two", entry: model_copy(entry) })
+        assert s.models.error == "" && s.models.changes == 1 && row_of(s, "app-two").entry.name == "Neuer Name"
         // Another program takes it out of the file: it stays in sight as long as it runs.
-        put_in(d, "models.json", got(d, "models.json").replace("app-zwei", "app-drei"))
+        put_in(d, "models.json", got(d, "models.json").replace("app-two", "app-three"))
         assert check_until(mut s, mut jobs, 1000) { s => s.models.rows.len() == 3 }
-        assert !row_of(s, "app-zwei").listed && row_of(s, "app-zwei").containers == 1
-        tell(mut s, mut jobs, .Stop { app: "app-zwei" })
-        assert check_until(mut s, mut jobs, 1000) { s => row_of(s, "app-zwei").containers == 0 }
+        assert !row_of(s, "app-two").listed && row_of(s, "app-two").containers == 1
+        tell(mut s, mut jobs, .Stop { app: "app-two" })
+        assert check_until(mut s, mut jobs, 1000) { s => row_of(s, "app-two").containers == 0 }
         put_in(d, "models.json", "kaputt")
         assert check_until(mut s, mut jobs, 1000) { s => s.models.list_error != "" }
         assert s.models.list.models.len() == 2 && s.model.id == "qwen4-35b"
@@ -453,15 +453,15 @@ test "the list holds the containers of every app, and an ended one leaves it" {
         let d = dir.path()
         let s = session_new()
         let jobs = model_jobs(d)
-        put_in(d, "containers", "[${container_row("ta-2", "ap-2", "app-zwei")},${container_row("ta-1", "ap-1", "qwen4-35b")},${container_row("ta-3", "ap-1", "qwen4-35b")}]")
+        put_in(d, "containers", "[${container_row("ta-2", "ap-2", "app-two")},${container_row("ta-1", "ap-1", "qwen4-35b")},${container_row("ta-3", "ap-1", "qwen4-35b")}]")
         assert check_until(mut s, mut jobs, 1000) { s => s.containers.len() == 3 }
         // The active model's first.
         assert s.containers[0].id == "ta-1" && s.containers[1].id == "ta-3" && s.containers[2].id == "ta-2"
-        assert s.containers[2].model == row_of(s, "app-zwei").entry.name
+        assert s.containers[2].model == row_of(s, "app-two").entry.name
         // The fake Modal names no rates.
         assert s.containers[2].usd_per_hour.is_none() && s.containers[2].cost_usd.is_none()
         assert !s.containers_stale
-        put_in(d, "containers", "[${container_row("ta-2", "ap-2", "app-zwei")}]")
+        put_in(d, "containers", "[${container_row("ta-2", "ap-2", "app-two")}]")
         assert check_until(mut s, mut jobs, 1000) { s => s.containers.len() == 1 }
         assert s.containers[0].id == "ta-2" && s.metrics.containers == 0
         shutdown(move jobs)
@@ -484,7 +484,7 @@ test "the list says when it is old or incomplete, and a stop ends both container
         assert s.containers.len() == 2
         put_in(d, "containers", two)
         assert check_until(mut s, mut jobs, 1000) { s => !s.containers_stale }
-        put_in(d, "containers", "[${container_row("ta-9", "ap-neu", "app-zwei")}]")
+        put_in(d, "containers", "[${container_row("ta-9", "ap-new", "app-two")}]")
         assert check_until(mut s, mut jobs, 1000) { s => s.containers_unsure == 1 }
         put_in(d, "containers", two)
         assert check_until(mut s, mut jobs, 1000) { s => s.containers_unsure == 0 && s.containers.len() == 2 }
@@ -511,7 +511,7 @@ priv fn stop_failure(s: Session, id: str) -> str { if one_of(s, id) is .Some(c) 
 
 /// Two containers of the active app and one of the other one.
 priv fn three_containers() -> str {
-    "[${container_row("ta-1", "ap-1", "qwen4-35b")},${container_row("ta-3", "ap-1", "qwen4-35b")},${container_row("ta-2", "ap-2", "app-zwei")}]"
+    "[${container_row("ta-1", "ap-1", "qwen4-35b")},${container_row("ta-3", "ap-1", "qwen4-35b")},${container_row("ta-2", "ap-2", "app-two")}]"
 }
 
 /// Lets `seconds` pass with a Tick each.
@@ -535,7 +535,7 @@ test "one container is stopped by itself, once, then two more of both apps" {
         assert check_until(mut s, mut jobs, 1000) { s => s.containers.len() == 3 }
         step(mut s, mut jobs, .StopContainer { id: "ta-1" })
         step(mut s, mut jobs, .StopContainer { id: "ta-1" })
-        step(mut s, mut jobs, .StopContainer { id: "ta-nicht-da" })
+        step(mut s, mut jobs, .StopContainer { id: "ta-not-there" })
         assert stop_state(s, "ta-1") is .Queued && stop_state(s, "ta-3") is .Idle
         assert !s.stopping
         assert check_until(mut s, mut jobs, 1000) { s => s.containers.len() == 2 }
@@ -551,7 +551,7 @@ test "one container is stopped by itself, once, then two more of both apps" {
         pass(mut s, mut jobs, 40)
         assert got(d, "stops").lines().len() == 3
         assert got(d, "stops").contains("ta-2") && got(d, "stops").contains("ta-3")
-        assert !s.stopping && !row_of(s, "app-zwei").stopping && s.stop_error == ""
+        assert !s.stopping && !row_of(s, "app-two").stopping && s.stop_error == ""
         assert got(d, "app-stops") == ""
         shutdown(move jobs)
     }
@@ -565,14 +565,14 @@ test "a container stop that fails says why, is not repeated and never stops the 
         let s = session_new()
         let jobs = model_jobs(d)
         put_in(d, "one", "")
-        put_in(d, "fail", "Error: nicht erlaubt")
+        put_in(d, "fail", "Error: not allowed")
         put_in(d, "containers", "[${container_row("ta-1", "ap-1", "qwen4-35b")}]")
         assert check_until(mut s, mut jobs, 1000) { s => s.containers.len() == 1 }
         for tries in 1u64..4 {
             step(mut s, mut jobs, .StopContainer { id: "ta-1" })
             assert stop_state(s, "ta-1") is .Queued && stop_failure(s, "ta-1") == ""
             assert check_until(mut s, mut jobs, 1000) { s => stop_state(s, "ta-1") is .Idle }
-            assert stop_failure(s, "ta-1").contains("nicht erlaubt")
+            assert stop_failure(s, "ta-1").contains("not allowed")
             assert got(d, "stops").lines().len() == tries
         }
         // Longer than a Stop of the app would keep trying.
@@ -677,7 +677,7 @@ test "after an accepted command nothing is claimed that no list has shown" {
             put_in(d, "containers", "[${container_row("ta-1", "ap-1", "qwen4-35b")}]")
             assert check_until(mut s, mut jobs, 1000) { s => s.containers.len() == 1 }
             step(mut s, mut jobs, .StopContainer { id: "ta-1" })
-            put_in(d, "containers", if breakage == "kaputt" { "kaputt" } else { "[${container_row("ta-9", "ap-neu", "qwen4-35b")}]" })
+            put_in(d, "containers", if breakage == "kaputt" { "kaputt" } else { "[${container_row("ta-9", "ap-new", "qwen4-35b")}]" })
             pass(mut s, mut jobs, SINGLE_STOP_PATIENCE_S + 5)
             assert stop_state(s, "ta-1") is .Idle && stop_failure(s, "ta-1") == Language.German.say(.SingleStopUnknown)
             assert got(d, "stops") == "ta-1\n" && got(d, "app-stops") == ""

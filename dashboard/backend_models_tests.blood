@@ -3,11 +3,11 @@
 const A_REV: str = "15a106ab34b68be0f4198355b9292c4d92fa9a3b"
 
 priv fn an_entry(id: str, app: str, files: Vec<str>) -> ModelEntry {
-    ModelEntry { id: id.clone(), name: "Modell $id", app: app.clone(), repo: "o/$id", revision: A_REV, files: files.clone(), gpu: "L4", context: 32768, scaledown: 60 }
+    ModelEntry { id: id.clone(), name: "Model $id", app: app.clone(), repo: "o/$id", revision: A_REV, files: files.clone(), gpu: "L4", context: 32768, scaledown: 60 }
 }
 
 priv fn two_models(active: str) -> ModelList {
-    ModelList { active: active.clone(), models: [an_entry("eins", "app-1", ["a.gguf"]), an_entry("zwei", "app-2", ["sub/b.gguf"])] }
+    ModelList { active: active.clone(), models: [an_entry("one", "app-1", ["a.gguf"]), an_entry("two", "app-2", ["sub/b.gguf"])] }
 }
 
 priv fn a_session() -> Session { session_with(30.0, .None) }
@@ -46,7 +46,7 @@ test "switching the model carries a stop on and brings nothing of the old app al
     let s = a_session()
     let t = Track {}
     let others: Vec<Watch> = []
-    assert apply_list(mut s, mut t, mut others, two_models("eins"), [], "", 0)
+    assert apply_list(mut s, mut t, mut others, two_models("one"), [], "", 0)
     assert s.model.app == "app-1" && t.app == "app-1" && s.model.gpu == "L4" && s.model.context == 32768
     let apps = said(r#"[{"app_id":"ap-1","description":"app-1","state":"deployed"},{"app_id":"ap-2","description":"app-2","state":"stopped"}]"#)
     on_apps(mut s, mut t, apps)
@@ -54,12 +54,12 @@ test "switching the model carries a stop on and brings nothing of the old app al
     on_list(mut s, mut t, said("[${container_row("ta-1", "ap-1", "app-1")}]"), 0, 1000)
     refresh(mut s, t, 0, 1000)
     assert s.metrics.containers == 1 && s.status is .Starting
-    s.chat.push(Line { role: .User, text: "Hallo" })
+    s.chat.push(Line { role: .User, text: "Hello" })
     s.sending = true
     s.starting = true
     s.key.server = .Matches
 
-    assert apply_list(mut s, mut t, mut others, two_models("zwei"), [], "", 0)
+    assert apply_list(mut s, mut t, mut others, two_models("two"), [], "", 0)
     assert !s.sending && !s.starting && s.key.server is .Unknown
     assert s.chat.len() == 2 && s.chat[1].text == Language.German.say(.ChatSwitched) && s.metrics.failures == 1
     refresh(mut s, t, 0, 1000)
@@ -77,9 +77,9 @@ test "switching the model carries a stop on and brings nothing of the old app al
     assert !s.stopping
 
     // Back while the stop is under way: it is still the same one, with its queue.
-    assert apply_list(mut s, mut t, mut others, two_models("eins"), [], "", 0)
+    assert apply_list(mut s, mut t, mut others, two_models("one"), [], "", 0)
     assert s.stopping && t.app == "app-1" && t.stop_queue == ["ta-1"] && t.guard_until_ns.is_some()
-    assert apply_list(mut s, mut t, mut others, two_models("zwei"), [], "", 0)
+    assert apply_list(mut s, mut t, mut others, two_models("two"), [], "", 0)
     assert !s.stopping && t.stop_queue.is_empty()
 }
 
@@ -87,11 +87,11 @@ test "a message that was not sent yet comes back when the model changes" {
     let s = a_session()
     let t = Track {}
     let others: Vec<Watch> = []
-    let _ = apply_list(mut s, mut t, mut others, two_models("eins"), [], "", 0)
-    queue_chat(mut s, mut t, "Hallo", 0)
+    let _ = apply_list(mut s, mut t, mut others, two_models("one"), [], "", 0)
+    queue_chat(mut s, mut t, "Hello", 0)
     assert s.sending && t.chat_waits
-    let _ = apply_list(mut s, mut t, mut others, two_models("zwei"), [], "", 0)
-    assert !s.sending && !t.chat_waits && s.chat.is_empty() && s.returned_draft == "Hallo"
+    let _ = apply_list(mut s, mut t, mut others, two_models("two"), [], "", 0)
+    assert !s.sending && !t.chat_waits && s.chat.is_empty() && s.returned_draft == "Hello"
     assert s.metrics.failures == 0
 }
 
@@ -99,14 +99,14 @@ test "the watched apps follow the list, but one that runs is kept" {
     let s = a_session()
     let t = Track {}
     let others: Vec<Watch> = []
-    let _ = apply_list(mut s, mut t, mut others, two_models("eins"), [], "", 0)
+    let _ = apply_list(mut s, mut t, mut others, two_models("one"), [], "", 0)
     for i in 0..others.len() {
         if others[i].t.app == "app-2" {
             others[i].t.app_ids = ["ap-2"]
             on_list(mut others[i].s, mut others[i].t, said("[${container_row("ta-2", "ap-2", "app-2")}]"), 0, 1000)
         }
     }
-    let alone = two_models("eins")
+    let alone = two_models("one")
     let _ = (try alone.models.remove(1)).ok()
     assert !apply_list(mut s, mut t, mut others, alone.clone(), [], "", 0)
     assert others.len() == 1 && others[0].t.app == "app-2"
@@ -119,9 +119,9 @@ test "LLM_CONTEXT goes before the context of the model" {
     let s = a_session()
     let t = Track {}
     let others: Vec<Watch> = []
-    let _ = apply_list(mut s, mut t, mut others, two_models("eins"), [], "65536", 0)
+    let _ = apply_list(mut s, mut t, mut others, two_models("one"), [], "65536", 0)
     assert s.model.context == 65536
-    let _ = apply_list(mut s, mut t, mut others, two_models("eins"), [], "viel", 0)
+    let _ = apply_list(mut s, mut t, mut others, two_models("one"), [], "viel", 0)
     assert s.model.context == 32768
 }
 
@@ -129,8 +129,8 @@ test "a changed entry asks for a new deployment" {
     let s = a_session()
     let t = Track {}
     let others: Vec<Watch> = []
-    let _ = apply_list(mut s, mut t, mut others, two_models("eins"), [], "", 0)
-    let changed = two_models("eins")
+    let _ = apply_list(mut s, mut t, mut others, two_models("one"), [], "", 0)
+    let changed = two_models("one")
     changed.models[0].name = "Anders"
     let _ = apply_list(mut s, mut t, mut others, changed.clone(), [], "", 0)
     assert !t.redeploy
@@ -142,10 +142,10 @@ test "a changed entry asks for a new deployment" {
 }
 
 test "files in the volume" {
-    let m = an_entry("zwei", "app-2", ["sub/b-1.gguf", "sub/b-2.gguf"])
+    let m = an_entry("two", "app-2", ["sub/b-1.gguf", "sub/b-2.gguf"])
     let volume: Vec<VolumeDir> = []
     let sizes: Vec<KnownSize> = []
-    note_size(mut sizes, "o/zwei", A_REV, "sub/b-1.gguf", 30)
+    note_size(mut sizes, "o/two", A_REV, "sub/b-1.gguf", 30)
     assert file_state(m, volume, sizes) == (.Unknown, 30)
     note_volume(mut volume, "sub", [])
     assert file_state(m, volume, sizes) == (.Missing, 30)
@@ -157,10 +157,10 @@ test "files in the volume" {
     note_volume(mut volume, "sub", both)
     assert file_state(m, volume, sizes) == (.Present, 30)
     assert file_state(m, volume, []) == (.Present, 30)
-    note_size(mut sizes, "o/zwei", A_REV, "sub/b-1.gguf", 31)
+    note_size(mut sizes, "o/two", A_REV, "sub/b-1.gguf", 31)
     assert file_state(m, volume, sizes) == (.OtherSize, 30)
 
-    assert volume_dirs(two_models("eins")) == ["", "sub"]
+    assert volume_dirs(two_models("one")) == ["", "sub"]
     assert volume_args("") == ["volume", "ls", "modelle", "--json"]
     assert volume_args("sub") == ["volume", "ls", "modelle", "sub", "--json"]
     // A folder that is not there is empty; any other failure says nothing.
@@ -181,7 +181,7 @@ test "the presets are valid entries on a GPU that plausibly fits" {
 }
 
 test "a proposed entry gets the preselected GPU" {
-    let state = ModelsState { list: two_models("eins") }
+    let state = ModelsState { list: two_models("one") }
     let m = propose_entry(state, "o/neu", A_REV, ["neu-Q4_K_M.gguf"], 5_680_522_464)
     assert model_pick_gpu(5_680_522_464, m.context, GpuRates {}) == .Some(m.gpu.clone())
     assert model_problem(m) == ""

@@ -99,7 +99,7 @@ test "the environment wins over the keyring, and the keyring over nothing" {
         let s = session_new()
         let jobs = key_jobs(d, "exit 1")
         // Nothing is refused for good before the keyring has answered.
-        step(mut s, mut jobs, .Send { text: "Hallo" })
+        step(mut s, mut jobs, .Send { text: "Hello" })
         assert s.wake_error == Language.German.say(.NoticeKeyLoading) && s.chat.is_empty() && !s.sending
         assert check_until(mut s, mut jobs, 1000, is_idle)
         assert s.key.source is .Missing
@@ -404,7 +404,7 @@ test "discard drops the new key, forget all saved ones" {
         ask(mut s, mut jobs, .Discard)
         assert check_until(mut s, mut jobs, 1000, is_idle)
         assert s.key.pending_masked == "" && text_of("$d/ring/active") == OLD
-        ask(mut s, mut jobs, .Enter { text: "zu kurz, falsch" })
+        ask(mut s, mut jobs, .Enter { text: "too short, wrong" })
         assert !s.key.error.is_empty() && s.key.pending_masked == ""
         ask(mut s, mut jobs, .Forget)
         assert check_until(mut s, mut jobs, 1000, is_idle)
@@ -666,7 +666,7 @@ test "a key change during a request is noticed" {
             let jobs = key_jobs_with(d, "exit 1", net_of(queue))
             jobs.programs.base_url = url.clone()
             assert check_until(mut s, mut jobs, 1000, is_idle)
-            step(mut s, mut jobs, .Send { text: "Hallo" })
+            step(mut s, mut jobs, .Send { text: "Hello" })
             assert check_until(mut s, mut jobs, 1000) { s => s.metrics.requests == 1 }
             assert settled(mut s, mut jobs, .KeepLocally)
             assert s.key.masked == masked_key(NEW) && s.sending

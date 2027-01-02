@@ -94,10 +94,10 @@ test "the states of a card have their words" {
     assert drawn(a, part(.ClaudeCode, "install"))
     c.installed = true
     c.link = .Connected
-    c.model = "zwei"
-    assert link_text(c) == "Verbunden mit zwei"
+    c.model = "two"
+    assert link_text(c) == "Verbunden mit two"
     c.link = .Outdated
-    assert link_text(c) == "Veraltet (zwei)"
+    assert link_text(c) == "Veraltet (two)"
     c.link = .Foreign
     assert link_text(c) == "Fremde Datei im Weg"
     a.connect.cards = []

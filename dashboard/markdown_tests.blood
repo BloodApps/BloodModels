@@ -1,6 +1,6 @@
 namespace dashboard
 
-priv const SAMPLE: str = "# Titel\n\nEin **fetter** und *schräger* Satz mit `code` und [Link](http://example.invalid/a).\n\n- eins\n- zwei\n    1. tief\n    2. tiefer\n- drei\n\n> Zitat\n\n```python\ndef f():\n    return 1\n```\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n---\n~~weg~~ ***beides***\n"
+priv const SAMPLE: str = "# Title\n\nA **bold** and *slanted* line with `code` und [Link](http://example.invalid/a).\n\n- one\n- two\n    1. deep\n    2. deeper\n- three\n\n> Quote\n\n```python\ndef f():\n    return 1\n```\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n---\n~~gone~~ ***both***\n"
 
 priv fn said(pieces: Vec<Piece>) -> str {
     let out = ""
@@ -34,25 +34,25 @@ priv fn toned(b: MdBlock, tone: Tone) -> str {
 
 test "a document becomes blocks without its markers" {
     let blocks = markdown_blocks(SAMPLE)
-    assert blocks[0].kind == .Heading { level: 1 } && said(blocks[0].pieces) == "Titel"
-    assert toned(blocks[1], .Bold) == "fetter" && toned(blocks[1], .Italic) == "schräger"
+    assert blocks[0].kind == .Heading { level: 1 } && said(blocks[0].pieces) == "Title"
+    assert toned(blocks[1], .Bold) == "bold" && toned(blocks[1], .Italic) == "slanted"
     assert toned(blocks[1], .Code) == "code"
     assert toned(blocks[1], .Aside) == " (http://example.invalid/a)"
     assert blocks[2].marker == "•" && blocks[2].depth == 1
     assert blocks[4].marker == "1." && blocks[4].depth == 2
     assert blocks[5].marker == "2." && blocks[6].marker == "•" && blocks[6].depth == 1
-    assert blocks[7].quote == 1 && blocks[7].depth == 0 && said(blocks[7].pieces) == "Zitat"
+    assert blocks[7].quote == 1 && blocks[7].depth == 0 && said(blocks[7].pieces) == "Quote"
     assert blocks[8].kind is .Code && said(blocks[8].pieces) == "def f():\n    return 1"
     assert blocks[9].kind == .Row { header: true } && blocks[10].kind == .Row { header: false }
     assert blocks[10].cells.len() == 2
     assert blocks[11].kind is .Rule
-    assert toned(blocks[12], .BoldItalic) == "beides" && toned(blocks[12], .Aside) == "weg"
+    assert toned(blocks[12], .BoldItalic) == "both" && toned(blocks[12], .Aside) == "gone"
     let text = all_text(blocks)
     for marker in ["**", "#", "```", "`", "~~"] { assert !text.contains(marker) }
 }
 
 // Lines that start with more than one byte per character, in and outside of code.
-priv const WIDE: str = "Hallo\nÜbrigens „so“\n– ja\n• nein\n中文\n✅ ok 🎉\n**Über** `Ü`\n**Ü\n```\nÜ\n– 中\n```\n> Ü\n- ✅\n\u{3000}- Ü\n[1]: Ü\n\\Ü *Ü"
+priv const WIDE: str = "Hello\nÉclairs „so“\n– ja\n• nein\n中文\n✅ ok 🎉\n**Évry** `Ü`\n**Ü\n```\nÜ\n– 中\n```\n> Ü\n- ✅\n\u{3000}- Ü\n[1]: Ü\n\\Ü *Ü"
 
 test "every prefix with wide characters at line starts settles" {
     let at: u64 = 0
@@ -65,40 +65,40 @@ test "every prefix with wide characters at line starts settles" {
         at += 1
     }
     assert tried > 60
-    assert settle("Übrigens") == "Übrigens" && settle("Hallo\nÜ") == "Hallo\nÜ" && settle("Hi\n✅ ok") == "Hi\n✅ ok"
+    assert settle("Éclairs") == "Éclairs" && settle("Hello\nÜ") == "Hello\nÜ" && settle("Hi\n✅ ok") == "Hi\n✅ ok"
     assert settle("**Ü") == "**Ü**"
 }
 
 test "literal asterisks stay while a line arrives, a half closing marker does not show" {
-    for literal in ["*args, **kwargs", "nimm *.txt", "*.txt", "2 **", "a ** b", "**/*.rs", "f(**kwargs)", "ein **", "def f(*args, **kw", "`a*` und *x"] {
+    for literal in ["*args, **kwargs", "take *.txt", "*.txt", "2 **", "a ** b", "**/*.rs", "f(**kwargs)", "an **", "def f(*args, **kw", "`a*` and *x"] {
         assert settle(literal) == literal
     }
     assert settle("- **a:*") == "- **a:**"
     assert settle("**a*") == "**a**"
-    assert settle("> **Achtung") == "> **Achtung**"
-    assert settle("```inline``` und **fe") == "```inline``` und **fe**"
+    assert settle("> **Warning") == "> **Warning**"
+    assert settle("```inline``` and **fe") == "```inline``` and **fe**"
 }
 
 test "inline backticks are no fence" {
-    assert settle("```inline``` und\n**fe") == "```inline``` und\n**fe**"
-    let blocks = markdown_blocks(settle("```inline``` und\n\n**x**"))
+    assert settle("```inline``` and\n**fe") == "```inline``` and\n**fe**"
+    let blocks = markdown_blocks(settle("```inline``` and\n\n**x**"))
     assert blocks.len() == 2 && toned(blocks[1], .Bold) == "x"
     assert settle("- ```\n  x = **y") == "- ```\n  x = **y"
 }
 
 test "a definition nothing refers to stays in the reply" {
-    let shown = all_text(markdown_blocks("Quellen:\n\n[1]: http://example.invalid/a\n[2]: http://example.invalid/b\n"))
+    let shown = all_text(markdown_blocks("Sources:\n\n[1]: http://example.invalid/a\n[2]: http://example.invalid/b\n"))
     assert shown.contains("[1]: http://example.invalid/a") && shown.contains("[2]: http://example.invalid/b")
-    let used = all_text(markdown_blocks("Siehe [das][Q] und `x[z]`.\n\n[z]: /z\n[q]: /q\n[q]: /zweite\n"))
-    assert used.contains("das (/q)") && used.contains("[z]: /z") && used.contains("[q]: /zweite") && !used.contains("[q]: /q\n")
+    let used = all_text(markdown_blocks("See [this][Q] and `x[z]`.\n\n[z]: /z\n[q]: /q\n[q]: /second\n"))
+    assert used.contains("this (/q)") && used.contains("[z]: /z") && used.contains("[q]: /second") && !used.contains("[q]: /q\n")
     assert all_text(markdown_blocks("> [a]: /x")).contains("[a]: /x")
     assert said(markdown_blocks("```\n[a]: /x\n```")[0].pieces) == "[a]: /x"
 }
 
 test "a line that only starts with a link is no definition" {
-    for line in ["- [Handbuch][1]: die Referenz", "[Docs](http://x.invalid) und arr[0]: eins"] {
+    for line in ["- [Manual][1]: the reference", "[Docs](http://x.invalid) and arr[0]: one"] {
         let shown = all_text(markdown_blocks("$line\n\n[1]: http://a.invalid"))
-        assert !shown.contains("[Handbuch]") && !shown.contains("[Docs]")
+        assert !shown.contains("[Manual]") && !shown.contains("[Docs]")
     }
 }
 
@@ -127,16 +127,16 @@ test "an unclosed fence is a code block" {
 }
 
 test "half arrived markers are held back or closed" {
-    assert settle("ein **fet") == "ein **fet**"
-    assert settle("ein *sch") == "ein *sch"
-    assert settle("- **a** und `co") == "- **a** und `co`"
-    assert settle("ein `") == "ein"
+    assert settle("one **bol") == "one **bol**"
+    assert settle("one *sla") == "one *sla"
+    assert settle("- **a** and `co") == "- **a** and `co`"
+    assert settle("one `") == "one"
     assert settle("**a *b") == "**a *b"
     assert settle("Text\n``") == "Text\n"
     assert settle("Text\n#") == "Text\n"
     assert settle("Text\n-") == "Text\n"
     assert settle("2 * 3 = 6") == "2 * 3 = 6"
-    assert settle("fertig **so**.") == "fertig **so**."
+    assert settle("done **so**.") == "done **so**."
     assert settle("```\nx = **") == "```\nx = **"
 }
 

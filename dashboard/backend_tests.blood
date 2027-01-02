@@ -2,7 +2,7 @@
 // Every test goes through `fakes`: no real `modal` or browser, and no address outside this
 // computer, so nothing can reach the model or Modal.
 
-const KEY: str = "sk-test-geheim"
+const KEY: str = "sk-test-secret"
 
 /// The app counts as deployed; `modal` answers everything else.
 priv fn fakes(modal: str) -> Programs needs { std.sys.Env, std.sys.Env.TestControl } {
@@ -69,13 +69,13 @@ test "chat: the key reaches the server in its header only, never the session" {
                 fake_serve(listener, queue) { request, fd =>
                 let header = "\r\nAuthorization: Bearer $KEY\r\n"
                 let rest = request.replace(header, "\r\n")
-                let got = if !request.starts_with("POST /v1/chat/completions HTTP/1.1\r\n") { "wrong request" } else if rest == request { "no key" } else if rest.contains("geheim") { "key elsewhere" } else { "ok" }
+                let got = if !request.starts_with("POST /v1/chat/completions HTTP/1.1\r\n") { "wrong request" } else if rest == request { "no key" } else if rest.contains("secret") { "key elsewhere" } else { "ok" }
                 fake_answer(fd, "200 OK", whole_reply(got))
             }
             }
             let s = session_new()
             let jobs = jobs_at(fakes("echo '[]'"), url, net_of(queue))
-            step(mut s, mut jobs, .Send { text: "Hallo" })
+            step(mut s, mut jobs, .Send { text: "Hello" })
             assert s.sending
             step(mut s, mut jobs, .Send { text: "zweite" })
             step(mut s, mut jobs, .Send { text: "  " })
@@ -84,7 +84,7 @@ test "chat: the key reaches the server in its header only, never the session" {
             shutdown(move jobs)
             assert s.chat.len() == 2
             assert s.chat[1].text == "ok"
-            assert !session_text(s).contains("geheim")
+            assert !session_text(s).contains("secret")
             fake_end(listener, queue)
             std.tasks.Task.join_ok(move serving)
         }
@@ -106,7 +106,7 @@ test "chat: a large conversation gets through whole" {
             let s = session_new()
             let jobs = jobs_at(fakes("echo '[]'"), url, net_of(queue))
             let text = ""
-            for _ in 0..30_000 { text.push("Grüezi ") }
+            for _ in 0..30_000 { text.push("Zürich ") }
             step(mut s, mut jobs, .Send { text })
             assert check_until(mut s, mut jobs, 1000) { s => !s.sending }
             shutdown(move jobs)
@@ -136,7 +136,7 @@ test "without a key nothing is sent" {
             assert !s.starting
             assert s.wake_error == Language.German.say(.NoticeNoKey)
             std.sys.Env.Test.set("VLLM_API_KEY", " ")
-            step(mut s, mut jobs, .Send { text: "Hallo" })
+            step(mut s, mut jobs, .Send { text: "Hello" })
             assert !s.sending
             assert s.metrics.requests == 0
             assert s.chat.len() == 2
@@ -244,7 +244,7 @@ test "stop aborts the requests, stops each container and ends when the list is e
             let jobs = jobs_at(fakes(modal), url, net_of(queue))
             step(mut s, mut jobs, .Start)
             step(mut s, mut jobs, .Tick)
-            step(mut s, mut jobs, .Send { text: "Hallo" })
+            step(mut s, mut jobs, .Send { text: "Hello" })
             step(mut s, mut jobs, .Stop)
             assert s.stopping && !s.sending && !s.starting
             assert jobs.health.is_none() && jobs.chat.is_none()
@@ -310,7 +310,7 @@ test "the chat is cleared, but not while an answer is under way" {
             let serving = fork { fake_serve(listener, queue) { _request, fd => fake_answer(fd, "200 OK", whole_reply("ok")) } }
             let s = session_new()
             let jobs = jobs_at(fakes("echo '[]'"), url, net_of(queue))
-            step(mut s, mut jobs, .Send { text: "Hallo" })
+            step(mut s, mut jobs, .Send { text: "Hello" })
             step(mut s, mut jobs, .ClearChat)
             assert s.chat.len() == 1
             assert check_until(mut s, mut jobs, 1000) { s => !s.sending }
@@ -379,7 +379,7 @@ test "missing programs become notices" {
         step(mut s, mut jobs, .Tick)
         assert s.notice == Language.German.say(.NoticeNoModal)
         assert s.billing.error == Language.German.say(.ModalNotFound)
-        step(mut s, mut jobs, .Send { text: "Hallo" })
+        step(mut s, mut jobs, .Send { text: "Hello" })
         assert check_until(mut s, mut jobs, 1000) { s => !s.sending }
         assert s.chat[1].text == Language.German.say(.ServerUnreachable)
         step(mut s, mut jobs, .OpenUsage)
@@ -393,7 +393,7 @@ test "modal is also looked for below HOME" {
         std.sys.Env.Test.set("HOME", "/bin")
         let s = session_new()
         let p = fakes("exit 1")
-        p.modal = ["modal-gibt-es-nicht"]
+        p.modal = ["modal-does-not-exist"]
         p.modal_in_home = "true"
         let jobs = jobs_with(move p, net_offline())
         step(mut s, mut jobs, .Tick)
@@ -431,17 +431,17 @@ test "an app that is not deployed gets no request, not even right after the app 
             let s = session_new()
             let jobs = jobs_at(fakes_with_apps(STOPPED_APPS, "echo '[]'"), url, net_of(queue))
             step(mut s, mut jobs, .Start)
-            step(mut s, mut jobs, .Send { text: "Hallo" })
+            step(mut s, mut jobs, .Send { text: "Hello" })
             assert s.starting && s.sending
             assert s.start_detail == Language.German.say(.DetailChecking)
             assert check_until(mut s, mut jobs, 1000) { s => s.status is .NotDeployed }
             assert !s.starting && !s.sending
-            assert s.returned_draft == "Hallo"
+            assert s.returned_draft == "Hello"
             assert s.chat.is_empty()
             assert s.metrics.requests == 0
             // Known by now: refused at once.
             step(mut s, mut jobs, .Start)
-            step(mut s, mut jobs, .Send { text: "Hallo" })
+            step(mut s, mut jobs, .Send { text: "Hello" })
             assert !s.starting && !s.sending && s.chat.is_empty()
             for _ in 0..40 {
                 step(mut s, mut jobs, .Tick)
@@ -524,7 +524,7 @@ test "a stop command that Modal accepts without effect is sent again" {
 const SERVE_PY: str = "CONFIG = \"models.json\"\nos.environ.get(\"MODEL_ID\")\napp = modal.App(settings[\"app\"])\n"
 const MODELS_JSON: str = r#"{"active":"qwen4-35b","models":[
 {"id":"qwen4-35b","name":"Eins","app":"qwen4-35b","repo":"o/a","revision":"15a106ab34b68be0f4198355b9292c4d92fa9a3b","files":["a.gguf"],"gpu":"L40S","context":131072,"scaledown":120},
-{"id":"zwei","name":"Zwei","app":"app-zwei","repo":"o/b","revision":"15a106ab34b68be0f4198355b9292c4d92fa9a3b","files":["sub/b.gguf"],"gpu":"L4","context":32768,"scaledown":60}]}"#
+{"id":"two","name":"Two","app":"app-two","repo":"o/b","revision":"15a106ab34b68be0f4198355b9292c4d92fa9a3b","files":["sub/b.gguf"],"gpu":"L4","context":32768,"scaledown":60}]}"#
 
 /// A folder with a serve.py and two models, for DASHBOARD_PROJECT_DIR.
 priv fn write_project(dir: str) needs { std.sys.Fs, std.sys.Env.TestControl } {
@@ -546,9 +546,9 @@ test "deploy runs once in the project folder, without the key, and shows its las
         write_project(dir.path())
         let s = session_new()
         let mark = std.path.join(dir.path(), "deployed")
-        std.sys.Env.Test.set("MODEL_ID", "ein-anderes")
+        std.sys.Env.Test.set("MODEL_ID", "another-one")
         std.sys.Env.Test.set("LLM_CONTEXT", " 65536 ")
-        let script = "echo \"$$*\" >>calls; env | grep -c geheim >key; env | grep -E '^(MODEL_ID|LLM_CONTEXT)=' | sort -r >model; printf '\\033[32mBaue Image\\033[0m\\n' >&2; while [ ! -e go ]; do sleep 0.01; done; touch deployed; echo fertig; exit 0"
+        let script = "echo \"$$*\" >>calls; env | grep -c secret >key; env | grep -E '^(MODEL_ID|LLM_CONTEXT)=' | sort -r >model; printf '\\033[32mBaue Image\\033[0m\\n' >&2; while [ ! -e go ]; do sleep 0.01; done; touch deployed; echo fertig; exit 0"
         let jobs = jobs_with(fakes_with_apps("[ -e '$mark' ] && echo '[{\"app_id\":\"ap-1\",\"description\":\"qwen4-35b\",\"state\":\"deployed\"}]' || echo '[]'", "if [ \"$$1\" = deploy ]; then\n$script\nfi\n[ \"$$2\" = list ] && echo '[]'"), net_offline())
         // Not offered before the app is known to be missing.
         step(mut s, mut jobs, .Deploy)
@@ -557,7 +557,7 @@ test "deploy runs once in the project folder, without the key, and shows its las
         step(mut s, mut jobs, .Deploy)
         step(mut s, mut jobs, .Deploy)
         step(mut s, mut jobs, .Start)
-        step(mut s, mut jobs, .Send { text: "Hallo" })
+        step(mut s, mut jobs, .Send { text: "Hello" })
         assert s.deploying && !s.starting && !s.sending
         assert check_until(mut s, mut jobs, 1000) { s => s.deploy_line == "Baue Image" }
         assert s.deploying
@@ -872,27 +872,27 @@ test "chat: the reply grows as it arrives, and cancel keeps it and ends the requ
                 fake_stream(fd)
                 fake_send(fd, event("reasoning_content", "hm"))
                 // “ü” is split between two writes, as is its line.
-                send_parts(fd, "data: {\"choices\":[{\"delta\":{\"content\":\"Gr", 0xC3, "")
+                send_parts(fd, "data: {\"choices\":[{\"delta\":{\"content\":\"Z", 0xC3, "")
                 let _ = std.sync.Channel.recv_timeout(go, 20_000_000_000)
-                send_parts(fd, "", 0xBC, "ezi\"}}]}\n\n")
+                send_parts(fd, "", 0xBC, "rich\"}}]}\n\n")
                 fake_wait_for_close(fd)
                 let _ = std.sync.Channel.send(hung_up, 1u8)
             }
             }
             let s = session_new()
             let jobs = jobs_at(fakes("echo '[]'"), url, net_of(queue))
-            step(mut s, mut jobs, .Send { text: "Hallo" })
+            step(mut s, mut jobs, .Send { text: "Hello" })
             assert check_until(mut s, mut jobs, 1000) { s => s.chat.len() == 2 }
             assert s.sending && s.chat[1].reasoning == "hm" && s.chat[1].text == ""
             let _ = std.sync.Channel.send(go, 1u8)
-            assert check_until(mut s, mut jobs, 1000) { s => s.chat[1].text == "Grüezi" }
+            assert check_until(mut s, mut jobs, 1000) { s => s.chat[1].text == "Zürich" }
             step(mut s, mut jobs, .CancelChat)
             assert !s.sending && jobs.chat.is_none()
-            assert s.chat.len() == 3 && s.chat[1].text == "Grüezi" && s.chat[2].text == Language.German.say(.ChatCancelled)
+            assert s.chat.len() == 3 && s.chat[1].text == "Zürich" && s.chat[2].text == Language.German.say(.ChatCancelled)
             // The server sees the connection end: nothing is generated for nobody.
             assert std.sync.Channel.recv_timeout(hung_up, 10_000_000_000) is .Ok(_)
             shutdown(move jobs)
-            assert !session_text(s).contains("geheim")
+            assert !session_text(s).contains("secret")
             fake_end(listener, queue)
             std.tasks.Task.join_ok(move serving)
         }
@@ -923,7 +923,7 @@ test "chat: a loading server is asked again until it answers" {
             }
             let s = session_new()
             let jobs = jobs_at(fakes("echo '[]'"), url, net_of(queue))
-            step(mut s, mut jobs, .Send { text: "Hallo" })
+            step(mut s, mut jobs, .Send { text: "Hello" })
             assert check_until(mut s, mut jobs, 1000) { s => s.send_loading }
             assert s.sending && s.chat.len() == 1 && s.wake_error == ""
             assert check_until(mut s, mut jobs, 1000) { s => !s.sending }
@@ -955,7 +955,7 @@ test "chat: cancel and Stop end the retries" {
                 }
                 let s = session_new()
                 let jobs = jobs_at(fakes("echo '[]'"), url, net_of(queue))
-                step(mut s, mut jobs, .Send { text: "Hallo" })
+                step(mut s, mut jobs, .Send { text: "Hello" })
                 assert check_until(mut s, mut jobs, 1000) { s => s.send_loading }
                 step(mut s, mut jobs, if by_stop { .Stop } else { .CancelChat })
                 assert !s.sending
@@ -988,7 +988,7 @@ test "chat: a failure in the middle of a stream keeps what arrived" {
                 let serving = fork { fake_serve(listener, queue) { _request, fd => fake_send(fd, c.0) } }
                 let s = session_new()
                 let jobs = jobs_at(fakes("echo '[]'"), url, net_of(queue))
-                step(mut s, mut jobs, .Send { text: "Hallo" })
+                step(mut s, mut jobs, .Send { text: "Hello" })
                 assert check_until(mut s, mut jobs, 1000) { s => !s.sending }
                 shutdown(move jobs)
                 assert s.chat.len() == 3 && s.chat[1].text == "halb"
@@ -1016,7 +1016,7 @@ test "chat: nothing is retried while the app is deployed" {
             }
             let s = session_new()
             let jobs = jobs_at(fakes("echo '[]'"), url, net_of(queue))
-            step(mut s, mut jobs, .Send { text: "Hallo" })
+            step(mut s, mut jobs, .Send { text: "Hello" })
             assert check_until(mut s, mut jobs, 1000) { s => s.send_loading }
             s.deploying = true
             assert !check_until(mut s, mut jobs, 30) { s => !s.sending }
@@ -1041,7 +1041,7 @@ test "chat: closing after a cancel and a Stop still stops the app" {
             let serving = fork { fake_serve(listener, queue) { _request, fd => fake_wait_for_close(fd) } }
             let s = session_new()
             let jobs = jobs_at(fakes("echo \"$$*\" >>'$log'; echo '[]'"), url, net_of(queue))
-            step(mut s, mut jobs, .Send { text: "Hallo" })
+            step(mut s, mut jobs, .Send { text: "Hello" })
             let _ = check_until(mut s, mut jobs, 10) { s => s.woken && s.metrics.requests == 1 }
             step(mut s, mut jobs, .CancelChat)
             step(mut s, mut jobs, .Stop)
