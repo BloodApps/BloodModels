@@ -89,7 +89,7 @@ fn measure_window(mut app: App, mut r: ui.app.Runner<ui.app.Main, Msg>) {
     }
 }
 
-/// Passes what the page «Verbindungen» has asked for to its backend; a test may first need the server.
+/// Passes what the page “Connections” has asked for to its backend; a test may first need the server.
 fn drive_connect(mut app: App, mut jobs: Jobs, mut links: ConnectJobs) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
     for ask in std.mem.replace(mut app.connect_asks, []) {
         // The key is only for keeping it out of what a test prints.

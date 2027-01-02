@@ -56,7 +56,7 @@ pub enum ContainerState {
 // What the list may offer for one container.
 @derive(Copy, Eq)
 pub enum SingleStop {
-    Idle                             // «Stoppen» can be pressed
+    Idle                             // “Stop” can be pressed
     Queued                           // its own stop command waits for another one to end
     Stopping                         // its own stop command is running or accepted
     WithApp                          // the whole app is being stopped

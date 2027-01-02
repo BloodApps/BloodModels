@@ -1,4 +1,4 @@
-// How the page «Modelle» looks. Its rules are in view_models.blood.
+// How the page “Models” looks. Its rules are in view_models.blood.
 namespace dashboard
 
 fn model_msg(move ask: ModelMsg) -> Msg { .Models { ask: move ask } }
@@ -393,7 +393,7 @@ fn gpu_choice(s: Session, f: Form, mut v: ui.View<Msg>) {
     }
 }
 
-// ---- Running models, on «Status» and «Verbrauch» ----
+// ---- Running models, on “Status” and “Usage” ----
 
 fn draw_running(s: Session, mut v: ui.View<Msg>) {
     let rows = running_rows(s)

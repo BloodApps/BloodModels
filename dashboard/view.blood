@@ -1,5 +1,5 @@
 // State, messages and the texts that depend on it. view_shell.blood draws the frame,
-// view_pages.blood the pages, view_connect.blood the page «Verbindungen».
+// view_pages.blood the pages, view_connect.blood the page “Connections”.
 namespace dashboard
 
 @derive(Copy, Eq)
@@ -29,7 +29,7 @@ pub enum Msg {
     ChatLatest
     ToggleThought { index: u64 }                     // shows or hides a message's reasoning
     Show { page: Page }
-    Connect { ask: ConnectAsk }     // the page «Verbindungen»
+    Connect { ask: ConnectAsk }     // the page “Connections”
     KeyDraft { text: str }
     KeyEnter
     KeyWrite                         // asks first
@@ -47,7 +47,7 @@ pub enum Msg {
     KeyReload
     RefreshBilling
     OpenUsage
-    Models { ask: ModelMsg }        // the page «Modelle»
+    Models { ask: ModelMsg }        // the page “Models”
     Tick
 }
 
@@ -62,7 +62,7 @@ pub struct App {
     pub chat_view_h: f32 = 0.0
     pub chat_log_h: f32 = 0.0
     /// The messages, by their place in the chat, whose reasoning is open. The chat only grows at
-    /// its end until «Neuer Chat» empties it, and what leaves it has no reasoning.
+    /// its end until “New chat” empties it, and what leaves it has no reasoning.
     pub open_thoughts: Set<u64> = Set.new()
     pub models: ModelsPage = ModelsPage {}
     pub project_dir: str = ""        // DASHBOARD_PROJECT_DIR, empty if unset
@@ -222,7 +222,7 @@ pub fn can_deploy(s: Session) -> bool {
 /// Whether the end of a stop has been out of sight for long enough to go on without it.
 pub fn can_stop_waiting(s: Session) -> bool { s.stopping && s.stop_seconds >= STOP_PATIENCE_S }
 
-// What the sidebar offers. «Stoppen» has a place of its own, so that no second click meant for
+// What the sidebar offers. “Stop” has a place of its own, so that no second click meant for
 // another button stops the server.
 @derive(Copy, Eq, Show)
 pub enum Action {
@@ -418,7 +418,7 @@ pub fn containers_note(s: Session) -> str {
     note
 }
 
-/// What a container's own «Stoppen» does not do, and where to end everything: the sidebar has the
+/// What a container's own “Stop” does not do, and where to end everything: the sidebar has the
 /// active model, any other one its line above the page.
 pub fn single_stop_hint(s: Session) -> str {
     let place = if running_others(s).is_empty() { s.lang.say(.StopInSidebar) } else { s.lang.say(.StopInSidebarOrRow) }

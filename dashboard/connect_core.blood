@@ -23,8 +23,10 @@ const CLOUD_CONNECT_MARK: str = "# Erstellt von der App BloodCloud. «Trennen» 
 const OLD_CONNECT_NAME: str = "Modal (dashboard)"
 const OLD_CONNECT_MARK: str = "# Erstellt von der App Modal (modal-dashboard, #6). «Trennen» löscht diese Datei."
 /// The second line of each of our scripts; one without it is never changed or deleted.
-const CONNECT_MARK: str = "# Erstellt von der App BloodModels. «Trennen» löscht diese Datei."
-pub const CONNECT_PROMPT: str = "Antworte nur mit OK"
+const CONNECT_MARK: str = "# Created by the app BloodModels. “Disconnect” deletes this file."
+/// The same line in scripts of versions that wrote them in German.
+const GERMAN_CONNECT_MARK: str = "# Erstellt von der App BloodModels. «Trennen» löscht diese Datei."
+pub const CONNECT_PROMPT: str = "Reply with only OK"
 const JSON_DEPTH: u64 = 200
 
 /// What a script or our entry says about the model it is for. Empty or 0 where it does not say.
@@ -78,15 +80,15 @@ pub fn script_text(t: ConnectTool, m: ConnectModel, key_file: str) -> str {
     let lines: Vec<str> = [
         "#!/bin/sh",
         CONNECT_MARK.clone(),
-        "# Modell: ${m.id}",
-        "# Adresse: ${m.url}",
-        "# Kontext: ${m.context}",
+        "# Model: ${m.id}",
+        "# Address: ${m.url}",
+        "# Context: ${m.context}",
         "",
     ]
     for line in key_lines(key_file) { lines.push(line.clone()) }
     let check: Vec<str> = [
         "if [ -z \"$$key\" ]; then",
-        "    echo '${script_name(t)}: Kein API-Schlüssel gefunden. VLLM_API_KEY setzen oder im Dashboard unter «Einstellungen» einen Schlüssel speichern und den Schlüsselbund entsperren.' >&2",
+        "    echo '${script_name(t)}: No API key found. Set VLLM_API_KEY, or save a key under “Settings” in the dashboard and unlock the keyring.' >&2",
         "    exit 1",
         "fi",
         "case \":$$PATH:\" in",
@@ -99,7 +101,7 @@ pub fn script_text(t: ConnectTool, m: ConnectModel, key_file: str) -> str {
     let own: Vec<str> = match t {
         .OpenCode => [
             "export VLLM_API_KEY=\"$$key\"",
-            "# Gilt nur für diesen Aufruf: das Standardmodell in der Konfiguration bleibt.",
+            "# Only for this call: the default model in the configuration stays.",
             "export OPENCODE_CONFIG_CONTENT='{\"model\":\"$CONNECT_ID/${m.id}\"}'",
             "if [ \"$${1:-}\" = run ]; then",
             "    shift",
@@ -127,7 +129,7 @@ pub fn script_text(t: ConnectTool, m: ConnectModel, key_file: str) -> str {
         ]
         .OpenAi => [
             "if [ $$# -eq 0 ]; then",
-            "    echo 'Aufruf: modal-openai PROGRAMM [ARGUMENTE]' >&2",
+            "    echo 'Usage: modal-openai PROGRAM [ARGUMENTS]' >&2",
             "    exit 2",
             "fi",
             "export OPENAI_BASE_URL='${m.url}/v1'",
@@ -143,7 +145,7 @@ pub fn script_text(t: ConnectTool, m: ConnectModel, key_file: str) -> str {
 /// The lines of a script that leave the key in `$$key`, or nothing there.
 priv fn key_lines(key_file: str) -> Vec<str> {
     [
-        "# Einer schon exportierten Variable gleichen Namens würde der Schlüssel sonst mitgegeben.",
+        "# An exported variable of the same name would otherwise pass the key on.",
         "unset key",
         "key=$${VLLM_API_KEY:-}",
         "[ -n \"$$key\" ] || key=$$(secret-tool lookup service $SERVICE slot active 2>/dev/null)",
@@ -153,16 +155,17 @@ priv fn key_lines(key_file: str) -> Vec<str> {
 
 pub fn is_our_script(text: str) -> bool {
     let lines = text.lines()
-    lines.len() > 1 && (lines[1] == CONNECT_MARK || lines[1] == CLOUD_CONNECT_MARK || lines[1] == OLD_CONNECT_MARK)
+    lines.len() > 1 && (lines[1] == CONNECT_MARK || lines[1] == GERMAN_CONNECT_MARK || lines[1] == CLOUD_CONNECT_MARK || lines[1] == OLD_CONNECT_MARK)
 }
 
 /// What one of our scripts says about its model.
 pub fn script_model(text: str) -> ConnectModel {
     let m = ConnectModel {}
     for line in text.lines() {
-        if m.id.is_empty() && line.starts_with("# Modell: ") { m.id = line.replace("# Modell: ", "") }
-        if m.url.is_empty() && line.starts_with("# Adresse: ") { m.url = line.replace("# Adresse: ", "") }
-        if m.context == 0 && line.starts_with("# Kontext: ") { m.context = std.num.parse_u64(line.replace("# Kontext: ", "")) ?? 0 }
+        // The German names are those of scripts from earlier versions.
+        for head in ["# Model: ", "# Modell: "] { if m.id.is_empty() && line.starts_with(head) { m.id = line.replace(head, "") } }
+        for head in ["# Address: ", "# Adresse: "] { if m.url.is_empty() && line.starts_with(head) { m.url = line.replace(head, "") } }
+        for head in ["# Context: ", "# Kontext: "] { if m.context == 0 && line.starts_with(head) { m.context = std.num.parse_u64(line.replace(head, "")) ?? 0 } }
     }
     m
 }
@@ -200,7 +203,9 @@ pub fn openai_test_body(model: str) -> str {
 /// The script in front of the command in the menu entry.
 pub const DESKTOP_WRAPPER: str = "opencode-desktop-modal"
 /// The line above a changed `Exec` line; the rest of it is the line as it was.
-const DESKTOP_MARK: str = "# modal-dashboard, vorher: "
+const DESKTOP_MARK: str = "# modal-dashboard, before: "
+/// The same in menu entries that versions with German texts have changed.
+const GERMAN_DESKTOP_MARK: str = "# modal-dashboard, vorher: "
 
 /// The script that gives the desktop app the key: `opencode-desktop-modal PROGRAM [ARGUMENTS]`.
 /// It starts the program in every case. A background service of OpenCode that runs without the key
@@ -210,7 +215,7 @@ pub fn desktop_wrapper_text(key_file: str) -> str {
     let lines: Vec<str> = [
         "#!/bin/sh",
         CONNECT_MARK.clone(),
-        "# Gibt OpenCode Desktop beim Start den API-Schlüssel mit. Aufruf: opencode-desktop-modal PROGRAMM [ARGUMENTE]",
+        "# Gives OpenCode Desktop the API key when it starts. Usage: opencode-desktop-modal PROGRAM [ARGUMENTS]",
         "",
         r#"say() {"#,
         r#"    echo "opencode-desktop-modal: $1" >&2"#,
@@ -218,7 +223,7 @@ pub fn desktop_wrapper_text(key_file: str) -> str {
         r#"        notify-send 'OpenCode Desktop' "$1" </dev/null >/dev/null 2>&1 &"#,
         r#"    fi"#,
         r#"}"#,
-        r#"# Setzt «state» und «parent» für den Prozess $1."#,
+        r#"# Sets "state" and "parent" for the process $1."#,
         r#"look_at() {"#,
         r#"    state="#,
         r#"    parent="#,
@@ -234,7 +239,7 @@ pub fn desktop_wrapper_text(key_file: str) -> str {
         r#"}"#,
         "",
         "unset lines nl uid pid pids stale blocked busy app esc fd fuse i arg skip family field value rest state parent named mentioned own",
-        "# Ein Schlüsselbund, der nicht antwortet, darf den Start der App nicht aufhalten.",
+        "# A keyring that does not answer must not hold up the start of the app.",
     ]
     for line in key_lines(key_file) {
         if line.contains("secret-tool") {
@@ -252,10 +257,10 @@ pub fn desktop_wrapper_text(key_file: str) -> str {
     }
     let rest: Vec<str> = [
         r#"if [ -z "$key" ]; then"#,
-        r#"    say 'Kein API-Schlüssel gefunden, das Modell von Modal antwortet so nicht. Im Dashboard unter «Einstellungen» einen Schlüssel speichern oder den Schlüsselbund entsperren, dann OpenCode vollständig beenden und neu starten.'"#,
+        r#"    say 'No API key found, so the model on Modal will not answer. Save a key under “Settings” in the dashboard or unlock the keyring, then quit OpenCode completely and start it again.'"#,
         r#"else"#,
         r#"    export VLLM_API_KEY="$key""#,
-        r#"    # Der Hintergrunddienst überlebt das Fenster und behält die Umgebung, mit der er gestartet ist."#,
+        r#"    # The background service outlives the window and keeps the environment it was started with."#,
         r#"    if command -v pgrep >/dev/null 2>&1; then"#,
         r#"        uid=$(id -u)"#,
         r#"        nl='"#,
@@ -274,7 +279,7 @@ pub fn desktop_wrapper_text(key_file: str) -> str {
         r#"        unset lines"#,
         r#"    fi"#,
         r#"    if [ -n "$stale$blocked" ]; then"#,
-        r#"        # Das Programm der Menüzeile; bei Unklarem bleibt «app» leer."#,
+        r#"        # The program of the menu line; "app" stays empty when that is unclear."#,
         r#"        for arg do"#,
         r#"            if [ -n "$skip" ]; then"#,
         r#"                skip="#,
@@ -295,12 +300,12 @@ pub fn desktop_wrapper_text(key_file: str) -> str {
         r#"            pids=$(pgrep -u "$uid" -f "^$esc( |\$)" 2>/dev/null)"#,
         r#"            [ $? -le 1 ] || busy=1"#,
         r#"        fi"#,
-        r#"        # Alles, was nach OpenCode aussieht, gilt als offen, auch über einen anderen Pfad gestartet."#,
+        r#"        # Everything that looks like OpenCode counts as open, also when started through another path."#,
         r#"        named=$(pgrep -u "$uid" -i opencode 2>/dev/null)"#,
         r#"        [ $? -le 1 ] || busy=1"#,
         r#"        mentioned=$(pgrep -u "$uid" -i -f opencode 2>/dev/null)"#,
         r#"        [ $? -le 1 ] || busy=1"#,
-        r#"        # Nicht dazu gehören dieses Skript und Eltern, die es nur in ihrer Befehlszeile tragen."#,
+        r#"        # This script and parents that only name it in their command line do not count."#,
         r#"        family=" $$ ""#,
         r#"        own=$$"#,
         r#"        while [ "$own" -gt 1 ]; do"#,
@@ -316,7 +321,7 @@ pub fn desktop_wrapper_text(key_file: str) -> str {
         r#"            look_at "$pid""#,
         r#"            [ "$parent" = "$$" ] && continue"#,
         r#"            [ "$state" = Z ] && continue"#,
-        r#"            # Der Einhänge-Prozess eines AppImage bleibt, solange der Dienst läuft: er ist nicht die App."#,
+        r#"            # The mount process of an AppImage stays as long as the service runs: it is not the app."#,
         r#"            fuse="#,
         r#"            for fd in /proc/"$pid"/fd/*; do"#,
         r#"                [ "$fd" -ef /dev/fuse ] && fuse=1"#,
@@ -324,10 +329,10 @@ pub fn desktop_wrapper_text(key_file: str) -> str {
         r#"            [ -n "$fuse" ] || busy=1"#,
         r#"        done"#,
         r#"        if [ -n "$busy$blocked" ]; then"#,
-        r#"            say 'Ein Hintergrunddienst von OpenCode läuft noch ohne den aktuellen API-Schlüssel. OpenCode vollständig beenden (auch in Terminals) und neu starten.'"#,
+        r#"            say 'A background service of OpenCode still runs without the current API key. Quit OpenCode completely (in terminals too) and start it again.'"#,
         r#"        else"#,
         r#"            for pid in $stale; do"#,
-        r#"                # Unmittelbar vorher: ist unter dieser Nummer noch der Dienst?"#,
+        r#"                # Just before: is the service still behind this number?"#,
         r#"                case $(args_of "$pid") in"#,
         r#"                    "opencode-cli serve --service "*|*/"opencode-cli serve --service "*) ;;"#,
         r#"                    *) [ -d "/proc/$pid" ] && busy=1; continue ;;"#,
@@ -340,7 +345,7 @@ pub fn desktop_wrapper_text(key_file: str) -> str {
         r#"                done"#,
         r#"                kill -0 "$pid" 2>/dev/null && busy=1"#,
         r#"            done"#,
-        r#"            [ -n "$busy" ] && say 'Der alte Hintergrunddienst von OpenCode liess sich nicht beenden. OpenCode vollständig beenden (auch in Terminals) und neu starten.'"#,
+        r#"            [ -n "$busy" ] && say 'The old background service of OpenCode could not be stopped. Quit OpenCode completely (in terminals too) and start it again.'"#,
         r#"        fi"#,
         r#"    fi"#,
         r#"fi"#,
@@ -427,8 +432,7 @@ pub fn desktop_with(text: str, word: str, l: Language = .German) -> DesktopEdit 
     while i < lines.len() {
         let line = lines[i]
         if line.body.starts_with("[") { in_entry = line.body.trim() == "[Desktop Entry]" || line.body.starts_with("[Desktop Action ") }
-        if line.body.starts_with(DESKTOP_MARK) {
-            let was = line.body[DESKTOP_MARK.len()..].clone()
+        if marked_line(line.body) is .Some(was) {
             let next = if i + 1 < lines.len() { lines[i + 1].body.clone() } else { "" }
             let ours = exec_wrapped(was, word)
             if !ours.is_empty() && next == ours {
@@ -471,8 +475,7 @@ pub fn desktop_without(text: str, word: str, l: Language = .German) -> DesktopEd
     let i: u64 = 0
     while i < lines.len() {
         let line = lines[i]
-        if line.body.starts_with(DESKTOP_MARK) {
-            let was = line.body[DESKTOP_MARK.len()..].clone()
+        if marked_line(line.body) is .Some(was) {
             let next = if i + 1 < lines.len() { lines[i + 1].body.clone() } else { "" }
             let ours = exec_wrapped(was, word)
             if !ours.is_empty() && next == ours {
@@ -502,7 +505,13 @@ pub fn desktop_without(text: str, word: str, l: Language = .German) -> DesktopEd
 }
 
 /// Whether a menu entry has been changed by us, or starts our script.
-pub fn is_desktop_touched(text: str) -> bool { text.contains(DESKTOP_MARK) || text.contains(DESKTOP_WRAPPER) }
+pub fn is_desktop_touched(text: str) -> bool { text.contains(DESKTOP_MARK) || text.contains(GERMAN_DESKTOP_MARK) || text.contains(DESKTOP_WRAPPER) }
+
+/// The old `Exec` line that a mark keeps, or `.None` for a line that is no mark.
+priv fn marked_line(body: str) -> Option<str> {
+    for mark in [DESKTOP_MARK, GERMAN_DESKTOP_MARK] { if body.starts_with(mark) { return .Some(body[mark.len()..].clone()) } }
+    .None
+}
 
 // ---- JSON with comments ----
 

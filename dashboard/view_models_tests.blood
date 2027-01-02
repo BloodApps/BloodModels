@@ -1,6 +1,6 @@
 namespace dashboard
 
-// The page «Modelle» with made-up rows; no command reaches the backend.
+// The page “Models” with made-up rows; no command reaches the backend.
 fn listed(id: str) -> ModelEntry {
     ModelEntry { id: id.clone(), name: "Modell $id", app: "app-$id", repo: "owner/$id", revision: "0123456789012345678901234567890123456789", files: ["$id.gguf"], gpu: "L4", context: 32768, scaledown: 120 }
 }

@@ -10,6 +10,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- The installer and the scripts written by “Connect” speak English. Cards under “Connections” may show
+  “Out of date” once; press “Connect” again.
 - The app talks to Hugging Face and to your model servers itself and no longer needs `curl` to run (building it still does). It connects with TLS 1.3 only, checks certificates against those of your system and no longer uses a proxy from `HTTPS_PROXY`. Run `./install.sh` again.
 - The app is built with Blood 0.0.30 (before: 0.0.25), and scrolling with the mouse wheel is smooth now.
   Run `blood update`, then `./install.sh` again.

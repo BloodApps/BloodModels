@@ -1,4 +1,4 @@
-// The API key card on «Einstellungen», and what its buttons do. Clear keys are shown only from
+// The API key card on “Settings”, and what its buttons do. Clear keys are shown only from
 // `Session.key.shown`, and copied only through `Session.key.copy`.
 namespace dashboard
 
@@ -127,7 +127,7 @@ fn confirm_label(risk: Risk, l: Language = .German) -> str {
     }
 }
 
-// The masked key with «Anzeigen»/«Verbergen» and «Kopieren», and the clear key while revealed.
+// The masked key with “Show”/“Hide” and “Copy”, and the clear key while revealed.
 fn key_row(key: str, clear_id: str, label: str, slot: KeySlot, app: App, mut v: ui.View<Msg>) {
     let k = app.session.key
     let open = if k.shown_slot is .Some(s) { s == slot } else { false }

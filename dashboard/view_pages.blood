@@ -218,7 +218,7 @@ fn draw_input(app: App, mut v: ui.View<Msg>) {
         let boxed = field_style(surface(), mut v)
         v.field("draft", app.session.lang.say(.Message), app.draft, ui.FieldSpec { h: .Fixed { pt: 38.0 }, style: boxed }) { move text => Msg.Draft { text } }
         v.on_key(ui.KeyIn.Enter, ui.Mods {}, Msg.Send)
-        // «Abbrechen» stands beside «Senden», never in its place: a double click must not cancel.
+        // “Cancel” stands beside “Send”, never in its place: a double click must not cancel.
         if app.session.sending {
             button("cancel", app.session.lang.say(.Cancel), .Secondary, .Fixed { pt: 110.0 }, .CancelChat, mut v)
             v.col("send-off", ui.Box { w: .Fixed { pt: 100.0 } }) { mut v => off_box("off", app.session.lang.say(.Send), mut v) }

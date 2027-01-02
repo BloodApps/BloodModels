@@ -1,4 +1,4 @@
-// The page «Verbindungen», drawn without a window. Nothing here runs a program or reads a file:
+// The page “Connections”, drawn without a window. Nothing here runs a program or reads a file:
 // the cards, plans and results are made by hand.
 namespace dashboard
 
