@@ -96,7 +96,7 @@ test "a failure keeps the older figures and is reported" {
         begin_billing(mut s, mut t, 0)
         for json in [SUMMARY, MONTH, TODAY, RATES] { on_billing(mut s, mut t, done(json), 0) }
         begin_billing(mut s, mut t, 1)
-        on_billing(mut s, mut t, done("kein JSON"), 1)
+        on_billing(mut s, mut t, done("not JSON"), 1)
         assert s.billing.loading
         on_billing(mut s, mut t, .Exited { code: 1, stdout: "" }, 1)
         on_billing(mut s, mut t, done("[]"), 1)

@@ -72,7 +72,7 @@ test "health verdicts" {
 }
 
 test "chat body has only user and assistant lines and survives a round trip" {
-    let odd = "Grüsse \"du\"\n\\ 😀\t"
+    let odd = "Zürich \"you\"\n\\ 😀\t"
     let chat = [Line { role: .User, text: odd.clone() }, Line { role: .Assistant, text: "ja" }, Line { role: .User, text: "weiter" }]
     let back = std.json.decode<ChatRequest>(chat_body(chat, "m"))?
     assert back.messages.len() == 3
@@ -99,30 +99,30 @@ test "a question that failed is not sent again" {
 }
 
 test "every other chat answer is a German failure text without the server's words" {
-    let read = Reply { events: true, complete: true, content: "geheim" }
+    let read = Reply { events: true, complete: true, content: "secret" }
     assert chat_problem(.Answer { status: 200, body: "" }, read, 1) == ""
     let cases: Vec<(Http, str)> = [
-        (.Answer { status: 400, body: "geheim" }, "zu lang (Kontext: 70000 Tokens)"),
-        (.Answer { status: 401, body: "geheim" }, "401"),
-        (.Answer { status: 503, body: "geheim" }, "503"),
-        (.Answer { status: 500, body: "geheim" }, "500"),
-        (.Answer { status: 200, body: "geheim" }, "nicht lesbar"),
+        (.Answer { status: 400, body: "secret" }, "zu lang (Kontext: 70000 Tokens)"),
+        (.Answer { status: 401, body: "secret" }, "401"),
+        (.Answer { status: 503, body: "secret" }, "503"),
+        (.Answer { status: 500, body: "secret" }, "500"),
+        (.Answer { status: 200, body: "secret" }, "nicht lesbar"),
         (.TimedOut, "rechtzeitig"),
         (.Unreachable, "nicht erreichbar"),
         (.Untrusted, "Zertifikat"),
         (.Refused, "nicht gesendet"),
         (.TooLarge, "zu gross"),
-        (.Answer { status: 302, body: "geheim" }, "302"),
+        (.Answer { status: 302, body: "secret" }, "302"),
     ]
     for c in cases {
         let problem = chat_problem(c.0, Reply {}, 70000)
         assert problem.contains(c.1)
-        assert !problem.contains("geheim")
+        assert !problem.contains("secret")
         assert !problem.contains("ß")
     }
     let streams: Vec<(Reply, str)> = [
-        (Reply { events: true, errored: true, content: "geheim" }, Language.German.say(.ChatFailedInStream)),
-        (Reply { events: true, content: "geheim" }, Language.German.say(.ChatIncomplete)),
+        (Reply { events: true, errored: true, content: "secret" }, Language.German.say(.ChatFailedInStream)),
+        (Reply { events: true, content: "secret" }, Language.German.say(.ChatIncomplete)),
         (Reply { events: true, complete: true, unreadable: true }, Language.German.say(.ChatUnreadable)),
         (Reply { events: true, complete: true, reasoning: "hm" }, "Das Modell hat eine leere Antwort geliefert."),
     ]
@@ -241,7 +241,7 @@ test "a failing list keeps the status and says so until it works again" {
         let t = deployed_track()
         list_at(mut s, mut t, LIST_ONE, 0)
         note_served(mut t, 1)
-        for r in [JobResult.Exited { code: 1, stdout: "" }, .TimedOut, .Broken, out("kein JSON")] {
+        for r in [JobResult.Exited { code: 1, stdout: "" }, .TimedOut, .Broken, out("not JSON")] {
             on_list(mut s, mut t, r, after(0, 5), T0 + 5)
             refresh(mut s, t, after(0, 5), T0 + 5)
             assert is_ready(s)
@@ -268,7 +268,7 @@ test "chat: a 503 is tried again while the model loads, until the start limit" {
     provide { std.sys.Env.Empty } {
         let s = blank_session()
         let t = deployed_track()
-        queue_chat(mut s, mut t, "Hallo", 0)
+        queue_chat(mut s, mut t, "Hello", 0)
         begin_chat(mut s, mut t, after(0, 1))
         chat_ended(mut s, mut t, 503, "no upstreams available", after(0, 2))
         assert s.sending && t.loading && t.retry_ns is .Some(_) && s.chat.len() == 1
@@ -293,10 +293,10 @@ test "chat: cancel keeps what has arrived; a waiting message goes back to the in
     provide { std.sys.Env.Empty } {
         let s = blank_session()
         let t = deployed_track()
-        queue_chat(mut s, mut t, "Hallo", 0)
+        queue_chat(mut s, mut t, "Hello", 0)
         cancel_chat(mut s, mut t)
-        assert !s.sending && s.chat.is_empty() && s.returned_draft == "Hallo"
-        queue_chat(mut s, mut t, "Hallo", 1)
+        assert !s.sending && s.chat.is_empty() && s.returned_draft == "Hello"
+        queue_chat(mut s, mut t, "Hello", 1)
         begin_chat(mut s, mut t, 1)
         on_chat_data(mut s, mut t, std.bytes.of_str("data: {\"choices\":[{\"delta\":{\"content\":\"ha\"}}]}\n\n"), 2)
         cancel_chat(mut s, mut t)
@@ -308,14 +308,14 @@ test "chat: cancel keeps what has arrived; a waiting message goes back to the in
 test "chat: reasoning is never sent, nor an answer of nothing but reasoning" {
     let chat = [
         Line { role: .User, text: "1" },
-        Line { role: .Assistant, text: "a", reasoning: "geheim" },
+        Line { role: .Assistant, text: "a", reasoning: "secret" },
         Line { role: .User, text: "2" },
-        Line { role: .Assistant, text: "", reasoning: "geheim" },
+        Line { role: .Assistant, text: "", reasoning: "secret" },
         Line { role: .Notice, text: Language.German.say(.ChatCancelled) },
         Line { role: .User, text: "3" },
     ]
     let body = chat_body(chat, "m")
-    assert !body.contains("geheim")
+    assert !body.contains("secret")
     let back = std.json.decode<ChatRequest>(body)?
     let sent: Vec<str> = []
     for m in back.messages { sent.push(m.content.clone()) }
@@ -479,9 +479,9 @@ test "a stop command that works after a failure clears the error" {
 }
 
 test "output of modal becomes plain lines" {
-    let text = "\u{1b}[2K\u{1b}[1mBuilding\u{1b}[0m 1\rBuilding 2\n\n\u{1b}]8;;http://x\u{7}link\u{1b}]8;;\u{1b}\\\n╭─ Error ─────╮\n│ Grüezi\t1    │\n╰─────────────╯\n"
-    assert plain_lines(text) == ["Building 1", "Building 2", "link", "Error", "Grüezi 1"]
-    assert tail_text(text, 2) == "Error\nGrüezi 1"
+    let text = "\u{1b}[2K\u{1b}[1mBuilding\u{1b}[0m 1\rBuilding 2\n\n\u{1b}]8;;http://x\u{7}link\u{1b}]8;;\u{1b}\\\n╭─ Error ─────╮\n│ Zürich\t1    │\n╰─────────────╯\n"
+    assert plain_lines(text) == ["Building 1", "Building 2", "link", "Error", "Zürich 1"]
+    assert tail_text(text, 2) == "Error\nZürich 1"
     assert tail_text("", 2) == ""
     assert plain_lines("\u{1b}").is_empty()
     assert plain_lines("\u{1b}[31").is_empty()
@@ -522,7 +522,7 @@ test "the data folder is the set one, else modal in the home folder" {
     assert project_candidates("  ", "/home/u") == ["/home/u/modal"]
     assert project_candidates("", "") == []
     assert project_candidates("", "relativ") == []
-    assert project_candidates(" /anders ", "/home/u") == ["/anders"]
+    assert project_candidates(" /other ", "/home/u") == ["/other"]
 }
 
 test "a missing data folder points to install.sh" {
@@ -751,7 +751,7 @@ test "app list: only a deployed row of this app counts" {
 
 test "a failing app list never claims that the app is missing" {
     provide { std.sys.Env.Empty } {
-        for r in [JobResult.Exited { code: 1, stdout: "[]" }, .TimedOut, .Broken, .NotFound, out("kein JSON")] {
+        for r in [JobResult.Exited { code: 1, stdout: "[]" }, .TimedOut, .Broken, .NotFound, out("not JSON")] {
             let s = blank_session()
             let t = deployed_track()
             begin_start(mut s, mut t, 0)
@@ -810,7 +810,7 @@ test "stop while a message still waits for the app list" {
     provide { std.sys.Env.Empty } {
         let s = blank_session()
         let t = deployed_track()
-        queue_chat(mut s, mut t, "Hallo", 0)
+        queue_chat(mut s, mut t, "Hello", 0)
         begin_stop(mut s, mut t, 1)
         on_apps(mut s, mut t, out("[]"))
         assert !s.sending
@@ -1075,7 +1075,7 @@ test "chat: a cancelled request still counts as pending at a Stop" {
         for cancel in [false, true] {
             let s = session_new()
             let t = Track { app_ids: ["ap-1"] }
-            queue_chat(mut s, mut t, "Hallo", 0)
+            queue_chat(mut s, mut t, "Hello", 0)
             begin_chat(mut s, mut t, 1)
             t.woken_ns = .Some(1)
             if cancel { cancel_chat(mut s, mut t) }
@@ -1093,7 +1093,7 @@ test "chat: after an answered message a Stop leaves the app alone, after a timeo
             let s = blank_session()
             let t = deployed_track()
             list_at(mut s, mut t, LIST_ONE, 0)
-            queue_chat(mut s, mut t, "Hallo", after(0, 1))
+            queue_chat(mut s, mut t, "Hello", after(0, 1))
             begin_chat(mut s, mut t, after(0, 1))
             t.woken_ns = .Some(after(0, 1))
             if answered { chat_ended(mut s, mut t, 200, streamed("hoi"), after(0, 3)) } else { on_chat(mut s, mut t, .TimedOut, after(0, 3)) }
@@ -1110,7 +1110,7 @@ test "chat: a retry keeps the error of a failed deploy" {
     provide { std.sys.Env.Empty } {
         let s = session_new()
         let t = Track { app_ids: ["ap-1"] }
-        queue_chat(mut s, mut t, "Hallo", 0)
+        queue_chat(mut s, mut t, "Hello", 0)
         begin_chat(mut s, mut t, 1)
         chat_ended(mut s, mut t, 503, "x", after(0, 2))
         begin_deploy(mut s, mut t, after(0, 3))

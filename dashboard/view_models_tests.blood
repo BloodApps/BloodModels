@@ -2,7 +2,7 @@ namespace dashboard
 
 // The page “Models” with made-up rows; no command reaches the backend.
 fn listed(id: str) -> ModelEntry {
-    ModelEntry { id: id.clone(), name: "Modell $id", app: "app-$id", repo: "owner/$id", revision: "0123456789012345678901234567890123456789", files: ["$id.gguf"], gpu: "L4", context: 32768, scaledown: 120 }
+    ModelEntry { id: id.clone(), name: "Model $id", app: "app-$id", repo: "owner/$id", revision: "0123456789012345678901234567890123456789", files: ["$id.gguf"], gpu: "L4", context: 32768, scaledown: 120 }
 }
 
 fn row(id: str, active: bool, status: Status) -> ModelRow {
@@ -15,13 +15,13 @@ fn with_rows(move rows: Vec<ModelRow>) -> App {
     for r in rows {
         if r.listed { entries.push(model_copy(r.entry)) }
     }
-    a.session.models.list = ModelList { active: "eins", models: move entries }
+    a.session.models.list = ModelList { active: "one", models: move entries }
     a.session.models.rows = move rows
     a.page = .Models
     a
 }
 
-fn two() -> App { with_rows([row("eins", true, .Off), row("zwei", false, .Off)]) }
+fn two() -> App { with_rows([row("one", true, .Off), row("two", false, .Off)]) }
 
 fn page_id(view: str) -> ui.Id { main_id("models").child(view) }
 fn card_of(name: str) -> ui.Id { page_id("list").child("model-$name") }
@@ -56,10 +56,10 @@ fn send(mut a: App, move ask: ModelMsg) { update(mut a, .Models { ask: move ask 
 
 test "a card offers what makes sense and says why the rest does not" {
     let a = two()
-    let other = row("zwei", false, .Off)
+    let other = row("two", false, .Off)
     assert off(a, other, .Start) == "" && off(a, other, .Activate) == "" && off(a, other, .Deploy) == ""
     assert off(a, other, .Stop) == "Läuft nicht." && off(a, other, .Remove) == "" && off(a, other, .Edit) == ""
-    let own = row("eins", true, .NotDeployed)
+    let own = row("one", true, .NotDeployed)
     assert off(a, own, .Activate) == "not offered"
     assert off(a, own, .Start) == "Zuerst bereitstellen."
     assert off(a, own, .Remove) == "Zuerst ein anderes Modell aktivieren."
@@ -93,49 +93,49 @@ test "a card offers what makes sense and says why the rest does not" {
 }
 
 test "one download and one deploy at a time" {
-    let busy = row("eins", true, .Off)
+    let busy = row("one", true, .Off)
     busy.downloading = true
     busy.deploying = true
-    let a = with_rows([busy.clone(), row("zwei", false, .Off)])
-    let other = row("zwei", false, .Off)
+    let a = with_rows([busy.clone(), row("two", false, .Off)])
+    let other = row("two", false, .Off)
     assert off(a, busy, .CancelDownload) == "" && off(a, busy, .CancelDeploy) == ""
-    assert off(a, other, .Download) == "Es lädt gerade «Modell eins»."
-    assert off(a, other, .Deploy) == "Es wird gerade «Modell eins» bereitgestellt."
+    assert off(a, other, .Download) == "Es lädt gerade «Model one»."
+    assert off(a, other, .Deploy) == "Es wird gerade «Model one» bereitgestellt."
     busy.download_cancelling = true
     assert off(a, busy, .CancelDownload) == "Wird abgebrochen …"
 }
 
 test "the buttons of a card send their command" {
     let a = two()
-    for (act, want) in [(RowAct.Start, "start zwei"), (RowAct.Activate, "activate zwei"), (RowAct.Download, "download zwei"), (RowAct.Deploy, "deploy zwei")] {
-        assert click(mut a, "app-zwei", act) && a.session.notice == want
+    for (act, want) in [(RowAct.Start, "start two"), (RowAct.Activate, "activate two"), (RowAct.Download, "download two"), (RowAct.Deploy, "deploy two")] {
+        assert click(mut a, "app-two", act) && a.session.notice == want
     }
     a.session.models.rows[1].containers = 1
-    assert click(mut a, "app-zwei", .Stop) && a.session.notice == "stop app-zwei"
+    assert click(mut a, "app-two", .Stop) && a.session.notice == "stop app-two"
     a.session.models.rows[1].downloading = true
     a.session.models.rows[1].deploying = true
-    assert click(mut a, "app-zwei", .CancelDownload) && a.session.notice == "cancel download"
-    assert click(mut a, "app-zwei", .CancelDeploy) && a.session.notice == "cancel deploy app-zwei"
+    assert click(mut a, "app-two", .CancelDownload) && a.session.notice == "cancel download"
+    assert click(mut a, "app-two", .CancelDeploy) && a.session.notice == "cancel deploy app-two"
     // An action that is off has no button, and its message does nothing.
     a.session.notice = ""
-    assert action(a, "app-zwei", .Remove).is_none() && tall(a, card_of("app-zwei").child("why"))
-    send(mut a, .Row { act: .Remove, app: "app-zwei" })
+    assert action(a, "app-two", .Remove).is_none() && tall(a, card_of("app-two").child("why"))
+    send(mut a, .Row { act: .Remove, app: "app-two" })
     assert a.session.notice == "" && a.models.remove_asked == ""
     assert press(mut a, page_id("bar").child("check")) && a.session.notice == "check files"
 }
 
 test "removing asks first and names what is kept" {
     let a = two()
-    assert click(mut a, "app-zwei", .Remove)
-    assert a.session.notice == "" && a.models.remove_asked == "app-zwei"
-    let box = card_of("app-zwei").child("confirm")
-    assert tall(a, box.child("text")) && action(a, "app-zwei", .Start).is_none()
+    assert click(mut a, "app-two", .Remove)
+    assert a.session.notice == "" && a.models.remove_asked == "app-two"
+    let box = card_of("app-two").child("confirm")
+    assert tall(a, box.child("text")) && action(a, "app-two", .Start).is_none()
     assert press(mut a, box.child("answer").child("back")) && a.models.remove_asked == ""
-    assert click(mut a, "app-zwei", .Remove)
-    assert press(mut a, box.child("answer").child("yes")) && a.session.notice == "remove zwei"
+    assert click(mut a, "app-two", .Remove)
+    assert press(mut a, box.child("answer").child("yes")) && a.session.notice == "remove two"
     // It started to run while the question was open.
     a.session.notice = ""
-    assert click(mut a, "app-zwei", .Remove)
+    assert click(mut a, "app-two", .Remove)
     a.session.models.rows[1].containers = 1
     send(mut a, .RemoveConfirm)
     assert a.session.notice == ""
@@ -179,7 +179,7 @@ test "the form says what is wrong" {
     assert problem(a) == ""
     assert tall(a, page_id("answer").child("save"))
     // A file of another model, from another repo, is refused.
-    type_in(mut a, .Files, "eins.gguf")
+    type_in(mut a, .Files, "one.gguf")
     assert problem(a).contains("gehört schon")
     assert tall(a, page_id("problem")) && tall(a, page_id("answer").child("save-off"))
     a.session.notice = ""
@@ -236,7 +236,7 @@ test "a preset is added through the form, which closes once it is saved" {
 }
 
 test "a card says where the files come from, and what the running container costs" {
-    let r = row("eins", true, .Ready)
+    let r = row("one", true, .Ready)
     assert source_text(r) == ""
     r.files = .Present
     assert source_text(r).contains("nicht bestätigt")
@@ -256,7 +256,7 @@ test "a card says where the files come from, and what the running container cost
     r.source = .Other
     r.deploy_unknown = true
     a.session.models.rows = [r]
-    assert tall(a, card_of("app-eins").child("file-source")) && tall(a, card_of("app-eins").child("deploy-unknown"))
+    assert tall(a, card_of("app-one").child("file-source")) && tall(a, card_of("app-one").child("deploy-unknown"))
 }
 
 test "no GPU is chosen for a model that fits on none" {
@@ -283,9 +283,9 @@ fn refusing(mut s: Session, move cmd: Command) {
 
 test "editing keeps id and app, and a refused change keeps the form" {
     let a = two()
-    assert click(mut a, "app-zwei", .Edit)
-    assert a.models.view is .Form && a.models.form.editing == "zwei" && a.models.form.gpu == "L4"
-    assert a.models.form.was is .Some(m) && m.id == "zwei"
+    assert click(mut a, "app-two", .Edit)
+    assert a.models.view is .Form && a.models.form.editing == "two" && a.models.form.gpu == "L4"
+    assert a.models.form.was is .Some(m) && m.id == "two"
     type_in(mut a, .Name, "Umbenannt")
     update(mut a, .Models { ask: .Submit }, refusing)
     assert a.models.view is .Form && tall(a, page_id("error"))
@@ -295,7 +295,7 @@ test "editing keeps id and app, and a refused change keeps the form" {
     assert a.models.view is .Form
     a.session.models.error = ""
     send(mut a, .Submit)
-    assert a.session.notice == "edit zwei Umbenannt L4" && a.models.view is .List
+    assert a.session.notice == "edit two Umbenannt L4" && a.models.view is .List
 }
 
 test "a token is sent once and leaves the field" {
@@ -329,10 +329,10 @@ test "search, hits and the way back" {
 }
 
 test "several running models are listed with their Stoppen" {
-    let one = row("eins", true, .Ready)
+    let one = row("one", true, .Ready)
     one.containers = 1
     one.cost_usd = 0.5
-    let second = row("zwei", false, .Ready)
+    let second = row("two", false, .Ready)
     second.containers = 1
     second.cost_usd = 0.25
     let a = with_rows([one, second])
@@ -341,22 +341,22 @@ test "several running models are listed with their Stoppen" {
         a.page = page
         let card = main_id(page_body(page)).child("running")
         a.session.notice = ""
-        assert press(mut a, card.index(0).child("stop")) && a.session.notice == "stop app-eins"
-        assert press(mut a, card.index(1).child("stop")) && a.session.notice == "stop app-zwei"
+        assert press(mut a, card.index(0).child("stop")) && a.session.notice == "stop app-one"
+        assert press(mut a, card.index(1).child("stop")) && a.session.notice == "stop app-two"
     }
-    a.session.models.rows = [row("eins", true, .Off)]
+    a.session.models.rows = [row("one", true, .Off)]
     assert !tall(a, main_id("status").child("running"))
 }
 
 test "at the minimum size the list scrolls and nothing sticks out" {
     let rows: Vec<ModelRow> = []
-    for id in ["eins", "zwei", "drei", "vier", "fuenf", "sechs"] { rows.push(row(id, id == "eins", .Off)) }
+    for id in ["one", "two", "three", "vier", "fuenf", "sechs"] { rows.push(row(id, id == "one", .Off)) }
     let a = with_rows(rows)
     a.session.models.error = "Ein Fehler."
     let w = ui.Scene.open<Msg>(2048, 900.0, 600.0)
     let sh = ui.FakeShell {}
     let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
-    let card = card_of("app-eins")
+    let card = card_of("app-one")
     for key in ["${RowAct.Start}", "off-${RowAct.Stop}", "${RowAct.Deploy}"] { assert inside(w, card.child("actions-0").child(key), 900.0, 600.0) }
     w.input_with(mut a, .Wheel { x: 500.0, y: 400.0, dy: 500.0 }, draw, on)
     let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
@@ -374,7 +374,7 @@ test "editing keeps the GPU, and a changed one shows its price before saving" {
     a.session.models.rows[0].entry.gpu = "L40S"
     a.session.models.rows[0].file_bytes = 37_000_000_000
     a.session.models.list.models[0].gpu = "L40S"
-    send(mut a, .Row { act: .Edit, app: "app-eins" })
+    send(mut a, .Row { act: .Edit, app: "app-one" })
     type_in(mut a, .Context, "131072")
     type_in(mut a, .Name, "Umbenannt")
     assert a.models.form.gpu == "L40S" && gpu_change_text(a.session.models.rates, a.models.form) == ""
@@ -392,7 +392,7 @@ test "the form marks a tight suggestion, and presets follow today's prices" {
     a.session.models.rows[0].file_bytes = 37_000_000_000
     a.session.models.rows[0].entry.gpu = "L40S"
     a.session.models.list.models[0].gpu = "L40S"
-    send(mut a, .Row { act: .Edit, app: "app-eins" })
+    send(mut a, .Row { act: .Edit, app: "app-one" })
     type_in(mut a, .Context, "131072")
     assert tall(a, form_id("gpu").child("choice"))
     type_in(mut a, .Context, "4096")

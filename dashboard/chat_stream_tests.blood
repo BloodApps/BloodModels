@@ -1,7 +1,7 @@
-const STREAM: str = ": ping\r\ndata: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":null}}]}\r\n\r\ndata: {\"choices\":[{\"delta\":{\"reasoning_content\":\"hm \"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"Grüezi 😀\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\" \\u00fc\"},\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":34},\"timings\":{\"predicted_per_second\":41.5}}\n\ndata: [DONE]\n\n"
+const STREAM: str = ": ping\r\ndata: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":null}}]}\r\n\r\ndata: {\"choices\":[{\"delta\":{\"reasoning_content\":\"hm \"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"Zürich 😀\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\" \\u00fc\"},\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":34},\"timings\":{\"predicted_per_second\":41.5}}\n\ndata: [DONE]\n\n"
 
 priv fn check_reply(r: Reply) {
-    assert r.content == "Grüezi 😀 ü"
+    assert r.content == "Zürich 😀 ü"
     assert r.reasoning == "hm "
     assert r.complete && !r.errored && !r.unreadable
     assert r.stats.prompt_tokens == 12 && r.stats.completion_tokens == 34
@@ -23,12 +23,12 @@ test "a stream is read the same however its bytes are split" {
 }
 
 test "errors in the stream and bodies of refused requests" {
-    for text in ["data: {\"error\":{\"message\":\"geheim\"}}\n\n", "error: {\"message\":\"geheim\"}\n\n"] {
+    for text in ["data: {\"error\":{\"message\":\"secret\"}}\n\n", "error: {\"message\":\"secret\"}\n\n"] {
         let r = Reply {}
         feed_reply(mut r, std.bytes.of_str(text))
         assert r.errored && !r.complete && r.content == ""
     }
-    for body in ["{\"error\":\"geheim\"}", "{\n \"error\": 1\n}", "no upstreams", ""] {
+    for body in ["{\"error\":\"secret\"}", "{\n \"error\": 1\n}", "no upstreams", ""] {
         let r = Reply {}
         feed_reply(mut r, std.bytes.of_str(body))
         finish_reply(mut r)

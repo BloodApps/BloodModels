@@ -50,10 +50,10 @@ test "the error of a failed or cancelled redeploy stays" {
         step(mut s, mut jobs, .Start)
         assert s.starting && s.deploy_error == ""
         put_in(d, "deploy", "while :; do sleep 0.01; done")
-        tell(mut s, mut jobs, .Deploy { id: "zwei" })
-        tell(mut s, mut jobs, .CancelDeploy { app: "app-zwei" })
+        tell(mut s, mut jobs, .Deploy { id: "two" })
+        tell(mut s, mut jobs, .CancelDeploy { app: "app-two" })
         ticks(mut s, mut jobs, 60, 1000)
-        assert row_of(s, "app-zwei").deploy_error == Language.German.say(.DeployCancelled)
+        assert row_of(s, "app-two").deploy_error == Language.German.say(.DeployCancelled)
         shutdown(move jobs)
     }
 }
@@ -78,7 +78,7 @@ test "what is deployed is compared with the entry, also after an edit during the
         ticks(mut s, mut jobs, 60, 1000)
         assert row_of(s, "qwen4-35b").redeploy && !row_of(s, "qwen4-35b").deploy_unknown
         shutdown(move jobs)
-        assert !got(d, "config/bloodmodels/apps.json").contains("vertraulich") && !got(d, "config/bloodmodels/apps.json").contains(KEY)
+        assert !got(d, "config/bloodmodels/apps.json").contains("private") && !got(d, "config/bloodmodels/apps.json").contains(KEY)
 
         let again = session_new()
         let more = model_jobs_again(d)
@@ -111,15 +111,15 @@ test "removed and added again, a model is compared with what is still deployed" 
         let d = dir.path()
         let s = session_new()
         let jobs = model_jobs(d)
-        tell(mut s, mut jobs, .Deploy { id: "zwei" })
-        assert check_until(mut s, mut jobs, 1000) { s => !row_of(s, "app-zwei").deploying && row_of(s, "app-zwei").status is .Off }
-        assert !row_of(s, "app-zwei").redeploy && !row_of(s, "app-zwei").deploy_unknown
-        let entry = model_copy(row_of(s, "app-zwei").entry)
-        tell(mut s, mut jobs, .Remove { id: "zwei" })
+        tell(mut s, mut jobs, .Deploy { id: "two" })
+        assert check_until(mut s, mut jobs, 1000) { s => !row_of(s, "app-two").deploying && row_of(s, "app-two").status is .Off }
+        assert !row_of(s, "app-two").redeploy && !row_of(s, "app-two").deploy_unknown
+        let entry = model_copy(row_of(s, "app-two").entry)
+        tell(mut s, mut jobs, .Remove { id: "two" })
         assert s.models.error == "" && s.models.rows.len() == 1
         entry.context = 4096
         tell(mut s, mut jobs, .Add { entry })
-        assert s.models.error == "" && row_of(s, "app-zwei").redeploy
+        assert s.models.error == "" && row_of(s, "app-two").redeploy
         shutdown(move jobs)
     }
 }
@@ -144,12 +144,12 @@ test "a start under way is not forgotten when the model changes" {
             wait_really()
         }
         assert got(d, "urls").contains("/health")
-        tell(mut s, mut jobs, .SetActive { id: "zwei" })
+        tell(mut s, mut jobs, .SetActive { id: "two" })
         assert row_of(s, "qwen4-35b").woken && dashboard.running_others(s).len() == 1
         tell(mut s, mut jobs, .Remove { id: "qwen4-35b" })
         assert s.models.error.contains("geweckt") && s.models.list.models.len() == 2
         // Another program takes it off the list.
-        put_in(d, "models.json", got(d, "models.json").replace("\"app\": \"qwen4-35b\"", "\"app\": \"app-drei\"").replace("\"app\":\"qwen4-35b\"", "\"app\":\"app-drei\""))
+        put_in(d, "models.json", got(d, "models.json").replace("\"app\": \"qwen4-35b\"", "\"app\": \"app-three\"").replace("\"app\":\"qwen4-35b\"", "\"app\":\"app-three\""))
         assert check_until(mut s, mut jobs, 1000) { s => s.models.rows.len() == 3 }
         put_in(d, "containers", "[${container_row("ta-1", "ap-1", "qwen4-35b")}]")
         assert check_until(mut s, mut jobs, 1000) { s => row_of(s, "qwen4-35b").containers == 1 }
@@ -169,7 +169,7 @@ test "a woken server that never shows is given up after the start limit" {
         assert check_until(mut s, mut jobs, 1000) { s => s.status is .Off }
         step(mut s, mut jobs, .Start)
         ticks(mut s, mut jobs, 60, 0)
-        tell(mut s, mut jobs, .SetActive { id: "zwei" })
+        tell(mut s, mut jobs, .SetActive { id: "two" })
         assert row_of(s, "qwen4-35b").woken
         std.sys.Clock.Test.advance(std.time.seconds(START_LIMIT_S.to_i64()))
         step(mut s, mut jobs, .Tick)
@@ -216,24 +216,24 @@ test "containers that no list explains are shown on every page, and stopped once
         let s = session_new()
         let jobs = model_jobs(d)
         assert check_until(mut s, mut jobs, 1000) { s => s.status is .Off }
-        put_in(d, "apps", "kein JSON")
+        put_in(d, "apps", "not JSON")
         put_in(d, "containers", "[${container_row("ta-2", "ap-neu", "app-zwei")},${container_row("ta-1", "ap-lauf", "qwen4-35b")}]")
-        assert check_until(mut s, mut jobs, 1000) { s => row_of(s, "app-zwei").unsure == 1 && s.unsure == 1 }
-        assert s.status is .Unknown && row_of(s, "app-zwei").status is .Unknown
+        assert check_until(mut s, mut jobs, 1000) { s => row_of(s, "app-two").unsure == 1 && s.unsure == 1 }
+        assert s.status is .Unknown && row_of(s, "app-two").status is .Unknown
         assert s.notice == Language.German.say(.NoticeUnsure) && dashboard.running_others(s).len() == 1
         assert dashboard.actions(s).contains(.Stop)
-        tell(mut s, mut jobs, .Remove { id: "zwei" })
+        tell(mut s, mut jobs, .Remove { id: "two" })
         assert s.models.error.contains("unklar")
         step(mut s, mut jobs, .Stop)
-        tell(mut s, mut jobs, .Stop { app: "app-zwei" })
+        tell(mut s, mut jobs, .Stop { app: "app-two" })
         // Longer than the guard: the stop still holds for what was there.
         ticks(mut s, mut jobs, 100, 5000)
-        assert s.stopping && row_of(s, "app-zwei").stopping && got(d, "stops") == ""
+        assert s.stopping && row_of(s, "app-two").stopping && got(d, "stops") == ""
         assert s.stop_detail.contains("modal container stop ta-1")
         // Modal names the id of the deployed app: only its containers are the server.
-        put_in(d, "info-app-zwei", r#"{"app_id":"ap-neu","server_url":"https://test--app-zwei-server.modal.direct"}"#)
+        put_in(d, "info-app-two", r#"{"app_id":"ap-neu","server_url":"https://test--app-zwei-server.modal.direct"}"#)
         put_in(d, "lazy", "")
-        assert check_until(mut s, mut jobs, 1000) { s => row_of(s, "app-zwei").containers == 1 && row_of(s, "app-zwei").unsure == 0 }
+        assert check_until(mut s, mut jobs, 1000) { s => row_of(s, "app-two").containers == 1 && row_of(s, "app-two").unsure == 0 }
         for _ in 0..1000 {
             step(mut s, mut jobs, .Tick)
             wait_really()
@@ -257,22 +257,22 @@ test "files of another revision are not taken for the right ones" {
         let s = session_new()
         let jobs = model_jobs(d)
         put_in(d, "mark", "15a106ab34b68be0f4198355b9292c4d92fa9a3b\nabc\n1.5\n✓ Finished\n")
-        assert check_until(mut s, mut jobs, 1000) { s => row_of(s, "app-zwei").files is .Present && row_of(s, "app-zwei").source is .Confirmed }
+        assert check_until(mut s, mut jobs, 1000) { s => row_of(s, "app-two").files is .Present && row_of(s, "app-two").source is .Confirmed }
         assert got(d, "calls").contains("volume get modelle .cache/huggingface/download/sub/b.gguf.metadata -")
-        let entry = model_copy(row_of(s, "app-zwei").entry)
+        let entry = model_copy(row_of(s, "app-two").entry)
         entry.revision = "ffffffffffffffffffffffffffffffffffffffff"
-        entry.repo = "ganz/anders"
-        tell(mut s, mut jobs, .Edit { id: "zwei", entry })
-        assert s.models.error == "" && row_of(s, "app-zwei").source is .Other
+        entry.repo = "entirely/other"
+        tell(mut s, mut jobs, .Edit { id: "two", entry })
+        assert s.models.error == "" && row_of(s, "app-two").source is .Other
         // It can be loaded again, and then it is right.
         put_in(d, "run", "printf 'ffffffffffffffffffffffffffffffffffffffff\\n' >\"$$D/mark\"")
-        tell(mut s, mut jobs, .Download { id: "zwei" })
-        assert row_of(s, "app-zwei").downloading
-        assert check_until(mut s, mut jobs, 1000) { s => row_of(s, "app-zwei").source is .Confirmed }
+        tell(mut s, mut jobs, .Download { id: "two" })
+        assert row_of(s, "app-two").downloading
+        assert check_until(mut s, mut jobs, 1000) { s => row_of(s, "app-two").source is .Confirmed }
         // Without a readable note nothing is confirmed.
         put_in(d, "mark", "Error\n")
         tell(mut s, mut jobs, .CheckFiles)
-        assert check_until(mut s, mut jobs, 1000) { s => row_of(s, "app-zwei").source is .Unknown }
+        assert check_until(mut s, mut jobs, 1000) { s => row_of(s, "app-two").source is .Unknown }
         shutdown(move jobs)
     }
 }
@@ -284,8 +284,8 @@ test "a removed app that is still deployed stays in sight after a restart" {
         let d = dir.path()
         let s = session_new()
         let jobs = model_jobs(d)
-        assert check_until(mut s, mut jobs, 1000) { s => s.status is .Off && row_of(s, "app-zwei").status is .Off }
-        tell(mut s, mut jobs, .Remove { id: "zwei" })
+        assert check_until(mut s, mut jobs, 1000) { s => s.status is .Off && row_of(s, "app-two").status is .Off }
+        tell(mut s, mut jobs, .Remove { id: "two" })
         assert s.models.error == "" && s.models.rows.len() == 1
         shutdown(move jobs)
         let again = session_new()
@@ -294,14 +294,14 @@ test "a removed app that is still deployed stays in sight after a restart" {
         assert again.models.rows.len() == 1
         put_in(d, "containers", "[${container_row("ta-2", "ap-2", "app-zwei")},${container_row("ta-x", "ap-x", "fremde-app")}]")
         assert check_until(mut again, mut more, 1000) { s => s.models.rows.len() == 2 }
-        assert dashboard.running_others(again).len() == 1 && !row_of(again, "app-zwei").listed
-        tell(mut again, mut more, .Stop { app: "app-zwei" })
-        assert check_until(mut again, mut more, 1000) { s => !row_of(s, "app-zwei").stopping }
+        assert dashboard.running_others(again).len() == 1 && !row_of(again, "app-two").listed
+        tell(mut again, mut more, .Stop { app: "app-two" })
+        assert check_until(mut again, mut more, 1000) { s => !row_of(s, "app-two").stopping }
         assert got(d, "stops") == "ta-2\n"
         // Once it is no longer deployed, it is forgotten.
-        put_in(d, "apps", TWO_APPS.replace("ap-2\",\"description\":\"app-zwei\",\"state\":\"deployed", "ap-2\",\"description\":\"app-zwei\",\"state\":\"stopped"))
+        put_in(d, "apps", TWO_APPS.replace("ap-2\",\"description\":\"app-two\",\"state\":\"deployed", "ap-2\",\"description\":\"app-two\",\"state\":\"stopped"))
         ticks(mut again, mut more, 100, 5000)
-        assert !got(d, "config/bloodmodels/apps.json").contains("app-zwei") && again.models.rows.len() == 1
+        assert !got(d, "config/bloodmodels/apps.json").contains("app-two") && again.models.rows.len() == 1
         shutdown(move more)
     }
 }
@@ -314,17 +314,17 @@ test "after a stop the card says why the model cannot be removed yet" {
         let s = session_new()
         let jobs = model_jobs(d)
         put_in(d, "containers", "[${container_row("ta-2", "ap-2", "app-zwei")}]")
-        assert check_until(mut s, mut jobs, 1000) { s => row_of(s, "app-zwei").containers == 1 }
-        tell(mut s, mut jobs, .Stop { app: "app-zwei" })
-        assert !row_of(s, "app-zwei").guarding
-        assert check_until(mut s, mut jobs, 1000) { s => !row_of(s, "app-zwei").stopping }
-        assert row_of(s, "app-zwei").guarding
-        tell(mut s, mut jobs, .Remove { id: "zwei" })
+        assert check_until(mut s, mut jobs, 1000) { s => row_of(s, "app-two").containers == 1 }
+        tell(mut s, mut jobs, .Stop { app: "app-two" })
+        assert !row_of(s, "app-two").guarding
+        assert check_until(mut s, mut jobs, 1000) { s => !row_of(s, "app-two").stopping }
+        assert row_of(s, "app-two").guarding
+        tell(mut s, mut jobs, .Remove { id: "two" })
         assert s.models.error.contains("5 Minuten") && !s.models.error.contains("läuft noch")
         std.sys.Clock.Test.advance(std.time.seconds(STOP_GUARD_S.to_i64()))
         step(mut s, mut jobs, .Tick)
-        assert !row_of(s, "app-zwei").guarding
-        tell(mut s, mut jobs, .Remove { id: "zwei" })
+        assert !row_of(s, "app-two").guarding
+        tell(mut s, mut jobs, .Remove { id: "two" })
         assert s.models.error == ""
         shutdown(move jobs)
     }
@@ -339,12 +339,12 @@ test "a command is about the model that was shown, not one that another window h
         let jobs = model_jobs(d)
         put_in(d, "containers", "[${container_row("ta-1", "ap-1", "qwen4-35b")}]")
         assert check_until(mut s, mut jobs, 1000) { s => s.metrics.containers == 1 }
-        put_in(d, "models.json", got(d, "models.json").replace("\"active\":\"qwen4-35b\"", "\"active\":\"zwei\""))
+        put_in(d, "models.json", got(d, "models.json").replace("\"active\":\"qwen4-35b\"", "\"active\":\"two\""))
         std.sys.Clock.Test.advance(std.time.seconds(60))
         step(mut s, mut jobs, .Stop)
         assert s.model.app == "qwen4-35b" && s.stopping
         step(mut s, mut jobs, .Tick)
-        assert s.model.app == "app-zwei" && row_of(s, "qwen4-35b").stopping
+        assert s.model.app == "app-two" && row_of(s, "qwen4-35b").stopping
         shutdown(move jobs)
     }
 }
@@ -357,24 +357,24 @@ test "nothing is written over a list that has gone or changed under the form" {
         let s = session_new()
         let jobs = model_jobs(d)
         assert check_until(mut s, mut jobs, 1000) { s => s.status is .Off }
-        let entry = model_copy(row_of(s, "app-zwei").entry)
+        let entry = model_copy(row_of(s, "app-two").entry)
         let was = model_copy(entry)
         // Another window has changed the entry since the form was opened.
         let text = got(d, "models.json")
         put_in(d, "models.json", text.replace("\"name\":\"Zwei\"", "\"name\":\"Anderswo\""))
         entry.gpu = "T4"
-        tell(mut s, mut jobs, .Edit { id: "zwei", entry: model_copy(entry), was: .Some(model_copy(was)) })
+        tell(mut s, mut jobs, .Edit { id: "two", entry: model_copy(entry), was: .Some(model_copy(was)) })
         assert s.models.error.contains("inzwischen") && got(d, "models.json").contains("Anderswo")
         put_in(d, "models.json", text)
         let _ = try std.sys.Fs.remove("$d/models.json")
         let third = model_copy(was)
-        third.id = "drei"
-        third.app = "app-drei"
+        third.id = "three"
+        third.app = "app-three"
         tell(mut s, mut jobs, .Add { entry: third })
         assert s.models.error.contains("wurde nicht gefunden") && s.models.list.models.len() == 2
         assert got(d, "models.json") == ""
         put_in(d, "models.json", text)
-        tell(mut s, mut jobs, .Edit { id: "zwei", entry: model_copy(entry), was: .Some(was) })
+        tell(mut s, mut jobs, .Edit { id: "two", entry: model_copy(entry), was: .Some(was) })
         assert s.models.error == "" && got(d, "models.json").contains("T4")
         shutdown(move jobs)
     }
@@ -388,8 +388,8 @@ test "closing the window interrupts a download before it is ended" {
         let s = session_new()
         let jobs = model_jobs(d)
         put_in(d, "run", "trap 'echo x >\"$$D/ended\"; exit 130' INT; echo los; while :; do sleep 0.01; done")
-        tell(mut s, mut jobs, .Download { id: "zwei" })
-        assert check_until(mut s, mut jobs, 1000) { s => row_of(s, "app-zwei").download_line == "los" }
+        tell(mut s, mut jobs, .Download { id: "two" })
+        assert check_until(mut s, mut jobs, 1000) { s => row_of(s, "app-two").download_line == "los" }
         shutdown(move jobs)
         assert got(d, "ended") == "x\n"
     }
@@ -404,11 +404,11 @@ test "another app stopped from its row is ended as a whole too" {
         let jobs = model_jobs(d)
         put_in(d, "respawn", "x")
         put_in(d, "containers", "[${container_row("ta-2", "ap-2", "app-zwei")}]")
-        assert check_until(mut s, mut jobs, 1000) { s => row_of(s, "app-zwei").containers == 1 }
-        tell(mut s, mut jobs, .Stop { app: "app-zwei" })
-        assert check_until(mut s, mut jobs, 1000) { s => !row_of(s, "app-zwei").stopping }
+        assert check_until(mut s, mut jobs, 1000) { s => row_of(s, "app-two").containers == 1 }
+        tell(mut s, mut jobs, .Stop { app: "app-two" })
+        assert check_until(mut s, mut jobs, 1000) { s => !row_of(s, "app-two").stopping }
         ticks(mut s, mut jobs, 40, 1000)
-        let row = row_of(s, "app-zwei")
+        let row = row_of(s, "app-two")
         assert row.status is .NotDeployed && row.notice == Language.German.say(.NoticeAppStopped)
         assert got(d, "app-stops") == "app stop ap-2 --yes\n"
         assert s.status is .Off
@@ -426,9 +426,9 @@ test "a closing window also leaves the app stop of a model that is not active" {
         put_in(d, "respawn", "x")
         put_in(d, "broken", "x")
         put_in(d, "containers", "[${container_row("ta-2", "ap-2", "app-zwei")}]")
-        assert check_until(mut s, mut jobs, 1000) { s => row_of(s, "app-zwei").containers == 1 }
-        tell(mut s, mut jobs, .Stop { app: "app-zwei" })
-        assert check_until(mut s, mut jobs, 1000) { s => !row_of(s, "app-zwei").stop_error.is_empty() }
+        assert check_until(mut s, mut jobs, 1000) { s => row_of(s, "app-two").containers == 1 }
+        tell(mut s, mut jobs, .Stop { app: "app-two" })
+        assert check_until(mut s, mut jobs, 1000) { s => !row_of(s, "app-two").stop_error.is_empty() }
         let before = got(d, "app-stops").lines().len()
         shutdown(move jobs)
         for _ in 0..1000 {

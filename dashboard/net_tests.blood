@@ -2,7 +2,7 @@
 // makes its own certificate authority with `openssl` and lets the client trust it instead of the
 // certificates of the system.
 
-const NET_KEY: str = "sk-test-geheim"
+const NET_KEY: str = "sk-test-secret"
 
 /// The parts of `std.sys.Host` that a request uses; the certificates are each test's own.
 priv bundle SocketLayers = { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Dns.Live }
@@ -128,7 +128,7 @@ test "a request carries the key in its header; a body is sent as JSON, once" {
         assert got.starts_with("GET /x HTTP/1.1\r\n")
         assert got.contains("\r\nAuthorization: Bearer $NET_KEY\r\n")
         assert got.ends_with("\r\n\r\n")
-        let body = "{\"q\":\"Grüezi\"}"
+        let body = "{\"q\":\"Zürich\"}"
         let post = NetRequest { url: "http://127.0.0.1:$port/v1/chat/completions", token: NET_KEY.clone(), body: body.clone(), max_s: 20 }
         let (sent, second) = all { net_serve_once(l, net_reply("503 Service Unavailable", "", "loading")), net_ask(post) }
         assert net_words(second) == "503 loading"
@@ -232,7 +232,7 @@ priv fn net_serve_parts(listener: std.os.Fd, head: str, go: std.sync.Channel<u8>
             let _ = net_read(fd)
             let _ = try std.sys.Net.send(fd, std.bytes.of_str(head))
             let _ = std.sync.Channel.recv_timeout(go, 10_000_000_000)
-            let _ = try std.sys.Net.send(fd, std.bytes.of_str("zwei"))
+            let _ = try std.sys.Net.send(fd, std.bytes.of_str("two"))
             let rest = std.bytes.Bytes.new()
             let ended = ((try std.sys.Net.recv(fd, mut rest)).ok() ?? 0u64) == 0
             std.sys.Net.close_quiet(move fd)
@@ -242,7 +242,7 @@ priv fn net_serve_parts(listener: std.os.Fd, head: str, go: std.sync.Channel<u8>
     }
 }
 
-const NET_PARTS_HEAD: str = "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\neins "
+const NET_PARTS_HEAD: str = "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\none "
 
 test "lanes hand over what arrives as it arrives, and a dropped call ends the connection" {
     provide { std.sys.SystemProcess, SocketLayers, NetLayers, std.sys.TlsRoots.Test, std.tasks.PoolTasks } {
@@ -256,9 +256,9 @@ test "lanes hand over what arrives as it arrives, and a dropped call ends the co
             let net = net_of(queue)
             let server = fork { net_serve_parts(l, NET_PARTS_HEAD, go) }
             let call: Option<Call> = .Some(net_start(net, NetRequest { url: url.clone(), max_s: 60 }))
-            assert net_wait_for(mut call, "eins ")
+            assert net_wait_for(mut call, "one ")
             let _ = std.sync.Channel.send(go, 1u8)
-            assert net_wait_for(mut call, "zwei")
+            assert net_wait_for(mut call, "two")
             call_drop(mut call)
             // The server sees the end: nothing goes on behind the caller's back.
             assert std.tasks.Task.join_ok(move server)
