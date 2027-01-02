@@ -1,85 +1,87 @@
-# Modal
+# BloodModels: manual
 
-Ein kleines Desktop-Fenster für das auf Modal bereitgestellte Sprachmodell, ohne Kommandozeile:
+A small desktop window for the language model deployed on Modal, without a command line.
 
-Links steht die Seitenleiste: die sechs Seiten, der Zustand des Servers (Farbe und Text) und die Knöpfe, die zum Zustand passen («Bereitstellen», «Starten», «Stoppen», «Bereitstellen abbrechen»; während des Stoppens der Fortschritt). «Stoppen» hat seinen festen Platz zuoberst und ist nutzbar, wenn ein Container läuft oder gerade geweckt wird. Fehler und Fortschritt stehen oben auf jeder Seite.
+The side bar is on the left: the six pages, the state of the server (colour and text) and the buttons that fit that state (“Deploy”, “Start”, “Stop”, “Cancel deploying”; the progress while stopping). “Stop” has its fixed place at the top and can be used while a container runs or is being woken. Errors and progress are at the top of every page.
 
-| Seite | Inhalt |
+| Page | Content |
 |---|---|
-| Chat | mit dem Modell chatten, die Antwort erscheint, während sie entsteht (neueste Nachricht zuunterst, das Modell links, du rechts; der Gedankengang des Modells auf Wunsch; «Abbrechen», solange eine Anfrage läuft; «Neuer Chat» leert den Verlauf, sobald keine Antwort mehr aussteht); darüber Status, Kosten heute und diesen Monat, Restguthaben; in breiten Fenstern daneben Live-Werte |
-| Modelle | die Modelle verwalten, siehe «Modelle» |
-| Status | Container, Laufzeit, Stundensatz und dessen Herkunft, geschätzte Kosten, Anfragen, Tokens, Antwortzeit |
-| Verbrauch & Guthaben | Restguthaben und Verbrauch laut Modal, nach App und Ressource; «Aktualisieren», «Nutzung bei Modal öffnen» |
-| Verbindungen | OpenCode, Claude Code (inoffiziell, gegen diesen Server nicht getestet) und OpenAI-kompatible Programme «Verbinden», «Testen» (kostet Geld) und «Trennen» |
-| Einstellungen | den API-Schlüssel einrichten; darunter die übrigen wirksamen Werte und die Variablen, mit denen man sie ändert (nur Ansicht) |
+| Chat | chat with the model; the answer appears while it is written (newest message at the bottom, the model on the left, you on the right; the reasoning of the model on request; “Cancel” while a request runs; “New chat” empties the history once no answer is outstanding); above it the status, the cost today and this month and the credit left; live figures beside it in wide windows |
+| Models | manage the models, see “Models” |
+| Status | containers, running time, hourly rate and where it comes from, estimated cost, requests, tokens, response time |
+| Usage & credit | credit left and usage according to Modal, by app and resource; “Refresh”, “Open usage at Modal” |
+| Connections | “Connect”, “Test” (costs money) and “Disconnect” for OpenCode, Claude Code (unofficial, not tested against this server) and OpenAI-compatible programs |
+| Settings | set up the API key; below it the other values in effect and the variables that change them (view only) |
 
-Das Fenster ist mindestens 900 × 600 gross.
+The window is at least 900 × 600.
 
-**Laufende Container:** Sobald einer läuft, steht oben auf jeder Seite eine Liste der Container aller beobachteten Apps: Ende der Container-ID, GPU, Modell, Laufzeit, «bereit» oder «startet noch» und die geschätzten Kosten bisher, darüber die Anzahl und der Stundensatz zusammen. Ab zwei Containern ist sie gelb umrandet; eine lange Liste lässt sich darin scrollen. Was unbekannt ist, steht als Wort da, nicht als 0. «vermutlich» vor der GPU heisst: Sie stammt aus dem Eintrag, weil nicht feststeht, womit der Container bereitgestellt wurde. Ein Bereitstellen ausserhalb der App, etwa im Terminal, kann sie nicht bemerken; die angezeigte GPU kann dann falsch sein. Als «bereit» gilt ein Container, wenn sein Log es zeigt oder er als einziger geantwortet haben kann; «Zustand wird geprüft», wenn ein Server geantwortet hat, aber vielleicht ein anderer (die App fragt dann nacheinander die Logs ab, nach je drei Versuchen nur noch alle 5 Minuten). Ohne Startzeit «wartet auf Start». Gibt es zugleich eine Fehlermeldung im Chat und wenig Höhe, bleibt von der Liste eine Zeile zum Scrollen. Jede Zeile hat ein eigenes «Stoppen», siehe unten; der Hinweis dazu steht dann kurz in der Titelzeile.
+The app is available in English and German: a German system gets German, every other one English.
 
-**Einzelne Container stoppen:** Das «Stoppen» einer Zeile führt nur `modal container stop <id> --yes` für diesen Container aus (ohne `--graceful`); die App und die anderen Container laufen weiter. Anfragen, die der Container gerade bearbeitet, brechen ab (Modal gibt sie allenfalls an einen anderen weiter), und treffen weiter Anfragen ein, kann Modal sofort einen neuen starten; das gilt auch für die eigenen Anfragen der App, solange «Starten» oder eine Nachricht wartet. Ein Container, der in den 2 Minuten nach einem angenommenen Befehl erscheint, ist 3 Minuten lang mit «neu» markiert. Ein fehlgeschlagener Befehl steht mit der Meldung von Modal unter der Zeile. Während ein Befehl läuft, warten weitere («Wartet …»). 30 Sekunden nach einem angenommenen Befehl lässt sich der Knopf wieder drücken, falls der Container noch in der Liste steht; liess sich die Liste nicht lesen, sagt die App, dass sie nicht weiss, ob er beendet ist. Ein einzelnes Stoppen wird nie von selbst wiederholt und führt nie zu `modal app stop`. Ganz aus: «Stoppen» in der Seitenleiste (aktives Modell) oder in der Zeile des anderen Modells oben auf der Seite.
+**Running containers:** As soon as one runs, the top of every page lists the containers of all watched apps: end of the container ID, GPU, model, running time, “ready” or “still starting” and the estimated cost so far, above that their number and the hourly rate of all together. From two containers on the list has a yellow frame; a long list scrolls inside it. What is unknown is written as a word, not as 0. “probably” before the GPU means that it comes from the model entry, because it is not certain what the container was deployed with. The app cannot notice a deploy made outside it, for example in a terminal; the GPU shown can then be wrong. A container counts as “ready” when its log shows it or when it is the only one that can have answered; “being checked” when a server has answered but maybe another one (the app then reads the logs one after the other, and after three tries each only every 5 minutes). Without a start time it says “waiting to start”. If there is also an error message in the chat and little height, one line of the list remains to scroll. Every line has its own “Stop”, see below; a short note about it is then in the title line.
 
-## Voraussetzungen
+**Stopping single containers:** The “Stop” of a line only runs `modal container stop <id> --yes` for that container (without `--graceful`); the app and the other containers keep running. Requests the container is working on break off (Modal may pass them to another one), and if more requests arrive, Modal can start a new one at once; that also holds for the app's own requests while “Start” or a message is waiting. A container that appears within 2 minutes after an accepted command is marked “new” for 3 minutes. A failed command is shown below the line with the message from Modal. While a command runs, further ones wait (“Waiting …”). 30 seconds after an accepted command the button can be pressed again if the container is still listed; if the list could not be read, the app says that it does not know whether the container has ended. Stopping a single container is never repeated by itself and never leads to `modal app stop`. To switch everything off: “Stop” in the side bar (active model) or in the line of the other model at the top of the page.
 
-- Blood 0.0.30 und Clang 16 oder neuer
-- curl, nur zum Bauen: Blood lädt damit AWS-LC herunter. Zum Laufen braucht die App es nicht.
+## Requirements
+
+- Blood 0.0.30 and Clang 16 or newer
+- curl, for building only: Blood downloads AWS-LC with it. The app does not need it to run.
 - wgpu-native: `paru -S wgpu-native`
-- Modal-CLI, angemeldet
-- ein API-Schlüssel (siehe «API-Schlüssel»)
-- `secret-tool` (Paket `libsecret`) und ein Schlüsselbund wie KWallet oder GNOME Keyring; ohne sie wird der Schlüssel in einer Datei gespeichert
-- `xdg-open` für den Knopf «Nutzung bei Modal öffnen»
+- the Modal CLI, signed in
+- an API key (see “API key”)
+- `secret-tool` (package `libsecret`) and a keyring such as KWallet or GNOME Keyring; without them the key is saved in a file
+- `xdg-open` for the button “Open usage at Modal”
 
 Optional:
 
-| Variable | Bedeutung |
+| Variable | Meaning |
 |---|---|
-| `VLLM_API_KEY` | API-Schlüssel. Hat Vorrang vor dem gespeicherten. |
-| `DASHBOARD_USD_PER_HOUR` | Stundensatz für die Kostenschätzung. Hat Vorrang vor dem Satz aus `modal billing rates`. Ist beides nicht verfügbar, gilt 2.0. |
-| `DASHBOARD_USD_CREDITS` | Gratisguthaben pro Monat in USD, Standard 30. |
-| `DASHBOARD_PROJECT_DIR` | Datenordner mit `serve.py` und `models.json`. Ohne Angabe gilt `~/bloodmodels`, und nur dieser Ordner (siehe «Datenordner»). |
-| `LLM_CONTEXT` | Kontextgrösse in Tokens, eine positive ganze Zahl; mit etwas anderem wird nicht bereitgestellt. Ohne sie gilt der Wert des Modells in `models.json`. `serve.py` liest sie beim Bereitstellen; das Dashboard liest dieselbe Variable für «Verbindungen». Sie gilt für jedes Modell. Wurde mit einem anderen Wert bereitgestellt, muss er auch hier gesetzt sein. |
+| `VLLM_API_KEY` | API key. Takes precedence over the saved one. |
+| `DASHBOARD_USD_PER_HOUR` | Hourly rate for the cost estimate. Takes precedence over the rate from `modal billing rates`. If neither is available, 2.0 applies. |
+| `DASHBOARD_USD_CREDITS` | Free credit per month in USD, default 30. |
+| `DASHBOARD_PROJECT_DIR` | Data folder with `serve.py` and `models.json`. Without it `~/bloodmodels` applies, and only this folder (see “Data folder”). |
+| `LLM_CONTEXT` | Context size in tokens, a positive whole number; with anything else nothing is deployed. Without it the value of the model in `models.json` applies. `serve.py` reads it while deploying; the dashboard reads the same variable for “Connections”. It holds for every model. If you deployed with another value, it has to be set here too. |
 
-Der Wert von 131072 Tokens für `qwen4-35b` beruht auf einer Schätzung mit `llama-fit-params` (rund 26 von 48 GB Grafikspeicher). Auf der L40S gemessen ist er nicht.
+The value of 131072 tokens for `qwen4-35b` rests on an estimate with `llama-fit-params` (about 26 of 48 GB of graphics memory). It has not been measured on the L40S.
 
-Beim Bereitstellen und Herunterladen setzt das Dashboard `MODEL_ID` selbst auf das gewählte Modell; ein in der Umgebung gesetztes `MODEL_ID` zählt nicht. Im Terminal wählt `MODEL_ID=<id> modal deploy serve.py`, im Datenordner ausgeführt, ein anderes als das aktive Modell.
+While deploying and downloading, the dashboard sets `MODEL_ID` to the chosen model itself; a `MODEL_ID` from the environment does not count. In a terminal, `MODEL_ID=<id> modal deploy serve.py`, run in the data folder, picks another model than the active one.
 
-## Installieren
+## Installing
 
-Im Repo (dort, wo `install.sh` liegt):
+In the repo (where `install.sh` is):
 
 ```sh
 ./install.sh
 ```
 
-Danach startet die App mit `bloodmodels` oder im Anwendungsmenü über «BloodModels». 
+Then the app starts with `bloodmodels` or from the application menu as “BloodModels”.
 
-Das Skript prüft die Voraussetzungen und sagt, was fehlt und wie du es bekommst. Es ruft weder `sudo` noch Modal auf und installiert keine Systempakete. Es baut das Programm in `dashboard/`, richtet den Datenordner ein und legt an:
+The script checks the requirements and says what is missing and how to get it. It calls neither `sudo` nor Modal and installs no system packages. It builds the program in `dashboard/`, sets up the data folder and creates:
 
-- `~/.local/bin/bloodmodels`: ein Startskript
-- `~/.local/share/applications/bloodmodels.desktop` (oder unter `$XDG_DATA_HOME`): der Menüeintrag
-- `~/.local/share/icons/hicolor/scalable/apps/bloodmodels.svg` (ebenso): das Symbol, falls das Repo `assets/bloodmodels.svg` enthält
+- `~/.local/bin/bloodmodels`: a start script
+- `~/.local/share/applications/bloodmodels.desktop` (or under `$XDG_DATA_HOME`): the menu entry
+- `~/.local/share/icons/hicolor/scalable/apps/bloodmodels.svg` (likewise): the icon, if the repo holds `assets/bloodmodels.svg`
 
-Die App braucht weiterhin das Programm im Repo: führe das Skript im Hauptordner aus, nicht in einem Git-Worktree, und nach dem Verschieben des Repos nochmals.
+The app still needs the program in the repo: run the script in the main folder, not in a Git worktree, and again after moving the repo.
 
-Ist `~/.local/bin` nicht im PATH, einmal in fish ausführen:
+If `~/.local/bin` is not in PATH, run once in fish:
 
 ```sh
 fish_add_path ~/.local/bin
 ```
 
-Beim Start aus dem Menü gelten Variablen nicht, die nur deine Shell setzt (etwa `VLLM_API_KEY`, `LLM_CONTEXT`, `HF_TOKEN`). Den API-Schlüssel richtest du darum besser unter «Einstellungen» ein.
+A start from the menu does not see variables that only your shell sets (such as `VLLM_API_KEY`, `LLM_CONTEXT`, `HF_TOKEN`). So better set up the API key under “Settings”.
 
-### Datenordner
+### Data folder
 
-Im Datenordner liegen `serve.py` und `models.json` mit deinen Modellen. Er ist vom Repo getrennt: was du in der App hinzufügst, landet nie im Repo. Standard ist `~/bloodmodels`. Einen anderen wählst du beim Installieren, mit einem absoluten Pfad ausserhalb des Repos:
+The data folder holds `serve.py` and `models.json` with your models. It is separate from the repo: what you add in the app never ends up in the repo. The default is `~/bloodmodels`. Choose another one while installing, with an absolute path outside the repo:
 
 ```sh
-env DASHBOARD_PROJECT_DIR=$HOME/anderer-ordner ./install.sh
+env DASHBOARD_PROJECT_DIR=$HOME/other-folder ./install.sh
 ```
 
-Das Skript merkt sich den Ordner im Startskript; spätere Aufrufe ohne die Variable verwenden ihn wieder. Eine beim Start der App gesetzte `DASHBOARD_PROJECT_DIR` hat Vorrang.
+The script remembers the folder in the start script; later runs without the variable use it again. A `DASHBOARD_PROJECT_DIR` set when the app starts takes precedence.
 
-Im Terminal führst du Modal im Datenordner aus:
+In a terminal, run Modal in the data folder:
 
 ```sh
 cd ~/bloodmodels
@@ -87,164 +89,164 @@ modal deploy serve.py
 modal run serve.py::download
 ```
 
-### Nochmals ausführen
+### Running it again
 
-Du kannst `./install.sh` jederzeit nochmals ausführen, etwa nach `git pull`:
+You can run `./install.sh` again at any time, for example after `git pull`:
 
-- Das Programm wird neu gebaut, Startskript, Menüeintrag und Symbol werden neu geschrieben.
-- `serve.py` im Datenordner wird auf den Stand des Repos gebracht. War es anders, bleibt die bisherige Fassung als `serve.py.bak` erhalten (weitere als `serve.py.bak2` und so fort; keine wird überschrieben). Eigene Änderungen an `serve.py` musst du also von dort zurückholen.
-- `models.json` wird nur aus dem Repo übernommen, wenn der Datenordner noch keine hat. Danach wird sie nie überschrieben, auch wenn sie fehlerhaft ist. Wählst du später einen anderen Datenordner, ziehen deine Modelle nicht mit: kopiere `models.json` selbst hinüber.
-- Dateien, die nicht von `install.sh` stammen (auch ein fremdes `serve.py`), werden nicht überschrieben; das Skript bricht dann ab, bevor es etwas ändert.
-- Die Dateien früherer Fassungen (`~/.local/bin/bloodcloud` samt Menüeintrag und Symbol, `~/.local/bin/modal-app`, `applications/modal-app.desktop` samt Symbol, davor `modell-dashboard`) werden entfernt, sofern sie von deren `install.sh` stammen.
+- The program is built again; start script, menu entry and icon are written again.
+- `serve.py` in the data folder is brought to the state of the repo. If it differed, the previous one is kept as `serve.py.bak` (further ones as `serve.py.bak2` and so on; none is overwritten). So take your own changes to `serve.py` back from there.
+- `models.json` is taken from the repo only while the data folder has none. After that it is never overwritten, also when it is broken. If you choose another data folder later, your models do not move along: copy `models.json` there yourself.
+- Files that do not come from `install.sh` (also a foreign `serve.py`) are not overwritten; the script then stops before it changes anything.
+- The files of earlier versions (`~/.local/bin/bloodcloud` with menu entry and icon, `~/.local/bin/modal-app`, `applications/modal-app.desktop` with icon, before that `modell-dashboard`) are removed if they come from their `install.sh`.
 
-### Deinstallieren
+### Uninstalling
 
-`~/.local/bin/bloodmodels`, `applications/bloodmodels.desktop` und das Symbol löschen. Der Datenordner enthält deine Modelle: lösche ihn nur, wenn du sie nicht mehr brauchst.
+Delete `~/.local/bin/bloodmodels`, `applications/bloodmodels.desktop` and the icon. The data folder holds your models: delete it only if you no longer need them.
 
-## Bauen und starten
+## Building and starting
 
-Von Hand, ohne Installation, im Ordner `dashboard`:
+By hand, without installing, in the folder `dashboard`:
 
 ```sh
-blood pkg fetch   # nur beim ersten Mal
+blood pkg fetch   # the first time only
 blood build -o bloodmodels
 ./bloodmodels
 ```
 
-Ohne `DASHBOARD_PROJECT_DIR` verwendet auch dieses Programm `~/bloodmodels`; dort müssen `serve.py` und `models.json` liegen. Ein anderer Ordner: `env DASHBOARD_PROJECT_DIR=/pfad ./bloodmodels`. Zeigt die Variable ins Repo, schreibt die App dorthin.
+Without `DASHBOARD_PROJECT_DIR` this program uses `~/bloodmodels` too; `serve.py` and `models.json` have to be there. Another folder: `env DASHBOARD_PROJECT_DIR=/path ./bloodmodels`. If the variable points into the repo, the app writes there.
 
-## Modelle
+## Models
 
-Die Seite «Modelle» zeigt die Liste aus `models.json` im Datenordner: Name, GPU mit Stundenpreis (samt Speicher und CPU, sobald Modal die Tarife genannt hat), Zustand, Dateien im Speicher und die Markierung «aktiv». Das aktive Modell ist das, mit dem der Chat spricht und auf das sich Seitenleiste und «Verbindungen» beziehen.
+The page “Models” shows the list from `models.json` in the data folder: name, GPU with hourly price (with memory and CPU once Modal has named its rates), state, files in storage and the mark “active”. The active model is the one the chat talks to and that the side bar and “Connections” refer to.
 
-| Knopf | Wirkung |
+| Button | Effect |
 |---|---|
-| Aktivieren | das Fenster wechselt zu diesem Modell. Ein laufender Server des vorherigen läuft weiter und kostet Geld |
-| Herunterladen / Erneut herunterladen / Download abbrechen | lädt die Dateien von Hugging Face in das Volume `modelle`, eines aufs Mal. Erneut geht es immer; was schon richtig da ist, wird nicht nochmals übertragen |
-| Bereitstellen / Bereitstellen abbrechen | `modal deploy` für dieses Modell, auch erneut; nach Änderungen nötig |
-| Starten | macht das Modell zuerst aktiv und weckt den Server. Kostet Geld |
-| Stoppen | beendet die laufenden Container dieses Modells |
-| Bearbeiten | Name, Repo, Revision, Dateien, GPU, Kontext, Abschaltzeit |
-| Entfernen | nimmt das Modell nach einer Rückfrage aus der Liste. Heruntergeladene Dateien bleiben im Volume; das Dashboard löscht dort nie etwas. Eine bereitgestellte App bleibt bei Modal (beenden: `modal app stop <app>`) |
+| Activate | the window switches to this model. A running server of the previous one keeps running and costs money |
+| Download / Download again / Cancel download | loads the files from Hugging Face into the volume `modelle`, one model at a time. Again is always possible; what is there already is not transferred again |
+| Deploy / Cancel deploying | `modal deploy` for this model, also again; needed after changes |
+| Start | makes the model active first and wakes the server. Costs money |
+| Stop | ends the running containers of this model |
+| Edit | name, repo, revision, files, GPU, context, idle time |
+| Remove | takes the model off the list after asking. Downloaded files stay in the volume; the dashboard never deletes anything there. A deployed app stays at Modal (to end it: `modal app stop <app>`) |
 
-Was gerade nicht geht, steht mit dem Grund unter den Knöpfen. Laufen mehrere Modelle, zeigt jede Seite für die nicht aktiven eine Zeile mit «Stoppen»; «Status» und «Verbrauch & Guthaben» führen alle laufenden mit geschätzten Kosten auf.
+What is not possible just now is said, with the reason, below the buttons. If several models run, every page shows a line with “Stop” for the ones that are not active; “Status” and “Usage & credit” list all running ones with estimated cost.
 
-**Herkunft der Dateien:** Beim Herunterladen vermerkt die Bibliothek von Hugging Face neben jeder Datei im Volume den Commit. Das Dashboard liest diesen Vermerk und warnt, wenn er nicht zur Revision des Modells passt oder fehlt. Nach einer Änderung von Repo oder Revision also «Erneut herunterladen»; sonst verwendet der Server weiter die alten Dateien.
+**Where the files come from:** While downloading, the Hugging Face library notes the commit beside each file in the volume. The dashboard reads that note and warns when it does not fit the revision of the model or is missing. So after changing the repo or revision use “Download again”; otherwise the server keeps using the old files.
 
-**Bereitgestellt und eingetragen:** Das Dashboard merkt sich in `~/.config/bloodmodels/apps.json` (oder unter `$XDG_CONFIG_HOME`), mit welchen Dateien, GPU, Kontext und Abschaltzeit es jede App zuletzt bereitgestellt hat, und zeigt auch nach einem Neustart an, wenn ein erneutes Bereitstellen nötig ist. Schlüssel und Token stehen dort nicht. Weiss es das nicht, etwa nach dem Bereitstellen im Terminal, sagt die Karte das. Hat das Dashboard eine App einmal selbst bereitgestellt, bemerkt es ein späteres Bereitstellen im Terminal mit anderen Angaben nicht.
+**Deployed and entered:** The dashboard remembers in `~/.config/bloodmodels/apps.json` (or under `$XDG_CONFIG_HOME`) with which files, GPU, context and idle time it last deployed each app, and shows also after a restart when deploying again is needed. No keys or tokens are stored there. If it does not know, for example after a deploy in a terminal, the card says so. Once the dashboard has deployed an app itself, it does not notice a later deploy with other values made in a terminal.
 
-**Entfernte Modelle:** Ist die App eines entfernten Modells noch bereitgestellt, behält das Dashboard sie im Auge, auch nach einem Neustart. Weckt sie jemand, erscheint sie mit «Stoppen», bis sie endet. Entfernen lässt sich ein Modell erst, wenn sicher nichts mehr läuft: nicht kurz nach einem Weckversuch und erst 5 Minuten nach einem «Stoppen».
+**Removed models:** If the app of a removed model is still deployed, the dashboard keeps an eye on it, also after a restart. If somebody wakes it, it appears with “Stop” until it ends. A model can only be removed once it is certain that nothing runs: not shortly after an attempt to wake it and only 5 minutes after a “Stop”.
 
-**`models.json`:** Fehlt die Datei plötzlich, ändert das Dashboard nichts, statt eine neue Liste anzulegen. Wurde ein Modell anderswo geändert, während hier das Formular offen war, wird nicht gespeichert. Eine Sperre zwischen mehreren Fenstern gibt es nicht: Speichern zwei im selben Augenblick, gilt die letzte Änderung.
+**`models.json`:** If the file is suddenly missing, the dashboard changes nothing instead of creating a new list. If a model was changed elsewhere while the form was open here, nothing is saved. There is no lock between several windows: if two save at the same moment, the last change wins.
 
-**Hinzufügen:** bei Hugging Face suchen oder die Adresse eines Repos einfügen und eine GGUF-Datei wählen, einen Vorschlag übernehmen oder alles von Hand eingeben. Bei geteilten Modellen genügt ein Teil oder ein Muster wie `name-*-of-00004.gguf`. Vorgewählt ist die günstigste GPU, auf die Modell und Kontext schon nach der tiefen Schätzung mit Reserve passen; kostet eine sicher passende höchstens das 1,3-Fache, ist es diese. Ohne bekannte Preise gilt die Reihenfolge von günstig nach teuer. Eine knappe Wahl ist mit «knapp» markiert, samt Aufpreis zur günstigsten sicher passenden GPU. Beim Bearbeiten bleibt die GPU, bis du sie änderst («Vorschlag wählen»); eine geänderte steht vor dem Speichern mit altem und neuem Preis da. Passt es auf keine, ist auch keine vorgewählt. Die Angabe, ob etwas passt, ist aus Dateigrösse und Kontext geschätzt, nicht gemessen.
+**Adding:** search on Hugging Face or paste the address of a repo and choose a GGUF file, take a suggestion or enter everything by hand. For split models one part or a pattern such as `name-*-of-00004.gguf` is enough. Preselected is the cheapest GPU that model and context fit on even by the low estimate with a margin; if one that fits safely costs at most 1.3 times as much, it is that one. Without known prices the order from cheap to expensive applies. A tight choice is marked “tight”, with the extra price of the cheapest GPU that fits safely. While editing, the GPU stays until you change it (“Choose suggestion”); a changed one is shown with the old and new price before saving. If the model fits none, none is preselected. Whether something fits is estimated from file size and context, not measured.
 
-**Token für Hugging Face:** nur für geschützte oder private Repos, deren Bedingungen du auf huggingface.co angenommen hast. Eingetippt bleibt es nur im Speicher, bis das Fenster geschlossen oder «Entfernen» gedrückt wird; sonst gilt `HF_TOKEN`. Die Eingabe ist beim Tippen lesbar. Beim Herunterladen geht es nur an den Download, nicht an die bereitgestellte App.
+**Hugging Face token:** only for gated or private repos whose terms you have accepted on huggingface.co. A typed token stays in memory only, until the window is closed or “Remove” is pressed; otherwise `HF_TOKEN` applies. The input is readable while typing. While downloading it only goes to the download, not to the deployed app.
 
-**Eine App pro Modell:** Jedes Modell hat eine eigene Modal-App mit eigener Adresse, statt dass eine App umgeschaltet wird. So bleiben Modelle unabhängig bereitgestellt, und ein Wechsel braucht kein erneutes Bereitstellen. Dafür können mehrere gleichzeitig laufen und Geld kosten.
+**One app per model:** Every model has its own Modal app with its own address, instead of one app being switched over. So models stay deployed independently and switching needs no new deploy. In return, several can run at the same time and cost money.
 
-## API-Schlüssel
+## API key
 
-Geprüft wird der Schlüssel allein von Modal; der Server selbst hat keinen und braucht kein Modal-Secret. Das Dashboard nimmt den ersten, den es findet:
+Only Modal checks the key; the server itself has none and needs no Modal secret. The dashboard takes the first one it finds:
 
-1. die Umgebungsvariable `VLLM_API_KEY`
-2. den Schlüsselbund des Systems
-3. die Datei `~/.config/bloodmodels/key` (oder unter `$XDG_CONFIG_HOME`), die nur du lesen kannst. Sie entsteht nur, wenn der Schlüsselbund nicht erreichbar oder gesperrt ist, und wandert von selbst in den Schlüsselbund, sobald er es nicht mehr ist. Lag dort ein anderer Schlüssel, kommt dieser zu den vorherigen. Vor jeder Änderung prüft das Dashboard mit einem Probeeintrag, ob der Schlüsselbund wirklich offen ist; er fragt dann vielleicht nach dem Passwort.
+1. the environment variable `VLLM_API_KEY`
+2. the system keyring
+3. the file `~/.config/bloodmodels/key` (or under `$XDG_CONFIG_HOME`), which only you can read. It is created only when the keyring cannot be reached or is locked, and moves into the keyring by itself once that is no longer so. If the keyring held another key, that one joins the previous ones. Before every change the dashboard checks with a trial entry whether the keyring is really open; it may then ask for the password.
 
-Der Schlüssel ist ein **Proxy-Token** deines Modal-Workspace. Modal weist jede Anfrage ohne ihn ab, bevor ein Container startet. So erzeugst du ihn:
+The key is a **proxy token** of your Modal workspace. Modal turns down every request without it before a container starts. Create it like this:
 
 ```sh
 modal workspace proxy-tokens create --name bloodmodels
 ```
 
-Gib beide Teile mit einem Punkt verbunden ein: `wk-….ws-…`. Das Geheimnis zeigt Modal nur beim Erzeugen. Danach einmal für die Umgebung freigeben, sonst antwortet Modal mit 401: `modal workspace proxy-tokens allow wk-… main`. Sperren kannst du ihn nur bei Modal (`modal workspace proxy-tokens delete`).
+Enter both parts joined by a dot: `wk-….ws-…`. Modal shows the secret only when it is created. Then allow it for the environment once, otherwise Modal answers with 401: `modal workspace proxy-tokens allow wk-… main`. You can only revoke it at Modal (`modal workspace proxy-tokens delete`).
 
-**Wer schon bereitgestellt hat:** Alte Bereitstellungen bleiben offen, bis du jedes Modell neu bereitstellst oder seine App stoppst (`modal app stop <app>`). Gib zuerst den Token ein und stelle dann neu bereit.
+**If you have deployed before:** Old deployments stay open until you deploy each model again or stop its app (`modal app stop <app>`). Enter the token first and then deploy again.
 
-Eingerichtet wird er unter «Einstellungen»: eintippen und «Übernehmen» (die Eingabe ist beim Tippen lesbar). «Anzeigen» zeigt ihn höchstens eine Minute lang, «Kopieren» legt ihn in die Zwischenablage. «Neu einlesen» fragt den Schlüsselbund nochmals, etwa nach dem Entsperren. «Schlüssel hier entfernen» löscht die gespeicherten Schlüssel auf diesem Rechner, nicht den bei Modal. Ist der Schlüsselbund dabei nicht erreichbar, meldet das Fenster, dass dort noch ein Schlüssel liegen kann. Fehlt der Schlüssel oder lehnt ihn der Server ab, führt auf jeder anderen Seite ein Knopf dorthin. Was einen Schlüssel ersetzt oder die gespeicherten löscht, muss ein zweites Mal bestätigt werden.
+It is set up under “Settings”: type it and press “Apply” (the input is readable while typing). “Show” shows it for a minute at most, “Copy” puts it on the clipboard. “Reload” asks the keyring again, for example after unlocking it. “Remove key here” deletes the saved keys on this computer, not the one at Modal. If the keyring cannot be reached then, the window says that a key may still be there. If the key is missing or the server refuses it, a button on every other page leads there. Whatever replaces a key or deletes the saved ones has to be confirmed a second time.
 
-Ein neuer Schlüssel ist zuerst nur vorgemerkt; der bisherige bleibt in Gebrauch, bis du «Diesen Schlüssel verwenden» drückst. Der ersetzte Schlüssel kommt zu den «vorherigen», ebenso ein vorgemerkter, den ein neuer ablöst. «Wieder verwenden» tauscht einen davon mit dem jetzigen. Vorherige Schlüssel bleiben, bis du sie einzeln oder mit «Schlüssel hier entfernen» löschst. Das Dashboard überschreibt nie einen gespeicherten Schlüssel, der nicht noch an einer anderen Stelle gespeichert ist.
+A new key is only noted at first; the present one stays in use until you press “Use this key”. The replaced key joins the previous ones, as does a noted one that a newer one supersedes. “Use again” swaps one of them with the present one. Previous keys stay until you delete them one by one or with “Remove key here”. The dashboard never overwrites a saved key that is not stored in another place too.
 
-Gut zu wissen:
+Good to know:
 
-- Mehrere Dashboard-Fenster können sich die Schlüssel teilen. Ändern kann sie immer nur eines aufs Mal; hat ein anderes sie inzwischen geändert, liest das Fenster sie neu ein und führt nichts aus.
-- Ob der Schlüssel stimmt, zeigt erst eine Chat-Antwort.
-- Ist `VLLM_API_KEY` gesetzt, wird ein gespeicherter Schlüssel hier erst benutzt, wenn die Variable entfernt und das Dashboard neu gestartet ist.
+- Several dashboard windows can share the keys. Only one can change them at a time; if another one has changed them in the meantime, the window reads them again and does nothing.
+- Only a chat answer shows whether the key is right.
+- If `VLLM_API_KEY` is set, a key saved here is used only after the variable is removed and the dashboard restarted.
 
-## Verbindungen
+## Connections
 
-Je eine Karte für OpenCode, Claude Code und OpenAI-kompatible Programme. Sie zeigt den Zustand (nicht installiert, nicht verbunden, verbunden mit einem Modell, veraltet, fremde Datei im Weg), den eigenen Befehl und, falls eine Aktion nicht geht, den Grund. Agent-Werkzeuge halten den Server wach und kosten Geld, solange sie arbeiten.
+One card each for OpenCode, Claude Code and OpenAI-compatible programs. It shows the state (not installed, not connected, connected to a model, out of date, a foreign file in the way), its own command and, if an action is not possible, the reason. Agent tools keep the server awake and cost money while they work.
 
-- **«Verbinden»** zeigt zuerst eine Vorschau: jede Datei, ob sie neu angelegt, geändert oder gelöscht wird, den Text, der dazukommt und wegfällt, den Ort der Sicherung und Warnungen. Geschrieben wird erst mit «Jetzt ändern»; «Abbrechen» ändert nichts. Hat sich seit der Vorschau eine Datei oder das Modell geändert, wird nichts geschrieben und eine neue Vorschau gezeigt. Nach einem Modellwechsel steht die Karte auf «Veraltet»: nochmals verbinden.
-- **«Testen»** startet den installierten Befehl und schickt eine echte Anfrage («Antworte nur mit OK»): bei OpenCode und Claude Code das Programm selbst, beim Befehl für OpenAI-kompatible Programme die App, mit den Werten, die der Befehl setzt. **Sie weckt den Server und kostet Geld.** Ist der Server nicht bereit, wird er zuerst gestartet. Der Test läuft in einem leeren Ordner, höchstens 10 Minuten, und lässt sich abbrechen; ein gestarteter Server läuft dann weiter. Angezeigt wird das Ende der Antwort oder des Fehlers. «Testen» geht erst, wenn die Verbindung zum aktiven Modell passt und ein Schlüssel gespeichert oder `VLLM_API_KEY` gesetzt ist.
-- **«Trennen»** entfernt nach derselben Vorschau nur, was das Dashboard angelegt hat: seine Skripte, bei OpenCode seinen Eintrag und die Änderung am Menüeintrag von OpenCode Desktop. Spätere eigene Änderungen an der Konfiguration bleiben. Eine Datei, in der sonst nichts steht, wird gelöscht.
+- **“Connect”** shows a preview first: every file, whether it is created, changed or deleted, the text that comes in and goes, the place of the backup and warnings. Only “Change now” writes; “Cancel” changes nothing. If a file or the model has changed since the preview, nothing is written and a new preview is shown. After switching models the card says “Out of date”: connect again.
+- **“Test”** starts the installed command and sends a real request (“Reply with only OK”): for OpenCode and Claude Code the program itself, for the command for OpenAI-compatible programs the app, with the values the command sets. **It wakes the server and costs money.** If the server is not ready, it is started first. The test runs in an empty folder, for 10 minutes at most, and can be cancelled; a server that was started keeps running. The end of the answer or of the error is shown. “Test” only works when the connection fits the active model and a key is saved or `VLLM_API_KEY` is set.
+- **“Disconnect”** removes, after the same preview, only what the dashboard has created: its scripts, for OpenCode its entry and the change to the menu entry of OpenCode Desktop. Your own later changes to the configuration stay. A file that holds nothing else is deleted.
 
-Geschrieben werden nur diese Dateien:
+Only these files are written:
 
-| Programm | Datei | Aufruf |
+| Program | File | Call |
 |---|---|---|
-| OpenCode | `~/.local/bin/opencode-modal`, dazu der Provider `modal-dashboard` in `~/.config/opencode/opencode.jsonc` (falls vorhanden) oder `opencode.json`; mit OpenCode Desktop auch `~/.local/bin/opencode-desktop-modal` und die `Exec`-Zeilen in `~/.local/share/applications/opencode-desktop.desktop` bzw. `ai.opencode.desktop.desktop` | `opencode-modal`; es startet mit `modal-dashboard/<Kennung>`, das Standardmodell bleibt. «Testen» benutzt die eigenen OpenCode-Einstellungen, speichert eine Sitzung und kann Anfragen wiederholen |
-| Claude Code (inoffiziell) | `~/.local/bin/claude-modal` | `claude-modal`; eigenes Konfigurationsverzeichnis `~/.config/bloodmodels/claude`, `~/.claude` bleibt unberührt |
-| OpenAI-kompatibel | `~/.local/bin/modal-openai` | `modal-openai PROGRAMM [ARGUMENTE]` setzt `OPENAI_BASE_URL`, `OPENAI_API_KEY` und `OPENAI_MODEL` |
+| OpenCode | `~/.local/bin/opencode-modal`, plus the provider `modal-dashboard` in `~/.config/opencode/opencode.jsonc` (if there is one) or `opencode.json`; with OpenCode Desktop also `~/.local/bin/opencode-desktop-modal` and the `Exec` lines in `~/.local/share/applications/opencode-desktop.desktop` or `ai.opencode.desktop.desktop` | `opencode-modal`; it starts with `modal-dashboard/<id>`, the default model stays. “Test” uses your own OpenCode settings, saves a session and may repeat requests |
+| Claude Code (unofficial) | `~/.local/bin/claude-modal` | `claude-modal`; its own configuration folder `~/.config/bloodmodels/claude`, `~/.claude` stays untouched |
+| OpenAI-compatible | `~/.local/bin/modal-openai` | `modal-openai PROGRAM [ARGUMENTS]` sets `OPENAI_BASE_URL`, `OPENAI_API_KEY` and `OPENAI_MODEL` |
 
-Vor jeder Änderung an der OpenCode-Konfiguration und am Menüeintrag entsteht daneben eine Sicherung `<Name>.modal-backup-<Zeit>` (nur für dich lesbar). Gleichnamige Dateien und Einträge, die nicht vom Dashboard stammen, werden nie geändert. Der Schlüssel steht in keiner dieser Dateien: Die Skripte holen ihn beim Start aus `VLLM_API_KEY`, sonst aus dem Schlüsselbund oder der Schlüsseldatei. Liegt `~/.local/bin` nicht im `PATH`, warnt die Karte.
+Before every change to the OpenCode configuration and the menu entry, a backup `<name>.bloodmodels-backup-<time>` is made beside it (readable by you only). Files and entries of the same name that do not come from the dashboard are never changed. The key is in none of these files: the scripts fetch it when they start, from `VLLM_API_KEY`, else from the keyring or the key file. If `~/.local/bin` is not in `PATH`, the card warns.
 
-**Denkstufe in OpenCode:** Zur Auswahl stehen `low`, `medium`, `high` und `xhigh`. `medium` sendet `high`, weil das Modell keine mittlere Stufe kennt.
+**Reasoning level in OpenCode:** You can choose `low`, `medium`, `high` and `xhigh`. `medium` sends `high`, because the model has no medium level.
 
-**OpenCode Desktop:** Ein Start aus dem Anwendungsmenü kennt `VLLM_API_KEY` nicht. Gibt es in `~/.local/share/applications` (oder unter `$XDG_DATA_HOME`) `opencode-desktop.desktop` oder `ai.opencode.desktop.desktop`, legt «Verbinden» das Skript `~/.local/bin/opencode-desktop-modal` an und setzt es in den `Exec`-Zeilen vor den bisherigen Befehl; die bisherige Zeile steht als Kommentar darüber, und die Datei wird vorher gesichert. «Trennen» stellt sie Byte für Byte wieder her. Eine von Hand geänderte `Exec`-Zeile wird nicht überschrieben. Fehlt nur die Kommentarzeile (KDE entfernt Kommentare beim Speichern), nimmt «Trennen» das Skript trotzdem aus der Zeile. Findet «Trennen» keinen Menüeintrag zum Zurücksetzen, bleibt das Skript liegen. Ohne Menüeintrag fällt dieser Schritt weg; systemweite Einträge werden nicht angerührt.
+**OpenCode Desktop:** A start from the application menu does not know `VLLM_API_KEY`. If there is `opencode-desktop.desktop` or `ai.opencode.desktop.desktop` in `~/.local/share/applications` (or under `$XDG_DATA_HOME`), “Connect” creates the script `~/.local/bin/opencode-desktop-modal` and puts it in front of the command in the `Exec` lines; the previous line is kept above as a comment, and the file is backed up first. “Disconnect” restores it byte for byte. An `Exec` line changed by hand is not overwritten. If only the comment line is missing (KDE removes comments when saving), “Disconnect” still takes the script out of the line. If “Disconnect” finds no menu entry to restore, the script stays. Without a menu entry this step is left out; system-wide entries are not touched.
 
-Nach «Verbinden» und «Trennen» OpenCode Desktop vollständig beenden und neu starten. Das Skript startet die App immer. Ohne Schlüssel erscheint eine Meldung. Läuft der Hintergrunddienst `opencode-cli serve --service` noch ohne den aktuellen Schlüssel, beendet das Skript ihn nur, wenn kein anderer Prozess von dir «opencode» im Namen oder in der Befehlszeile trägt (der Einhänge-Prozess des AppImage zählt nicht); andernfalls bittet es dich, OpenCode vollständig zu beenden (auch in Terminals). Das kann auch an einem unbeteiligten Programm liegen, etwa einem Editor mit einer Datei, deren Name «opencode» enthält.
+After “Connect” and “Disconnect”, quit OpenCode Desktop completely and start it again. The script always starts the app. Without a key a message appears. If the background service `opencode-cli serve --service` still runs without the present key, the script ends it only when no other process of yours has “opencode” in its name or command line (the mount process of the AppImage does not count); otherwise it asks you to quit OpenCode completely (in terminals too). The cause can also be an unrelated program, such as an editor with a file whose name contains “opencode”.
 
-Claude Code installierst du mit `paru -S claude-code`. Anthropic unterstützt keine anderen Modelle als Claude.
+Install Claude Code with `paru -S claude-code`. Anthropic does not support models other than Claude.
 
-## Netzwerk
+## Network
 
-Die App fragt Hugging Face und die Modellserver selbst, mit TLS aus Blood (AWS-LC, ins Programm gebaut).
+The app asks Hugging Face and the model servers itself, with TLS from Blood (AWS-LC, built into the program).
 
-- Nur TLS 1.3. Zertifikat und Rechnername werden gegen die Zertifikate des Systems geprüft; abschalten lässt sich das nicht.
-- Ohne TLS geht nichts hinaus, ausser an 127.0.0.1.
-- Kein Proxy: `HTTPS_PROXY` und die Einstellungen des Systems werden nicht gelesen.
-- Weiterleitungen folgt die App nur innerhalb der Schnittstelle von huggingface.co. Das Token für Hugging Face geht nur an huggingface.co, der API-Schlüssel nur an den Modellserver.
-- Eine Nachricht wird nicht von selbst ein zweites Mal gesendet, ausser der Server meldet, dass er noch lädt (HTTP 503).
-- Die Auflösung eines Namens und der Aufbau einer Verbindung lassen sich nicht unterbrechen. Wird das Fenster gerade dann geschlossen, kann das Beenden bis zum Ende dieses Schritts dauern (die Verbindung höchstens 20 Sekunden).
+- TLS 1.3 only. Certificate and host name are checked against the certificates of the system; this cannot be switched off.
+- Nothing goes out without TLS, except to 127.0.0.1.
+- No proxy: `HTTPS_PROXY` and the settings of the system are not read.
+- The app follows redirects only within the API of huggingface.co. The Hugging Face token only goes to huggingface.co, the API key only to the model server.
+- A message is not sent a second time by itself, unless the server reports that it is still loading (HTTP 503).
+- Resolving a name and setting up a connection cannot be interrupted. If the window is closed just then, ending the app can take until that step is done (20 seconds at most for the connection).
 
-## Gut zu wissen
+## Good to know
 
-Was Geld kostet:
+What costs money:
 
-- **Jede Anfrage an den Server weckt ihn und kostet Geld.** Das gilt für jede Chat-Nachricht und für «Starten».
-- Das Laden eines Modells kann mehrere Minuten dauern. Solange steht oben, seit wann es läuft und was eine Stunde kostet.
-- «Starten» fragt wiederholt `/health` ab (jeweils etwa 5 Sekunden nach der letzten Antwort), bis der Server bereit ist, höchstens 15 Minuten lang.
-- **Das Schliessen des Fensters stoppt den Server nicht.** Läuft gerade ein «Stoppen», auch das eines einzelnen Containers, wird es für die bereits bekannten Container noch ausgeführt. Ein Container, der erst danach erscheint, wird nicht mehr gestoppt. Die ganze App wird dabei ebenfalls gestoppt, wenn das noch aussteht, wenn beim «Stoppen» ein Start oder eine Nachricht wartete, wenn eine abgebrochene oder unbeantwortete Nachricht den Server noch wecken könnte (auch noch in den 5 Minuten danach) oder wenn schon ein Container zurückgekommen war.
-- Läuft beim Schliessen ein Download, wird er wie mit Ctrl-C abgebrochen, damit er auch bei Modal endet. Das Beenden dauert dann bis zu fünf Sekunden. Schon fertig geladene Dateien können im Volume bleiben.
-- Ctrl-C (ebenso `kill` oder das Schliessen des Terminals) beendet die App sauber, wie das Schliessen des Fensters. Bei `kill -9` entfällt dieses Aufräumen.
-- «Stoppen» beendet die laufenden Container. Die App bleibt dabei auf Modal bereitgestellt und startet bei der nächsten Anfrage wieder.
-- **Kommt ein Container zurück, wird die ganze App gestoppt.** Erscheint während eines «Stoppens» oder in den 5 Minuten danach innert etwa 60 Sekunden nach einem angenommenen Stopp-Befehl ein neuer Container (etwa weil bei Modal noch Anfragen warten), führt die App `modal app stop` aus, mit der Kennung der bereitgestellten App, sonst mit ihrem Namen. Ein einzelnes spätes Wecken wird nur mit `modal container stop` beendet; kommt danach nochmals einer, auch erst später, folgt `modal app stop`. Dasselbe geschieht, wenn die Stopp-Befehle für die Container 60 Sekunden lang nur fehlschlagen. Laufen danach noch Container, werden sie wieder einzeln gestoppt. «Stoppen» bricht auch ein laufendes Bereitstellen dieser App ab, und ein neues Bereitstellen hebt die 5 Minuten auf. Danach steht «Nicht bereitgestellt», und «Bereitstellen» bringt die App zurück. Schlägt der Befehl fehl, steht der Fehler samt Befehl zum Selbermachen da, und er wird wiederholt. Container, deren Zuordnung unklar war, lösen das nie aus.
-- Läuft ein Container weiter, obwohl Modal den Stopp-Befehl angenommen hat, wiederholt die App den Befehl etwa alle 10 Sekunden, bis kein Container mehr aufgeführt ist. Nach 2 Minuten lässt sich das mit «Nicht mehr warten» beenden; der Server läuft dann möglicherweise weiter und kostet Geld. Schliesst du das Fenster vorher, wird er nur noch einmal gesendet.
-- Nach «Stoppen» wird 5 Minuten lang auch jeder neu erscheinende Container gestoppt, selbst wenn ihn ein anderer Client geweckt hat (siehe oben: kommt er wieder, die ganze App). Das gilt nur, solange die App läuft, und endet, sobald du hier «Starten» oder «Nicht mehr warten» drückst oder eine Nachricht sendest.
+- **Every request to the server wakes it and costs money.** That holds for every chat message and for “Start”.
+- Loading a model can take several minutes. Meanwhile the top shows how long it has been running and what an hour costs.
+- “Start” asks `/health` again and again (about 5 seconds after the last answer each time) until the server is ready, for 15 minutes at most.
+- **Closing the window does not stop the server.** If a “Stop” is under way, also of a single container, it is still carried out for the containers already known. A container that only appears afterwards is not stopped any more. The whole app is stopped too if that is still outstanding, if a start or a message was waiting at the time of “Stop”, if a cancelled or unanswered message could still wake the server (also within the 5 minutes after it) or if a container had already come back.
+- A download running while you close is cancelled as with Ctrl-C, so that it also ends at Modal. Ending the app then takes up to five seconds. Files that are already complete may stay in the volume.
+- Ctrl-C (likewise `kill` or closing the terminal) ends the app cleanly, like closing the window. With `kill -9` this cleanup does not happen.
+- “Stop” ends the running containers. The app stays deployed on Modal and starts again at the next request.
+- **If a container comes back, the whole app is stopped.** If a new container appears during a “Stop”, or within the 5 minutes after it within about 60 seconds of an accepted stop command (for example because requests are still waiting at Modal), the app runs `modal app stop`, with the id of the deployed app, else with its name. A single late wake-up is only ended with `modal container stop`; if another one comes after that, even later, `modal app stop` follows. The same happens if the stop commands for the containers only fail for 60 seconds. If containers still run afterwards, they are stopped one by one again. “Stop” also cancels a running deploy of this app, and a new deploy ends the 5 minutes. After that it says “Not deployed”, and “Deploy” brings the app back. If the command fails, the error is shown with the command to run yourself, and it is repeated. Containers whose owner was unclear never trigger this.
+- If a container keeps running although Modal has accepted the stop command, the app repeats the command about every 10 seconds until no container is listed any more. After 2 minutes you can end that with “Stop waiting”; the server may then keep running and cost money. If you close the window before, the command is sent only once more.
+- After “Stop”, every newly appearing container is stopped for 5 minutes, even if another client woke it (see above: if it comes again, the whole app). This only holds while the app runs, and ends as soon as you press “Start” or “Stop waiting” here or send a message.
 
-Anzeige:
+Display:
 
-- Der Status stammt aus `modal container list`, ergänzt durch die Antworten des Servers und dessen Log. «Unbekannt» heisst, dass die Liste noch nie abgefragt werden konnte.
-- «Wurde geweckt» heisst, dass eine Anfrage hinausging, aber noch kein Container aufgeführt ist. Es kann also noch einer starten und Geld kosten. Der Hinweis endet, sobald der Container erscheint, mit «Stoppen» oder nach 15 Minuten.
-- «Zuordnung unklar» heisst, dass Container unter dem Namen einer App laufen, Modal aber gerade nicht sagt, ob es der Server oder ein Download ist. Der Status ist dann «Unbekannt». «Stoppen» wird vorgemerkt und ausgeführt, sobald feststeht, dass es der Server ist; ein Download wird nie gestoppt. Schliesst du das Fenster vorher, wird nicht gestoppt. Von Hand geht es mit `modal container stop <id>`.
-- «Nicht bereitgestellt» heisst, dass `modal app list` keine bereitgestellte App des aktiven Modells zeigt. «Bereitstellen» führt dann im Datenordner `modal deploy serve.py` aus. Ein Bereitstellen im Terminal merkt die App innert etwa 30 Sekunden selbst. Bis dahin schickt sie nichts an den Server.
-- «Bereitstellen abbrechen» oder das Schliessen des Fensters beendet ein laufendes Bereitstellen. Ein laufender Server bleibt davon unberührt.
-- Schlägt «Starten» oder eine Nachricht fehl, steht der Grund oben auf jeder Seite in einem roten Feld, auf der Seite «Chat» klein in roter Schrift (bei einer Nachricht im Verlauf selbst).
-- Die Kosten der Sitzung sind eine Schätzung: Laufzeit der Container mal Stundensatz. Jeder Container zählt mit dem Satz der GPU, mit der die App bereitgestellt war, als er erschien; eine Änderung in der Liste ändert daran nichts. Zur Laufzeit zählt auch die Zeit, die ein Container schon vor dem Öffnen des Fensters lief; früher beendete Container fehlen. Auf der Seite «Status» steht, woher der Satz stammt.
-- Das Restguthaben ist berechnet (Gratisguthaben minus Verbrauch), weil Modal dafür keinen Befehl anbietet.
-- Die Abrechnungsdaten von Modal können verzögert sein.
-- Die GPU-Auslastung wird absichtlich nicht angezeigt.
+- The status comes from `modal container list`, completed by the answers of the server and its log. “Unknown” means that the list could never be read yet.
+- “Was woken” means that a request went out but no container is listed yet. So one may still start and cost money. The note ends when the container appears, with “Stop” or after 15 minutes.
+- Unclear ownership means that containers run under the name of an app, but Modal does not say just now whether it is the server or a download. The status is then “Unknown”. “Stop” is noted and carried out once it is certain that it is the server; a download is never stopped. If you close the window before, nothing is stopped. By hand: `modal container stop <id>`.
+- “Not deployed” means that `modal app list` shows no deployed app of the active model. “Deploy” then runs `modal deploy serve.py` in the data folder. The app notices a deploy in a terminal by itself within about 30 seconds. Until then it sends nothing to the server.
+- “Cancel deploying” or closing the window ends a running deploy. A running server is not affected.
+- If “Start” or a message fails, the reason is shown in a red box at the top of every page, and small in red on the page “Chat” (for a message, in the history itself).
+- The cost of the session is an estimate: running time of the containers times hourly rate. Every container counts with the rate of the GPU the app was deployed with when it appeared; a change in the list does not alter that. The running time includes the time a container ran before the window was opened; containers that ended earlier are missing. The page “Status” says where the rate comes from.
+- The credit left is calculated (free credit minus usage), because Modal offers no command for it.
+- Modal's billing data may be delayed.
+- GPU load is deliberately not shown.
 
 Chat:
 
-- Die Ansicht bleibt beim neuesten Text, auch während die Antwort wächst. Mit dem Mausrad nach oben bleibt sie stehen, wo du liest; ganz nach unten gescrollt oder mit «Zu den neuesten» folgt sie wieder, ebenso wenn an der gelesenen Stelle nichts mehr weiter unten steht (etwa in einem breiteren Fenster). Eine Bildlaufleiste und das Blättern mit der Tastatur gibt es nicht.
-- Die Antworten des Modells werden als Markdown formatiert, auch während sie erscheinen: Überschriften, fett und kursiv, Listen (auch nummerierte und verschachtelte), Zitate, Code und Codeblöcke, Tabellen. Ein noch offener Codeblock gilt schon als Codeblock, halb angekommene Markierungen werden zurückgehalten oder, bei Code und Fettschrift, vorläufig geschlossen; einzelne Sternchen bleiben stehen. Deine Nachrichten, der Gedankengang und Fehler bleiben Text, wie er ankommt.
-- Grenzen der Darstellung: Links sind nicht anklickbar (das Ziel steht grau dahinter, geladen wird nichts, auch keine Bilder), Text lässt sich nicht markieren oder kopieren, Code hat keine Syntaxfarben und keinen Hintergrund innerhalb einer Zeile, Durchgestrichenes ist grau, Zitate sind eingerückt und grau ohne Strich. Kursiv braucht die Schrift «Noto Sans»; fehlt sie, steht es aufrecht. Farbige Emojis und chinesische, japanische oder koreanische Zeichen erscheinen als leere Kästchen (`ui` hat unter Linux nur eine Ersatzschrift).
-- Fehler stehen klein und rot im Verlauf.
-- Die Antwort erscheint laufend. Denkt das Modell zuerst nach, steht darunter «Denkt nach …» mit der Wartezeit.
-- Der Gedankengang ist ein Zusatz und zuerst eingeklappt: «Gedankengang anzeigen» öffnet ihn für diese eine Antwort, über der Antwort, «Gedankengang ausblenden» schliesst ihn wieder, auch schon während das Modell nachdenkt. Offen bleibt er, bis du ihn schliesst oder «Neuer Chat» wählst. Passt das Gespräch nicht ganz ins Fenster, bleibt die Ansicht beim Öffnen und Schliessen stehen, wo sie ist, und der Text klappt nach unten auf; nur bei der Antwort, die gerade entsteht und der die Ansicht folgt, folgt sie weiter. Kam nur ein Gedankengang und keine Antwort, steht in der Blase «Keine Antwort erhalten.» Der Gedankengang wird bei späteren Nachrichten nicht mitgeschickt.
-- Bis zum ersten Zeichen zeigt das Fenster, wie lange es schon wartet. Lädt der Server das Modell noch (HTTP 503), wird die Nachricht etwa alle 5 Sekunden erneut versucht, höchstens 15 Minuten lang. Jeder Versuch ist eine Anfrage an den Server.
-- «Abbrechen» beendet die Anfrage; was schon da ist, bleibt stehen. Eine Nachricht, die noch auf die App-Liste wartet, kommt ins Eingabefeld zurück. «Abbrechen» stoppt den Server nicht.
-- Bricht die Antwort mit einem Fehler ab, bleibt das Angekommene stehen, und darunter steht der Grund. Eine Anfrage dauert höchstens 15 Minuten.
-- Jede Nachricht schickt das ganze Gespräch mit. Ein langes Gespräch kann die Kontextgrenze (bei `qwen4-35b` 131072 Tokens) überschreiten; der Server lehnt die Anfrage dann ab. Mit «Neuer Chat» beginnst du von vorn.
+- The view stays at the newest text, also while the answer grows. Scrolled up with the mouse wheel it stays where you read; scrolled to the bottom or with “To the newest” it follows again, also when there is nothing further below the place you read (for example in a wider window). There is no scroll bar and no scrolling with the keyboard.
+- Answers of the model are formatted as Markdown, also while they appear: headings, bold and italic, lists (also numbered and nested), quotes, code and code blocks, tables. A code block that is still open already counts as one, half-arrived marks are held back or, for code and bold, closed for the time being; single asterisks stay. Your messages, the reasoning and errors stay text as it arrives.
+- Limits of the display: links cannot be clicked (the target is shown in grey after them, nothing is loaded, also no images), text cannot be selected or copied, code has no syntax colours and no background within a line, struck-through text is grey, quotes are indented and grey without a bar. Italic needs the font “Noto Sans”; without it the text stands upright. Colour emojis and Chinese, Japanese or Korean characters appear as empty boxes (`ui` has only one fallback font on Linux).
+- Errors are small and red in the history.
+- The answer appears as it is written. If the model thinks first, “Thinking …” with the waiting time is shown below.
+- The reasoning is an extra and folded at first: “Show reasoning” opens it for this one answer, above the answer, “Hide reasoning” closes it again, also while the model is still thinking. It stays open until you close it or choose “New chat”. If the conversation does not fit into the window, the view stays where it is when opening and closing, and the text unfolds downwards; only for the answer being written that the view follows does it keep following. If only reasoning came and no answer, the bubble says “No answer received.” The reasoning is not sent along with later messages.
+- Until the first character, the window shows how long it has been waiting. If the server is still loading the model (HTTP 503), the message is tried again about every 5 seconds, for 15 minutes at most. Every try is a request to the server.
+- “Cancel” ends the request; what is there already stays. A message still waiting for the app list returns to the input field. “Cancel” does not stop the server.
+- If the answer breaks off with an error, what has arrived stays, with the reason below. A request takes 15 minutes at most.
+- Every message sends the whole conversation along. A long conversation can exceed the context limit (131072 tokens for `qwen4-35b`); the server then refuses the request. “New chat” starts over.
