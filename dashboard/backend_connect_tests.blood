@@ -429,7 +429,7 @@ test "connect: the key comes from the variable, the keyring or the file, in this
         connect_now(mut c, mut jobs, facts, .OpenCode)
         let _ = connect_step(mut c, mut jobs, facts, .Test { tool: .OpenCode })
         connect_wait(mut c, mut jobs, facts)
-        assert c.trial.phase == .Failed && c.trial.text.contains("Code 1") && c.trial.text.contains("Kein API-Schlüssel")
+        assert c.trial.phase == .Failed && c.trial.text.contains("Code 1") && c.trial.text.contains("No API key found")
         connect_put("$dir/home/.config/bloodmodels/key", "aus-der-datei\n")
         std.sys.Env.Test.set("VLLM_API_KEY", "aus-der-variable")
         // The test finds what the script will find later: not the variable of this window.
@@ -919,7 +919,7 @@ test "desktop: the script gives the app the key, and starts it without one too" 
         let said = menu_start(dir, wrapper, [])
         let log = connect_read("$dir/app-log")
         assert log.starts_with("arg:a b\narg:%U\n") && !log.contains("VLLM_API_KEY")
-        assert said.contains("Kein API-Schlüssel") && was_notified(dir, "Kein API-Schlüssel")
+        assert said.contains("No API key found") && was_notified(dir, "No API key found")
         assert !connect_has("$dir/pgrep-log")
 
         connect_put("$dir/home/.config/bloodmodels/key", "aus-der-datei\n")
@@ -976,8 +976,8 @@ test "desktop: only a background service without the key is ended, and only if n
             start_named(dir, "pid", SERVICE_LINE, ["VLLM_API_KEY=alt"], false)
             connect_put("$dir/service", connect_read("$dir/pid"))
             connect_put("$dir/$open", connect_read("$dir/other"))
-            assert menu_start(dir, wrapper, []).contains("vollständig beenden")
-            assert was_notified(dir, "vollständig beenden")
+            assert menu_start(dir, wrapper, []).contains("OpenCode completely")
+            assert was_notified(dir, "OpenCode completely")
             assert helper_runs("$dir/pid") && helper_runs("$dir/other")
             assert connect_has("$dir/app-log")
             assert (try std.sys.Fs.remove("$dir/$open")).is_ok()
@@ -1034,7 +1034,7 @@ test "desktop: whatever else looks like OpenCode keeps the service, the script's
             connect_put("$dir/service", connect_read("$dir/pid"))
             let unsure = argv.contains("-v")
             if unsure { let _ = (try std.sys.Fs.remove("$dir/lines")).ok() } else { connect_put("$dir/lines", "${connect_read("$dir/pid")}${connect_read("$dir/other")}") }
-            assert run_with(dir, argv.clone(), []).contains("vollständig beenden")
+            assert run_with(dir, argv.clone(), []).contains("OpenCode completely")
             assert helper_runs("$dir/pid") && helper_runs("$dir/other")
             end_sleeper(dir, "pid")
         }
@@ -1057,7 +1057,7 @@ test "desktop: whatever else looks like OpenCode keeps the service, the script's
         // A parent that is OpenCode itself, as when its shell tool starts the app: it counts.
         start_named(dir, "pid", SERVICE_LINE, [old.clone()], false)
         connect_put("$dir/service", connect_read("$dir/pid"))
-        assert run_with(dir, ["/bin/sh", "-c", "echo $$$$ >'$dir/family'; \"$$W\" '$dir/bin/app'; :"], ["W=$wrapper"]).contains("vollständig beenden")
+        assert run_with(dir, ["/bin/sh", "-c", "echo $$$$ >'$dir/family'; \"$$W\" '$dir/bin/app'; :"], ["W=$wrapper"]).contains("OpenCode completely")
         assert helper_runs("$dir/pid")
         end_sleeper(dir, "pid")
         end_sleeper(dir, "mount")
@@ -1073,7 +1073,7 @@ test "desktop: a process that no longer is the service is not ended" {
         connect_put("$dir/ring", CONNECT_KEY)
         start_sleeper(dir, "pid", ["VLLM_API_KEY=alt"], false)
         connect_put("$dir/service", connect_read("$dir/pid"))
-        assert menu_start(dir, wrapper, []).contains("liess sich nicht beenden")
+        assert menu_start(dir, wrapper, []).contains("could not be stopped")
         assert helper_runs("$dir/pid") && connect_has("$dir/app-log")
         end_sleeper(dir, "pid")
     }
@@ -1092,7 +1092,7 @@ test "desktop: a keyring or a notifier that hangs does not stop the app" {
         assert (try std.sys.Fs.remove("$dir/bin/notify-send")).is_ok()
         connect_program(dir, "notify-send", "/usr/bin/sleep 5\necho late >'$dir/notify-done'")
         let said = menu_start(dir, wrapper, [])
-        assert said.contains("Kein API-Schlüssel") && connect_has("$dir/app-log") && !connect_has("$dir/notify-done")
+        assert said.contains("No API key found") && connect_has("$dir/app-log") && !connect_has("$dir/notify-done")
         assert connect_read("$dir/timeout-log") == "-k 5 60 secret-tool lookup service modal-dashboard slot active\n"
         connect_put("$dir/home/.config/bloodmodels/key", "aus-der-datei\n")
         assert menu_start(dir, wrapper, []).is_empty()
