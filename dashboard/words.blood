@@ -893,7 +893,7 @@ pub fn Text.both(t: Text) -> (str, str) {
         .ModelIdBad => ("The identifier of the model contains characters that are not allowed.", "Die Kennung des Modells enthält unerlaubte Zeichen."),
         .AddressUnusable => ("The address of the server is unusable.", "Die Adresse des Servers ist unbrauchbar."),
         .AddressBad => ("The address of the server contains characters that are not allowed.", "Die Adresse des Servers enthält unerlaubte Zeichen."),
-        .ExecEdited => ("The Exec line below the marker line “# modal-dashboard, vorher:” was changed by hand. It is not overwritten.", "Die Exec-Zeile unter der Merkzeile «# modal-dashboard, vorher:» wurde von Hand geändert. Sie wird nicht überschrieben."),
+        .ExecEdited => ("The Exec line below the marker line “# modal-dashboard, before:” was changed by hand. It is not overwritten.", "Die Exec-Zeile unter der Merkzeile «# modal-dashboard, before:» wurde von Hand geändert. Sie wird nicht überschrieben."),
         .ExecUnmarked => ("An Exec line starts opencode-desktop-modal already, but the marker line with the earlier line is missing. It is left alone.", "Eine Exec-Zeile startet schon opencode-desktop-modal, aber die Merkzeile mit der bisherigen Zeile fehlt. Sie wird nicht angerührt."),
         .NoExecLine => ("There is no Exec line in it.", "Darin steht keine Exec-Zeile."),
         .CommentOpen => ("A comment is not closed.", "Ein Kommentar ist nicht abgeschlossen."),

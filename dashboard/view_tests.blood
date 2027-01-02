@@ -418,7 +418,7 @@ test "the user's bubbles stand on the right, the model's on the left, also in a 
         let model = rect(w, log().index(1).child("bubble"))
         assert model.x <= all.x + 1.0 && model.x + model.w < all.x + all.w - 40.0
         assert rect(w, log().index(0).child("bubble")).w < 200.0
-        // Errors and notices are plain lines: no bubble, no «Fehler» above them.
+        // Errors and notices are plain lines: no bubble, no “Error” above them.
         assert w.rect_of(log().index(3).child("error")).is_some()
         assert w.rect_of(log().index(3).child("bubble")).is_none()
         assert w.rect_of(log().index(4).child("notice")).is_some()
@@ -1016,7 +1016,7 @@ test "Stoppen has a place of its own in every state" {
     ready.session.status = .Ready
     let place = spot(ready, "stop")
     assert place.0 > 0.0
-    // Where «Starten» wakes the server, giving up a stop must not be.
+    // Where “Start” wakes the server, giving up a stop must not be.
     let start = spot(blank(), "start")
     for a in states {
         for key in ["stop", "stop-off", "waiting"] {
@@ -1126,7 +1126,7 @@ test "while a reply is under way there is «Abbrechen», the thoughts apart from
     assert waiting_text(a.session) == "Warte auf Antwort … (12 s)"
     a.session.send_loading = true
     assert waiting_text(a.session).contains("HTTP 503")
-    // «Abbrechen» is not where «Senden» was.
+    // “Cancel” is not where “Send” was.
     assert shown(a, talk("input").child("cancel")) && !shown(a, talk("input").child("send"))
     assert shown(a, talk("input").child("send-off"))
     a.session.chat.push(Line { role: .Assistant, text: "", reasoning: "hm" })
@@ -1295,7 +1295,7 @@ test "what is open stays with its message" {
     if (try a.session.chat.pop()).ok() is .None { assert false }
     a.session.chat.push(thinker("anders", "auch"))
     assert shown(a, bubble(0).child("thought")) && !shown(a, bubble(1).child("thought"))
-    // While a request is under way «Neuer Chat» does nothing.
+    // While a request is under way “New chat” does nothing.
     update(mut a, .NewChat, accept)
     assert a.open_thoughts.contains(0)
     a.session.sending = false
@@ -1612,7 +1612,7 @@ test "a list that changes between press and release stops no other container" {
         w.invalidate()
         let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
         w.input_with(mut a, .Up { x: at.x + 10.0, y: at.y + 10.0 }, draw, on)
-        // The press was on «ta-1»: it may still stop that one, never another.
+        // The press was on “ta-1”: it may still stop that one, never another.
         for c in a.session.containers { assert c.stop is .Idle || c.id == "ta-1" }
     }
 }

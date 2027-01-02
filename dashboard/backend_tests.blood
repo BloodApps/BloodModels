@@ -871,7 +871,7 @@ test "chat: the reply grows as it arrives, and cancel keeps it and ends the requ
                 fake_serve(listener, queue) { _request, fd =>
                 fake_stream(fd)
                 fake_send(fd, event("reasoning_content", "hm"))
-                // «ü» is split between two writes, as is its line.
+                // “ü” is split between two writes, as is its line.
                 send_parts(fd, "data: {\"choices\":[{\"delta\":{\"content\":\"Gr", 0xC3, "")
                 let _ = std.sync.Channel.recv_timeout(go, 20_000_000_000)
                 send_parts(fd, "", 0xBC, "ezi\"}}]}\n\n")

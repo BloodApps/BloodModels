@@ -1,4 +1,4 @@
-// The page «Verbindungen»: one card for each program, with «Verbinden», «Testen» and «Trennen».
+// The page “Connections”: one card for each program, with “Connect”, “Test” and “Disconnect”.
 // What they do is in backend_connect.blood; here a click only becomes a `ConnectAsk`.
 namespace dashboard
 

@@ -58,7 +58,7 @@ fn draw_sidebar(app: App, mut v: ui.View<Msg>) {
             let (key, text) = if s.stopping { ("waiting", app.session.lang.say(.StoppingFor).replace("{a}", "${duration_text(s.stop_seconds, app.session.lang)}")) } else { ("stop-off", app.session.lang.say(.Stop)) }
             off_box(key, text, mut v)
         }
-        // «Nicht mehr warten» must not be where «Starten» appears next.
+        // “Stop waiting” must not be where “Start” appears next.
         if offered.contains(.StopWaiting) && !offered.contains(.Cancel) { v.rect("place", ui.Box { h: .Fixed { pt: 36.0 } }) }
         for action in offered {
             match action {
@@ -159,7 +159,7 @@ fn is_last_failure(s: Session, text: str) -> bool {
     s.chat.get_view(s.chat.len() - 1) is .Some(last) && last.role is .Failure && last.text == text
 }
 
-// Room for two rows with their buttons; on «Status», where one looks for them, for nine.
+// Room for two rows with their buttons; on “Status”, where one looks for them, for nine.
 const CONTAINERS_H: f32 = 50.0
 const CONTAINERS_STATUS_H: f32 = 220.0
 // With the reason a stop failed below its row.

@@ -742,7 +742,7 @@ pub fn launch_keys(mut jobs: Jobs, now_ns: u64, l: Language = .German) needs { s
         }
         .Store { place } => {
             argv.push("store")
-            argv.push("--label=BloodModels: API-Schlüssel")
+            argv.push("--label=BloodModels: API key")
             input = stored_text(jobs.keys, place)
             place
         }

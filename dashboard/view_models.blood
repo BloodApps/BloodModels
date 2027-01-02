@@ -1,4 +1,4 @@
-// The page «Modelle»: what only the window knows about it, its messages and the rules for what it
+// The page “Models”: what only the window knows about it, its messages and the rules for what it
 // offers. view_models_draw.blood draws it. Changes go to the backend as `Command.Model`.
 namespace dashboard
 
@@ -289,7 +289,7 @@ fn offered(app: App, row: ModelRow, act: RowAct) -> bool {
     false
 }
 
-/// What a tight choice leaves open: « · sicher passt erst H200: +3.00 USD/h».
+/// What a tight choice leaves open: “ · safely fits only H200: +3.00 USD/h”.
 pub fn safe_text(rates: GpuRates, choice: GpuChoice, l: Language = .German) -> str {
     if choice.safe.is_empty() { return "" }
     let more = if gpu_usd_per_hour(rates, choice.safe) is .Some(safe) && gpu_usd_per_hour(rates, choice.gpu) is .Some(chosen) { ": ${difference_text(safe - chosen)}" } else { "" }

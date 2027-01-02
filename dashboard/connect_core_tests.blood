@@ -173,7 +173,7 @@ test "connect: the key of the OpenAI test goes only to this model" {
     for printed in ["https://elsewhere.example/v1\n${m.id}\nsk-1\n", "${m.url}/v1.example\n${m.id}\nsk-1\n", "${m.url}/v1\nother\nsk-1\n", "${m.url}/v1\n${m.id}\n\n", "", "noise\n${m.url}/v1\n${m.id}\nsk-1\n"] {
         assert openai_test_key(printed, m).is_none()
     }
-    assert openai_test_body("a\"b") == "{\"model\":\"a\\\"b\",\"messages\":[{\"role\":\"user\",\"content\":\"Antworte nur mit OK\"}]}"
+    assert openai_test_body("a\"b") == "{\"model\":\"a\\\"b\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with only OK\"}]}"
 }
 
 test "connect: a script says what it is for" {
@@ -205,7 +205,7 @@ priv fn desktop_refusal(text: str) -> str {
 test "desktop: only the Exec lines change, and the way back is exact" {
     let plain = "[Desktop Entry]\nName=OpenCode\nExec=/home/u/Applications/opencode-desktop.AppImage\n"
     let on = desktop_with(plain, WORD)?
-    assert on.text == "[Desktop Entry]\nName=OpenCode\n# modal-dashboard, vorher: Exec=/home/u/Applications/opencode-desktop.AppImage\nExec=$WORD /home/u/Applications/opencode-desktop.AppImage\n"
+    assert on.text == "[Desktop Entry]\nName=OpenCode\n# modal-dashboard, before: Exec=/home/u/Applications/opencode-desktop.AppImage\nExec=$WORD /home/u/Applications/opencode-desktop.AppImage\n"
     assert on.removed == "Exec=/home/u/Applications/opencode-desktop.AppImage\n"
     let texts: Vec<str> = [
         plain.clone(),
@@ -228,7 +228,7 @@ test "desktop: only the Exec lines change, and the way back is exact" {
 
 test "desktop: a changed Exec line is left alone" {
     let on = desktop_with("[Desktop Entry]\nExec=/a\n", WORD)?.text
-    for edited in [on.replace("$WORD /a", "$WORD /a --flag"), on.replace("\nExec=$WORD /a", "\nExec=/b"), on.replace("# modal-dashboard, vorher: Exec=/a\n", "").replace("$WORD /a", "env $WORD /a")] {
+    for edited in [on.replace("$WORD /a", "$WORD /a --flag"), on.replace("\nExec=$WORD /a", "\nExec=/b"), on.replace("# modal-dashboard, before: Exec=/a\n", "").replace("$WORD /a", "env $WORD /a")] {
         assert !desktop_refusal(edited).is_empty()
         assert (try desktop_without(edited, WORD)).is_err()
         assert is_desktop_touched(edited)
@@ -270,4 +270,14 @@ test "desktop: the script ends in the program, and no program gets the key as an
             assert t.starts_with("key=") || t.starts_with("[ -n \"$$key\" ]") || t.starts_with("if [ -z \"$$key\" ]") || t.starts_with("elif [ -z \"$$key\" ]") || t.starts_with("export VLLM_API_KEY=") || t.starts_with("*\"$$")
         }
     }
+}
+
+test "connect: what a version with German texts wrote is still ours" {
+    let m = some_model()
+    let script = "#!/bin/sh\n# Erstellt von der App BloodModels. «Trennen» löscht diese Datei.\n# Modell: ${m.id}\n# Adresse: ${m.url}\n# Kontext: ${m.context}\nexec true\n"
+    assert is_our_script(script) && is_same_model(script_model(script), m)
+    let old = "[Desktop Entry]\n# modal-dashboard, vorher: Exec=/a\nExec=$WORD /a\n"
+    assert is_desktop_touched(old)
+    assert desktop_with(old, WORD)?.text == old
+    assert desktop_without(old, WORD)?.text == "[Desktop Entry]\nExec=/a\n"
 }

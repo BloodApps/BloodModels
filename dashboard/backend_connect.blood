@@ -1,4 +1,4 @@
-// Connects other programs to the model and tests that: the state behind the page «Verbindungen».
+// Connects other programs to the model and tests that: the state behind the page “Connections”.
 // The rules for what is written are in connect_core.blood.
 //
 // For the window
@@ -111,7 +111,7 @@ pub struct ConnectChange {
 
 pub struct ConnectPlan {
     pub tool: ConnectTool
-    /// «Trennen», else «Verbinden».
+    /// “Disconnect”, else “Connect”.
     pub disconnect: bool
     pub changes: Vec<ConnectChange>
     /// About the plan as a whole.
@@ -410,7 +410,7 @@ priv fn see_desktop(folder: str, l: Language = .German) -> Vec<FileSeen> needs {
     found
 }
 
-/// Where «Trennen» looks: XDG_DATA_HOME may have been another one at «Verbinden».
+/// Where “Disconnect” looks: XDG_DATA_HOME may have been another one at “Connect”.
 priv fn see_desktop_anywhere(p: Places, l: Language = .German) -> Vec<FileSeen> needs { std.sys.Fs } {
     let found = see_desktop(p.apps, l)
     let usual = "${p.home}/.local/share/applications"
@@ -428,7 +428,7 @@ priv fn entry_problem(s: FileSeen, l: Language = .German) -> str {
 
 priv fn no_entry(p: Places, l: Language = .German) -> str { l.say(.DesktopNoEntry).replace("{a}", "${p.apps}") }
 
-/// Fills in `desktop_note`, and returns whether «Trennen» has something to undo there.
+/// Fills in `desktop_note`, and returns whether “Disconnect” has something to undo there.
 priv fn set_desktop(mut card: ConnectCard, p: Places, key: KeySource, l: Language = .German) -> bool needs { std.sys.Fs } {
     let wrapper = see(wrapper_path(p), l)
     let own = is_own_script(wrapper)
@@ -627,7 +627,7 @@ priv fn not_installed(t: ConnectTool, l: Language = .German) -> str {
     }
 }
 
-/// Fills in what the files say, and returns why «Verbinden» cannot work with them, or "".
+/// Fills in what the files say, and returns why “Connect” cannot work with them, or "".
 priv fn set_link(mut card: ConnectCard, t: ConnectTool, p: Places, now: ConnectModel, l: Language = .German) -> str needs { std.sys.Fs } {
     let script = see_script(t, p, l)
     let own = is_own_script(script)

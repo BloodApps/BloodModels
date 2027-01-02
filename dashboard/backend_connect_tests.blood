@@ -382,12 +382,12 @@ test "connect: the scripts run, with the key only in the environment or a pipe" 
                 }
                 match tool {
                     .OpenCode => {
-                        assert log.starts_with("arg:run\narg:--standalone\narg:-m\narg:modal-dashboard/qwen4-35b\narg:Antworte nur mit OK\n")
+                        assert log.starts_with("arg:run\narg:--standalone\narg:-m\narg:modal-dashboard/qwen4-35b\narg:Reply with only OK\n")
                         assert log.contains("\nVLLM_API_KEY=$CONNECT_KEY\n")
                         assert log.contains("\nPWD=$dir/tmp/bloodmodels-test-")
                     }
                     .ClaudeCode => {
-                        assert log.starts_with("arg:-p\narg:Antworte nur mit OK\n")
+                        assert log.starts_with("arg:-p\narg:Reply with only OK\n")
                         assert log.contains("\nANTHROPIC_AUTH_TOKEN=$CONNECT_KEY\n") && log.contains("\nANTHROPIC_BASE_URL=$url\n")
                         assert log.contains("\nCLAUDE_CONFIG_DIR=$dir/home/.config/bloodmodels/claude\n")
                         assert !log.contains("ANTHROPIC_API_KEY")
@@ -399,7 +399,7 @@ test "connect: the scripts run, with the key only in the environment or a pipe" 
                         let request = std.sync.Channel.try_recv(asked).ok() ?? ""
                         assert request.starts_with("POST /v1/chat/completions HTTP/1.1\r\n")
                         assert request.contains("\r\nAuthorization: Bearer $CONNECT_KEY\r\n")
-                        assert request.ends_with("\r\n\r\n{\"model\":\"qwen4-35b\",\"messages\":[{\"role\":\"user\",\"content\":\"Antworte nur mit OK\"}]}")
+                        assert request.ends_with("\r\n\r\n{\"model\":\"qwen4-35b\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with only OK\"}]}")
                         assert !request.replace("Bearer $CONNECT_KEY", "").contains("sk-geheim")
                     }
                 }
@@ -761,7 +761,7 @@ test "desktop: connect wraps the menu entry after a backup, disconnect restores 
 
         let _ = connect_step(mut c, mut jobs, facts, .Confirm)
         assert c.error.is_empty() && c.notice.starts_with("Verbunden.") && c.notice.contains("vollständig beenden")
-        assert connect_read(first) == "[Desktop Entry]\r\nName=OpenCode\r\n# modal-dashboard, vorher: Exec=/home/U/Applications/opencode-desktop.AppImage\r\nExec=$wrapper /home/U/Applications/opencode-desktop.AppImage\r\nType=Application"
+        assert connect_read(first) == "[Desktop Entry]\r\nName=OpenCode\r\n# modal-dashboard, before: Exec=/home/U/Applications/opencode-desktop.AppImage\r\nExec=$wrapper /home/U/Applications/opencode-desktop.AppImage\r\nType=Application"
         assert connect_mode(wrapper) == 0o755
         assert connect_read(plan.changes[3].backup) == MENU_ENTRY
         assert note_of(c).contains("beim Start aus dem Anwendungsmenü") && note_of(c).contains("vollständig beenden")
